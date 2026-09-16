@@ -1,14 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
 import {
-  Button, Card, Cascader, Collapse, Image, Input, InputNumber, Select, Space, Tabs, Tag, Tooltip, Typography, Upload, message,
+  Button, Card, Cascader, Collapse, Image, Input, InputNumber, Progress, Select, Space, Tabs, Tag, Tooltip, Typography, Upload, message,
 } from 'antd'
-import { AudioOutlined, ClearOutlined, DownloadOutlined, SendOutlined, StopOutlined, ToolOutlined, UploadOutlined } from '@ant-design/icons'
+import { AudioOutlined, ClearOutlined, DeleteOutlined, DownloadOutlined, ReloadOutlined, SendOutlined, StopOutlined, ToolOutlined, UploadOutlined } from '@ant-design/icons'
 import { Link } from 'react-router-dom'
 import { Bubble } from '@ant-design/x'
 import XMarkdown from '@ant-design/x-markdown'
 import { api } from '../api'
 import { isRecord } from '../utils/guards'
+import StatusTag from '../components/StatusTag'
 interface Route {
   id: number
   name: string
@@ -54,6 +55,34 @@ interface SttResp {
   language?: string
   duration?: number
   usage?: { type?: string; seconds?: number }
+}
+
+interface VideoResp {
+  id?: string
+  object?: string
+  status?: string
+  model?: string
+  progress?: number
+  seconds?: string | number
+  size?: string
+  error?: { code?: string; message?: string }
+}
+
+type VideoTaskStatus = 'queued' | 'in_progress' | 'completed' | 'failed' | 'unknown'
+
+interface VideoTask {
+  localId: string
+  videoId: string
+  target: string
+  prompt: string
+  size: string
+  seconds: string
+  status: VideoTaskStatus
+  progress?: number
+  error?: string
+  createdAt: number
+  updatedAt: number
+  submitMs: number | null
 }
 
 interface ToolCall {
@@ -121,9 +150,14 @@ const MCP_PROTOCOL_VERSION = '2024-11-05'
 // ---------- 本地草稿 ----------
 // 测试配置与结果临时存于 localStorage：切走菜单或刷新后回来，仍可继续使用与查看。
 const DRAFT_KEY = 'omnigate.playground.draft.v1'
-const DRAFT_TABS = ['chat', 'embedding', 'rerank', 'image', 'tts', 'stt']
+const DRAFT_TABS = ['chat', 'embedding', 'rerank', 'image', 'tts', 'stt', 'video']
 const TTS_VOICES = ['alloy', 'ash', 'ballad', 'coral', 'echo', 'fable', 'nova', 'onyx', 'sage', 'shimmer', 'verse', 'marin', 'cedar']
 const TTS_FORMATS = ['mp3', 'opus', 'aac', 'flac', 'wav', 'pcm']
+const VIDEO_SIZES = ['1280x720', '720x1280', '1024x1792', '1792x1024']
+const VIDEO_SECONDS = ['4', '8', '12']
+const VIDEO_POLL_MS = 8000
+const VIDEO_TASK_CAP = 20
+const VIDEO_ACTIVE: Partial<Record<VideoTaskStatus, true>> = { queued: true, in_progress: true, unknown: true }
 
 interface Draft {
   tab: string
@@ -175,6 +209,13 @@ interface Draft {
   sttPrompt: string
   sttMs: number | null
   sttResult: SttResp | null
+  vidRoute?: string
+  vidProvider?: string
+  vidModel?: string
+  vidPrompt: string
+  vidSize: string
+  vidSeconds: string
+  vidTasks: VideoTask[]
 }
 
 const draftStr = (v: unknown, fallback = ''): string => (typeof v === 'string' ? v : fallback)
@@ -283,6 +324,108 @@ function draftSttResult(v: unknown): SttResp | null {
   }
 }
 
+function draftVideoSeconds(v: unknown): string {
+  if (typeof v === 'number' && Number.isFinite(v) && v > 0) return String(v)
+  const s = typeof v === 'string' ? v.trim() : ''
+  return s || '8'
+}
+
+function normalizeVideoStatus(raw: unknown): VideoTaskStatus {
+  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+  if (s === 'queued' || s === 'pending') return 'queued'
+  if (s === 'in_progress' || s === 'processing' || s === 'running') return 'in_progress'
+  if (s === 'completed' || s === 'succeeded' || s === 'success' || s === 'done') return 'completed'
+  if (s === 'failed' || s === 'error' || s === 'cancelled' || s === 'canceled') return 'failed'
+  return 'unknown'
+}
+
+function videoTaskError(resp: VideoResp): string | undefined {
+  const msg = resp.error?.message?.trim()
+  if (msg) return msg
+  const code = resp.error?.code?.trim()
+  if (code) return code
+  return undefined
+}
+
+function applyVideoResp(task: VideoTask, resp: VideoResp): VideoTask {
+  const next: VideoTask = {
+    ...task,
+    status: normalizeVideoStatus(resp.status),
+    updatedAt: Date.now(),
+  }
+  if (typeof resp.progress === 'number' && Number.isFinite(resp.progress)) {
+    next.progress = Math.max(0, Math.min(100, resp.progress))
+  }
+  if (resp.size) next.size = String(resp.size)
+  if (resp.seconds !== undefined && resp.seconds !== null && String(resp.seconds).trim()) {
+    next.seconds = String(resp.seconds)
+  }
+  const err = videoTaskError(resp)
+  if (err) next.error = err
+  else if (next.status !== 'failed') next.error = undefined
+  return next
+}
+
+function draftVideoTasks(v: unknown): VideoTask[] {
+  const now = Date.now()
+  return draftList(v).flatMap((item) => {
+    if (!isRecord(item)) return []
+    const videoId = typeof item.videoId === 'string' ? item.videoId.trim() : ''
+    if (!videoId) return []
+    const prompt = typeof item.prompt === 'string' ? item.prompt : ''
+    const target = typeof item.target === 'string' ? item.target : ''
+    const localId = typeof item.localId === 'string' && item.localId ? item.localId : `vid-${videoId}`
+    return [{
+      localId,
+      videoId,
+      target,
+      prompt,
+      size: typeof item.size === 'string' && item.size ? item.size : '1280x720',
+      seconds: draftVideoSeconds(item.seconds),
+      status: normalizeVideoStatus(item.status),
+      progress: typeof item.progress === 'number' && Number.isFinite(item.progress) ? item.progress : undefined,
+      error: typeof item.error === 'string' && item.error ? item.error : undefined,
+      createdAt: draftNum(item.createdAt, now),
+      updatedAt: draftNum(item.updatedAt, now),
+      submitMs: draftOptNum(item.submitMs),
+    }]
+  }).slice(0, VIDEO_TASK_CAP)
+}
+
+function videoStatusTag(status: VideoTaskStatus) {
+  if (status === 'completed') return <StatusTag tone="ok">已完成</StatusTag>
+  if (status === 'failed') return <StatusTag tone="error">失败</StatusTag>
+  if (status === 'in_progress') return <StatusTag tone="processing">生成中</StatusTag>
+  if (status === 'queued') return <StatusTag tone="warn">排队中</StatusTag>
+  return <StatusTag tone="mute">未知</StatusTag>
+}
+
+function videoProgressPercent(task: VideoTask): number {
+  if (task.status === 'completed') return 100
+  if (typeof task.progress === 'number' && Number.isFinite(task.progress)) {
+    return Math.max(0, Math.min(100, task.progress))
+  }
+  if (task.status === 'in_progress') return 55
+  if (task.status === 'queued') return 12
+  return 0
+}
+
+function formatVideoElapsed(ms: number): string {
+  const sec = Math.max(0, Math.floor(ms / 1000))
+  const m = Math.floor(sec / 60)
+  const s = sec % 60
+  return m > 0 ? `${m}m ${s}s` : `${s}s`
+}
+
+function videoExt(mime: string): string {
+  const base = mime.split(';')[0].trim().toLowerCase()
+  if (base.includes('webm')) return 'webm'
+  if (base.includes('quicktime') || base.includes('mov')) return 'mov'
+  if (base.includes('mpeg')) return 'mpg'
+  return 'mp4'
+}
+
+
 function loadDraft(): Draft {
   let raw: Record<string, unknown> = {}
   try {
@@ -343,6 +486,13 @@ function loadDraft(): Draft {
     sttPrompt: draftStr(raw.sttPrompt),
     sttMs: draftOptNum(raw.sttMs),
     sttResult: draftSttResult(raw.sttResult),
+    vidRoute: draftOptStr(raw.vidRoute),
+    vidProvider: draftOptStr(raw.vidProvider),
+    vidModel: draftOptStr(raw.vidModel),
+    vidPrompt: draftStr(raw.vidPrompt),
+    vidSize: draftStr(raw.vidSize, '1280x720'),
+    vidSeconds: draftVideoSeconds(raw.vidSeconds),
+    vidTasks: draftVideoTasks(raw.vidTasks),
   }
 }
 
@@ -701,6 +851,7 @@ const FAMILY_EMPTY: Record<string, string> = {
   image: '暂无生图模型',
   tts: '暂无语音合成模型',
   stt: '暂无语音识别模型',
+  video: '暂无视频生成模型',
 }
 
 // 提供商 → 模型两级 Cascader；family 过滤模型类型，与路由选择互斥。
@@ -863,6 +1014,25 @@ export default function PlaygroundPage() {
   const sttRecorderRef = useRef<MediaRecorder | null>(null)
   const sttChunksRef = useRef<Blob[]>([])
 
+  // 视频生成测试：任务列表落草稿，刷新后继续轮询未完成任务
+  const [vidRoute, setVidRoute] = useState<string | undefined>(saved.vidRoute)
+  const [vidProvider, setVidProvider] = useState<string | undefined>(saved.vidProvider)
+  const [vidModel, setVidModel] = useState<string | undefined>(saved.vidModel)
+  const [vidPrompt, setVidPrompt] = useState(saved.vidPrompt)
+  const [vidSize, setVidSize] = useState(saved.vidSize)
+  const [vidSeconds, setVidSeconds] = useState(saved.vidSeconds)
+  const [vidBusy, setVidBusy] = useState(false)
+  const [vidTasks, setVidTasks] = useState<VideoTask[]>(saved.vidTasks)
+  const [vidPolling, setVidPolling] = useState<Record<string, true>>({})
+  const [vidPreviews, setVidPreviews] = useState<Record<string, { url: string; mime: string }>>({})
+  const [vidLoadingContent, setVidLoadingContent] = useState<Record<string, true>>({})
+  const vidTasksRef = useRef(vidTasks)
+  const [vidNow, setVidNow] = useState(() => Date.now())
+  const vidPreviewsRef = useRef(vidPreviews)
+  const vidPollTimers = useRef<Record<string, number>>({})
+  const vkKeyRef = useRef(vkKey)
+
+
   const [systemPrompt, setSystemPrompt] = useState(saved.systemPrompt)
   const [temperature, setTemperature] = useState<number | null>(saved.temperature)
   const [maxRounds, setMaxRounds] = useState(saved.maxRounds)
@@ -926,6 +1096,13 @@ export default function PlaygroundPage() {
     sttPrompt,
     sttMs,
     sttResult,
+    vidRoute,
+    vidProvider,
+    vidModel,
+    vidPrompt,
+    vidSize,
+    vidSeconds,
+    vidTasks,
   }
   const draftRef = useRef(draft)
   const sessionRef = useRef(0)
@@ -964,6 +1141,9 @@ export default function PlaygroundPage() {
   const sttDirectPath: [string, string] | undefined =
     sttProvider && sttModel ? [sttProvider, sttModel] : undefined
   const sttTarget = directName(sttProvider, sttModel) ?? sttRoute
+  const vidDirectPath: [string, string] | undefined =
+    vidProvider && vidModel ? [vidProvider, vidModel] : undefined
+  const vidTarget = directName(vidProvider, vidModel) ?? vidRoute
   const activeVks = useMemo(() => vks.filter((k) => k.status === 'active'), [vks])
 
   // 路由 → 模型类型集合：按家族过滤路由（targets × models 联查；无 type 视为 chat）
@@ -1041,6 +1221,7 @@ export default function PlaygroundPage() {
         restoreExclusive('image', saved.imgProvider, saved.imgModel, saved.imgRoute, setImgProvider, setImgModel, setImgRoute)
         restoreExclusive('tts', saved.ttsProvider, saved.ttsModel, saved.ttsRoute, setTtsProvider, setTtsModel, setTtsRoute)
         restoreExclusive('stt', saved.sttProvider, saved.sttModel, saved.sttRoute, setSttProvider, setSttModel, setSttRoute)
+        restoreExclusive('video', saved.vidProvider, saved.vidModel, saved.vidRoute, setVidProvider, setVidModel, setVidRoute)
         setMcpRoutes((cur) => cur.filter((name) => routeNames.has(name)))
         setVkId((cur) => (cur !== undefined && ks.some((k) => k.id === cur) ? cur : undefined))
         setBaseLoaded(true)
@@ -1388,7 +1569,22 @@ export default function PlaygroundPage() {
   useEffect(() => () => {
     if (ttsUrlRef.current) URL.revokeObjectURL(ttsUrlRef.current)
     sttRecorderRef.current?.stop()
+    for (const timer of Object.values(vidPollTimers.current)) window.clearTimeout(timer)
+    vidPollTimers.current = {}
+    for (const preview of Object.values(vidPreviewsRef.current)) URL.revokeObjectURL(preview.url)
   }, [])
+
+  useEffect(() => { vidTasksRef.current = vidTasks }, [vidTasks])
+  useEffect(() => { vidPreviewsRef.current = vidPreviews }, [vidPreviews])
+  useEffect(() => { vkKeyRef.current = vkKey }, [vkKey])
+
+  useEffect(() => {
+    if (!vidTasks.some((t) => VIDEO_ACTIVE[t.status])) return
+    const timer = window.setInterval(() => setVidNow(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [vidTasks])
+
+
 
   const runTts = async () => {
     const text = ttsInput.trim()
@@ -1457,6 +1653,190 @@ export default function PlaygroundPage() {
     }
   }
 
+  const patchVidTask = (localId: string, patch: (cur: VideoTask) => VideoTask) => {
+    setVidTasks((prev) => prev.map((t) => (t.localId === localId ? patch(t) : t)))
+  }
+
+  const stopVidPoll = (localId: string) => {
+    const timer = vidPollTimers.current[localId]
+    if (timer) {
+      window.clearTimeout(timer)
+      delete vidPollTimers.current[localId]
+    }
+    setVidPolling((prev) => {
+      if (!prev[localId]) return prev
+      const next = { ...prev }
+      delete next[localId]
+      return next
+    })
+  }
+
+  const pollVidTask = async (localId: string) => {
+    const task = vidTasksRef.current.find((t) => t.localId === localId)
+    if (!task) { stopVidPoll(localId); return }
+    const key = vkKeyRef.current
+    if (!key) {
+      patchVidTask(localId, (cur) => ({ ...cur, error: '请先选择虚拟密钥后再轮询', updatedAt: Date.now() }))
+      stopVidPoll(localId)
+      return
+    }
+    setVidPolling((prev) => (prev[localId] ? prev : { ...prev, [localId]: true }))
+    try {
+      const res = await fetch(`/v1/videos/${encodeURIComponent(task.videoId)}`, {
+        headers: { Authorization: `Bearer ${key}` },
+      })
+      if (!res.ok) await throwHttpError(res)
+      const parsed = (await res.json()) as VideoResp
+      let nextStatus: VideoTaskStatus = 'unknown'
+      patchVidTask(localId, (cur) => {
+        const next = applyVideoResp(cur, parsed)
+        nextStatus = next.status
+        return next
+      })
+      if (VIDEO_ACTIVE[nextStatus]) {
+        vidPollTimers.current[localId] = window.setTimeout(() => { void pollVidTask(localId) }, VIDEO_POLL_MS)
+        return
+      }
+      stopVidPoll(localId)
+    } catch (e: unknown) {
+      const msg = errText(e)
+      patchVidTask(localId, (cur) => ({ ...cur, error: msg, updatedAt: Date.now() }))
+      if (/not found|video_not_found|404/i.test(msg)) {
+        stopVidPoll(localId)
+        return
+      }
+      vidPollTimers.current[localId] = window.setTimeout(() => { void pollVidTask(localId) }, VIDEO_POLL_MS)
+    }
+  }
+
+  const startVidPoll = (localId: string, force = false) => {
+    if (vidPollTimers.current[localId]) {
+      if (!force) return
+      window.clearTimeout(vidPollTimers.current[localId])
+      delete vidPollTimers.current[localId]
+    }
+    setVidPolling((prev) => ({ ...prev, [localId]: true }))
+    void pollVidTask(localId)
+  }
+
+  useEffect(() => {
+    if (!vkKey) return
+    for (const task of vidTasksRef.current) {
+      if (VIDEO_ACTIVE[task.status] && !vidPollTimers.current[task.localId]) startVidPoll(task.localId)
+    }
+  }, [vkKey])
+
+  const revokeVidPreview = (localId: string) => {
+    const prev = vidPreviewsRef.current[localId]
+    if (prev) URL.revokeObjectURL(prev.url)
+    setVidPreviews((cur) => {
+      if (!cur[localId]) return cur
+      const next = { ...cur }
+      delete next[localId]
+      return next
+    })
+  }
+
+  const removeVidTask = (localId: string) => {
+    stopVidPoll(localId)
+    revokeVidPreview(localId)
+    setVidLoadingContent((prev) => {
+      if (!prev[localId]) return prev
+      const next = { ...prev }
+      delete next[localId]
+      return next
+    })
+    setVidTasks((prev) => prev.filter((t) => t.localId !== localId))
+  }
+
+  const loadVidContent = async (task: VideoTask, download: boolean) => {
+    if (!vkKey) { message.warning('请先选择虚拟密钥'); return }
+    setVidLoadingContent((prev) => ({ ...prev, [task.localId]: true }))
+    try {
+      const res = await fetch(`/v1/videos/${encodeURIComponent(task.videoId)}/content`, {
+        headers: { Authorization: `Bearer ${vkKey}` },
+      })
+      if (!res.ok) await throwHttpError(res)
+      const blob = await res.blob()
+      const mime = (res.headers.get('Content-Type') || blob.type || 'video/mp4').split(';')[0]
+      revokeVidPreview(task.localId)
+      const url = URL.createObjectURL(blob)
+      setVidPreviews((prev) => ({ ...prev, [task.localId]: { url, mime } }))
+      if (download) {
+        const a = document.createElement('a')
+        a.href = url
+        a.download = `${task.videoId}.${videoExt(mime)}`
+        a.click()
+      }
+    } catch (e: unknown) {
+      message.error(errText(e))
+    } finally {
+      setVidLoadingContent((prev) => {
+        const next = { ...prev }
+        delete next[task.localId]
+        return next
+      })
+    }
+  }
+
+  const runVideo = async () => {
+    const prompt = vidPrompt.trim()
+    if (!vidTarget) { message.warning('请先选择视频路由或提供商/模型'); return }
+    if (!vkKey) { message.warning('请先选择虚拟密钥'); return }
+    if (!prompt) { message.warning('请输入视频提示词'); return }
+    setVidBusy(true)
+    try {
+      const t0 = performance.now()
+      const body: Record<string, unknown> = {
+        model: vidTarget,
+        prompt,
+        size: vidSize,
+        seconds: vidSeconds,
+      }
+      const res = await fetch('/v1/videos', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${vkKey}` },
+        body: JSON.stringify(body),
+      })
+      if (!res.ok) await throwHttpError(res)
+      const parsed = (await res.json()) as VideoResp
+      const videoId = typeof parsed.id === 'string' ? parsed.id.trim() : ''
+      if (!videoId) throw new Error('上游未返回任务 id')
+      const now = Date.now()
+      const localId = `vid-${now.toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+      const created: VideoTask = applyVideoResp({
+        localId,
+        videoId,
+        target: vidTarget,
+        prompt,
+        size: vidSize,
+        seconds: vidSeconds,
+        status: 'queued',
+        createdAt: now,
+        updatedAt: now,
+        submitMs: Math.round(performance.now() - t0),
+      }, parsed)
+      setVidTasks((prev) => {
+        const next = [created, ...prev].slice(0, VIDEO_TASK_CAP)
+        const keep: Record<string, true> = {}
+        for (const t of next) keep[t.localId] = true
+        for (const t of prev) {
+          if (keep[t.localId]) continue
+          stopVidPoll(t.localId)
+          revokeVidPreview(t.localId)
+        }
+        vidTasksRef.current = next
+        return next
+      })
+      if (VIDEO_ACTIVE[created.status]) startVidPoll(localId)
+    } catch (e: unknown) {
+      message.error(errText(e))
+    } finally {
+      setVidBusy(false)
+    }
+  }
+
+
   const toggleSttRecord = async () => {
     if (sttRecording) {
       sttRecorderRef.current?.stop()
@@ -1498,7 +1878,7 @@ export default function PlaygroundPage() {
 
   const exclusivePickers = (
     familyLabel: string,
-    familyKey: 'chat' | 'embedding' | 'rerank' | 'image' | 'tts' | 'stt',
+    familyKey: 'chat' | 'embedding' | 'rerank' | 'image' | 'tts' | 'stt' | 'video',
     routeValue: string | undefined,
     setRoute: (v?: string) => void,
     directPath: [string, string] | undefined,
@@ -1542,7 +1922,7 @@ export default function PlaygroundPage() {
   // 非 chat 家族的配置侧栏：家族路由 / 直达模型互斥 + 共享虚拟密钥 + 各自参数
   const configCard = (
     familyLabel: string,
-    familyKey: 'embedding' | 'rerank' | 'image' | 'tts' | 'stt',
+    familyKey: 'embedding' | 'rerank' | 'image' | 'tts' | 'stt' | 'video',
     routeValue: string | undefined,
     setRoute: (v?: string) => void,
     directPath: [string, string] | undefined,
@@ -2299,6 +2679,137 @@ export default function PlaygroundPage() {
     </div>
   )
 
+  const videoPane = (
+    <div style={{ display: 'flex', gap: 16, alignItems: 'stretch', height: 'calc(100vh - 190px)' }}>
+      {configCard('视频生成', 'video', vidRoute, setVidRoute, vidDirectPath, setVidProvider, setVidModel, (
+        <>
+          <div>
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>提示词</Typography.Text>
+            <Input.TextArea
+              rows={5}
+              style={{ marginTop: 4 }}
+              placeholder="描述想生成的视频"
+              value={vidPrompt}
+              onChange={(e) => setVidPrompt(e.target.value)}
+            />
+          </div>
+          <div>
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>尺寸</Typography.Text>
+            <Select
+              style={{ width: '100%', marginTop: 4 }}
+              value={vidSize}
+              onChange={setVidSize}
+              options={VIDEO_SIZES.map((s) => ({ value: s, label: s }))}
+            />
+          </div>
+          <div>
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>时长（秒）</Typography.Text>
+            <Button.Group style={{ width: '100%', marginTop: 4 }}>
+              {VIDEO_SECONDS.map((sec) => (
+                <Button
+                  key={sec}
+                  type={vidSeconds === sec ? 'primary' : 'default'}
+                  style={{ flex: 1 }}
+                  onClick={() => setVidSeconds(sec)}
+                >
+                  {sec}s
+                </Button>
+              ))}
+            </Button.Group>
+          </div>
+          <Button type="primary" icon={<SendOutlined />} loading={vidBusy} disabled={!vidPrompt.trim()} onClick={runVideo}>
+            提交任务
+          </Button>
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            提交后任务保留在右侧列表，可同时排队多个；刷新页面后未完成任务会继续轮询。
+          </Typography.Text>
+        </>
+      ))}
+      <Card
+        title={`视频任务${vidTasks.length ? ` · ${vidTasks.length}` : ''}`}
+        size="small"
+        style={{ flex: 1, minWidth: 0, overflowY: 'auto' }}
+        extra={vidTasks.length > 0 ? (
+          <Button size="small" onClick={() => {
+            for (const t of vidTasks) {
+              stopVidPoll(t.localId)
+              revokeVidPreview(t.localId)
+            }
+            setVidTasks([])
+          }}>清空列表</Button>
+        ) : null}
+        styles={{ body: { display: 'flex', flexDirection: 'column', gap: 12 } }}
+      >
+        {vidTasks.length === 0 && (
+          <div style={{ margin: 'auto', textAlign: 'center' }}>
+            <Typography.Text type="secondary">提交任务后在此跟踪状态；完成后可预览并下载成片。</Typography.Text>
+          </div>
+        )}
+        {vidTasks.map((task) => {
+          const preview = vidPreviews[task.localId]
+          const loading = !!vidLoadingContent[task.localId]
+          const polling = !!vidPolling[task.localId] || !!VIDEO_ACTIVE[task.status]
+          return (
+            <div key={task.localId} style={{ border: '1px solid #ebebeb', borderRadius: 8, padding: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'flex-start' }}>
+                <Space size={6} wrap>
+                  {videoStatusTag(task.status)}
+                  {task.target ? <Tag style={{ fontSize: 11 }}>{task.target}</Tag> : null}
+                  <Tag style={{ fontSize: 11 }}>{task.size}</Tag>
+                  <Tag style={{ fontSize: 11 }}>{task.seconds}s</Tag>
+                  {task.submitMs !== null && <Tag style={{ fontSize: 11 }}>提交 {(task.submitMs / 1000).toFixed(2)}s</Tag>}
+                  <Tag style={{ fontSize: 11 }}>{formatVideoElapsed((VIDEO_ACTIVE[task.status] ? vidNow : task.updatedAt) - task.createdAt)}</Tag>
+                </Space>
+                <Space size={4}>
+                  {VIDEO_ACTIVE[task.status] && (
+                    <Tooltip title="立即轮询">
+                      <Button size="small" icon={<ReloadOutlined />} loading={!!vidPolling[task.localId]} onClick={() => startVidPoll(task.localId, true)} />
+                    </Tooltip>
+                  )}
+                  <Tooltip title="移除任务">
+                    <Button size="small" danger icon={<DeleteOutlined />} onClick={() => removeVidTask(task.localId)} />
+                  </Tooltip>
+                </Space>
+              </div>
+              <Typography.Text style={{ fontSize: 13 }}>{task.prompt || '（无提示词）'}</Typography.Text>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }} copyable={{ text: task.videoId }}>
+                {task.videoId}
+              </Typography.Text>
+              {(polling || task.status === 'completed') && (
+                <Progress
+                  percent={videoProgressPercent(task)}
+                  size="small"
+                  status={task.status === 'failed' ? 'exception' : task.status === 'completed' ? 'success' : 'active'}
+                />
+              )}
+              {task.error && (
+                <Typography.Text type="danger" style={{ fontSize: 12 }}>{task.error}</Typography.Text>
+              )}
+              {preview && (
+                <video
+                  controls
+                  src={preview.url}
+                  style={{ width: '100%', maxHeight: 320, background: '#000', borderRadius: 6 }}
+                />
+              )}
+              {task.status === 'completed' && (
+                <Space>
+                  <Button size="small" loading={loading} onClick={() => { void loadVidContent(task, false) }}>
+                    {preview ? '重新加载预览' : '加载预览'}
+                  </Button>
+                  <Button size="small" icon={<DownloadOutlined />} loading={loading} onClick={() => { void loadVidContent(task, true) }}>
+                    下载成片
+                  </Button>
+                </Space>
+              )}
+            </div>
+          )
+        })}
+      </Card>
+    </div>
+  )
+
+
   return (
     <Tabs
       activeKey={tab}
@@ -2310,6 +2821,7 @@ export default function PlaygroundPage() {
         { key: 'image', label: '生图', children: imagePane },
         { key: 'tts', label: '语音合成', children: ttsPane },
         { key: 'stt', label: '语音识别', children: sttPane },
+        { key: 'video', label: '视频生成', children: videoPane },
       ]}
     />
   )
