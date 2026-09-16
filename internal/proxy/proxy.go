@@ -1027,16 +1027,6 @@ func cost(m store.Model, u usageInfo, usdCNY float64, status string) float64 {
 	switch m.BillingMode {
 	case "per_call":
 		raw = m.PerCallPrice
-	case "audio_second":
-		if u.seconds <= 0 {
-			return 0
-		}
-		raw = u.seconds * m.AudioSecPrice
-	case "char":
-		if u.chars <= 0 {
-			return 0
-		}
-		raw = float64(u.chars) * m.CharPrice / 1e6
 	default:
 		prompt := u.prompt - u.cached - u.cacheWrite
 		if prompt < 0 {

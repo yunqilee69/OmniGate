@@ -51,8 +51,6 @@ interface Model {
   cached_price: number
   output_price: number
   per_call_price: number
-  audio_sec_price: number
-  char_price: number
   billing_mode: string
   price_currency: string
   status: string
@@ -788,7 +786,7 @@ function ModelsTab({ provider, keys, models, onSaved }: {
         name: m.name, type: m.type || 'chat', protocol: m.protocol,
         api_path: m.api_path, body_override: m.body_override,
         input_price: m.input_price, cached_price: m.cached_price ?? 0, output_price: m.output_price,
-        per_call_price: m.per_call_price ?? 0, audio_sec_price: m.audio_sec_price ?? 0, char_price: m.char_price ?? 0,
+        per_call_price: m.per_call_price ?? 0,
         billing_mode: m.billing_mode || 'token',
       })
     } else {
@@ -850,12 +848,6 @@ function ModelsTab({ provider, keys, models, onSaved }: {
           const sym = m.price_currency === 'CNY' ? '¥' : '$'
           if (m.billing_mode === 'per_call') {
             return <div>{sym}{m.per_call_price}/次</div>
-          }
-          if (m.billing_mode === 'audio_second') {
-            return <div>{sym}{m.audio_sec_price}/秒</div>
-          }
-          if (m.billing_mode === 'char') {
-            return <div>{sym}{m.char_price}/1M 字符</div>
           }
           return (
             <div style={{ lineHeight: 1.45 }}>
@@ -988,12 +980,10 @@ function ModelsTab({ provider, keys, models, onSaved }: {
             <Input.TextArea rows={3} placeholder='{"temperature": 0.5, "max_tokens": 2000}' />
           </Form.Item>
           <Form.Item name="billing_mode" label="计费方式" initialValue="token"
-            extra="按量按 token 计价；按次每次成功调用记固定费用；按音频秒用于 STT；按字符用于 TTS">
+            extra="按量按 token 计价；按次每次成功调用记固定费用">
             <Radio.Group optionType="button">
               <Radio.Button value="token">按量计费</Radio.Button>
               <Radio.Button value="per_call">按次计费</Radio.Button>
-              <Radio.Button value="audio_second">按音频秒</Radio.Button>
-              <Radio.Button value="char">按字符</Radio.Button>
             </Radio.Group>
           </Form.Item>
           <Form.Item noStyle shouldUpdate={(prev, cur) => prev.billing_mode !== cur.billing_mode}>
@@ -1016,32 +1006,6 @@ function ModelsTab({ provider, keys, models, onSaved }: {
                     extra="每次成功调用记一次费用，与 token 用量无关；失败不计费">
                     <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
                       <Form.Item name="per_call_price" label="每次" initialValue={0} style={{ marginBottom: 0, flex: 1, minWidth: 160 }}>
-                        <InputNumber min={0} style={{ width: '100%' }} />
-                      </Form.Item>
-                      {currencySelect}
-                    </div>
-                  </Form.Item>
-                )
-              }
-              if (mode === 'audio_second') {
-                return (
-                  <Form.Item label="价格（每音频秒）"
-                    extra="STT 按输入音频时长计费；时长优先取上游 usage，否则解析容器头">
-                    <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
-                      <Form.Item name="audio_sec_price" label="每秒" initialValue={0} style={{ marginBottom: 0, flex: 1, minWidth: 160 }}>
-                        <InputNumber min={0} style={{ width: '100%' }} />
-                      </Form.Item>
-                      {currencySelect}
-                    </div>
-                  </Form.Item>
-                )
-              }
-              if (mode === 'char') {
-                return (
-                  <Form.Item label="价格（每 1M 字符）"
-                    extra="TTS 按输入文本字符数计费">
-                    <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
-                      <Form.Item name="char_price" label="每 1M 字符" initialValue={0} style={{ marginBottom: 0, flex: 1, minWidth: 160 }}>
                         <InputNumber min={0} style={{ width: '100%' }} />
                       </Form.Item>
                       {currencySelect}

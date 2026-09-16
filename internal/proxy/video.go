@@ -31,7 +31,7 @@ var videoKind = typedKind{
 	path:      "/videos",
 	parseUsage: func(body []byte) usageInfo {
 		// 视频生成通常按次计费（billing_mode=per_call）；上游若回显时长则记入 seconds，
-		// 供 audio_second 计费模式与统计使用。Sora 把 seconds 写成字符串（"8"），
+		// 仅供统计使用。Sora 把 seconds 写成字符串（"8"），
 		// 部分厂商写数字，两种形态都要吃下。
 		var parsed struct {
 			Seconds json.RawMessage `json:"seconds"`

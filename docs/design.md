@@ -124,9 +124,7 @@ CREATE TABLE model (
   cached_price   REAL NOT NULL DEFAULT 0,         -- 每 1M 命中缓存输入 token 价格；<=0 回退输入价
   output_price   REAL NOT NULL DEFAULT 0,         -- 每 1M completion token 价格（billing_mode=token）
   per_call_price REAL NOT NULL DEFAULT 0,         -- 每次调用价格（billing_mode=per_call）
-  audio_sec_price REAL NOT NULL DEFAULT 0,        -- 每音频秒价格（billing_mode=audio_second；STT；视频也可复用，记入 audio_seconds）
-  char_price     REAL NOT NULL DEFAULT 0,         -- 每 1M 字符价格（billing_mode=char；TTS）
-  billing_mode   TEXT NOT NULL DEFAULT 'token',   -- token | per_call | audio_second | char
+  billing_mode   TEXT NOT NULL DEFAULT 'token',   -- token | per_call
   price_currency TEXT NOT NULL DEFAULT 'USD',     -- 价格币种：USD | CNY；计费统一折算为 USD 入库（汇率见 pricing.usd_cny）
   -- 熔断状态机（模型级，跨路由共享）
   status         TEXT NOT NULL DEFAULT 'active',  -- active | cooldown | disabled
@@ -451,7 +449,7 @@ HTTP 503
 实现约定：
 
 - **模型按 `type` 归属端点**：路由内只有同类型后端会被选中（embedding 请求绝不落到 chat 模型上）；请求体仅重写 `model` 字段（逻辑路由名 → 物理模型名），其余字段与响应体**原样直通**——rerank 无标准可归一，改写必踩厂商字段差异（vLLM 另有 `/v2/rerank`、Jina 多 `instruction`、`top_n`/`top_k` 混用），故不做任何转换。音频与视频端点同样只改 `model` + 合并 `body_override`。
-- **usage 提取（尽力而为）**：embeddings 读 `usage.prompt_tokens/total_tokens`；rerank 依次尝试 `meta.tokens` → `meta.billed_units` → `usage.total_tokens`；images 读 `usage.input_tokens/output_tokens`（OpenRouter 形状 `prompt_tokens/completion_tokens` 兜底；按图计费的厂商如 CogView 无 token 用量记 0）。TTS 按输入字符数计（`billing_mode=char`）；STT 优先读上游 `usage.seconds` / `duration`，否则解析 WAV/MP3/FLAC/M4A/Ogg 容器头。视频读任务对象上的 `seconds`（字符串或数字，写入 `audio_seconds`）。计费与 chat 一致：`billing_mode=token` 时 `prompt × input_price + completion × output_price`（含缓存命中拆分，见 §8.1）；`per_call` 时成功调用记 `per_call_price`；`audio_second` 时 `seconds × audio_sec_price`；`char` 时 `chars × char_price / 1e6`。视频推荐 `per_call`（提交成功即结算，轮询/下载不计费）。
+- **usage 提取（尽力而为）**：embeddings 读 `usage.prompt_tokens/total_tokens`；rerank 依次尝试 `meta.tokens` → `meta.billed_units` → `usage.total_tokens`；images 读 `usage.input_tokens/output_tokens`（OpenRouter 形状 `prompt_tokens/completion_tokens` 兜底；按图计费的厂商如 CogView 无 token 用量记 0）。TTS 按输入字符数记录（`input_chars`，仅统计用）；STT 优先读上游 `usage.seconds` / `duration`，否则解析 WAV/MP3/FLAC/M4A/Ogg 容器头。视频读任意形态的 `seconds`（字符串或数字）记入 `audio_seconds`（仅统计用）。
 - **流式**：embeddings/rerank 忽略 `stream` 字段（业界均无流式语义）；images 将 `stream` 原样透传（上游 gpt-image 系可能返回 SSE 渐进预览），网关为缓冲式转发，响应体与 Content-Type 原样回写，流式响应 usage 记 0。TTS 出站按上游 `Content-Type` 流式透传（`audio/*` 或 `text/event-stream`）；STT 入站全缓冲（`file` 是 multipart 首 part，目标 URL 依赖 `model`）。视频提交为缓冲式 JSON；下载为字节流透传。typed 端点同样走失败转移/熔断/统计/request_log 全链路（视频轮询/下载除外：它们是任务回查，不走选择器、不落 `request_log`），网关自身错误统一以 OpenAI error envelope 返回。
 - **视频任务映射**：`GET /v1/videos/{id}` 无法携带 `model`，故提交 2xx 且响应含 `id` 时写入 `video_task`（`video_id` 唯一，重复提交覆盖落点、不改 `created_at`）。未知 id 一律 404，绝不带密钥转发（否则网关退化为开放代理）。`video_task` 跟随 `log.retention_days` 清理，也随 `POST /api/maintenance/clear-logs` 清空。
 - **出站路径版本段**：base 由用户填写且必须自带版本前缀（OpenAI 式 `/v1`、智谱 `/v4`），出站一律 `baseURL + /<resource>`：chat `/chat/completions`、messages `/messages`、responses `/responses`、typed `/embeddings` `/rerank` `/images/generations` `/audio/speech` `/audio/transcriptions` `/videos`。网关不推断版本段，故 base 填 `https://api.anthropic.com/v1` 得到 `.../v1/messages`，填 `https://api.anthropic.com` 得到 `.../messages`。

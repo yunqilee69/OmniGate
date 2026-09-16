@@ -121,9 +121,7 @@ type Model struct {
 	CachedPrice   float64 `json:"cached_price" gorm:"not null;default:0"`               // 每 1M 命中缓存输入 token 价格；<=0 回退输入价
 	OutputPrice   float64 `json:"output_price" gorm:"not null;default:0"`               // 每 1M completion token 价格（billing_mode=token）
 	PerCallPrice  float64 `json:"per_call_price" gorm:"not null;default:0"`             // 每次调用价格（billing_mode=per_call）
-	AudioSecPrice float64 `json:"audio_sec_price" gorm:"not null;default:0"`            // 每音频秒价格（billing_mode=audio_second；STT 按输入音频时长计费）
-	CharPrice     float64 `json:"char_price" gorm:"not null;default:0"`                 // 每 1M 字符价格（billing_mode=char；TTS 按输入文本量计费）
-	BillingMode   string  `json:"billing_mode" gorm:"size:16;not null;default:'token'"` // token=按量 | per_call=按次 | audio_second=按音频秒 | char=按输入字符
+	BillingMode   string  `json:"billing_mode" gorm:"size:16;not null;default:'token'"` // token=按量 | per_call=按次
 	PriceCurrency string  `json:"price_currency" gorm:"size:8;not null;default:'USD'"`  // 价格币种：USD | CNY；计费时统一折算为 USD 入库
 	// （保留字段，熔断状态机已退役，不再被写入/读取——禁用粒度见 ModelKeyBan）
 	Status        string `json:"status" gorm:"size:32;not null;default:active"`

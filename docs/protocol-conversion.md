@@ -512,8 +512,7 @@ images/tts/stt 同方针：**请求体直通，仅重写 `model` 字段**，不�
   `video_task` 的落点直连，而非重新做加权选择；也不产生 `request_log`（费用已在
   提交时结算，轮询是客户端行为，不该刷统计）。
 - **计费**：推荐 `billing_mode=per_call`（提交成功即计一次）。上游回显 `seconds`
-  （Sora 为字符串 `"8"`，也有厂商写数字）时记入 `audio_seconds`，可配
-  `audio_second` 按秒计费。
+  （Sora 为字符串 `"8"`，也有厂商写数字）时记入 `audio_seconds`（仅统计用）。
 - **保留期**：`video_task` 跟随 `log_retention_days` 清理；映射被清后旧 id 回查 404。
 - **模型上游要求**：`base_url` 需为暴露 `/videos` 族的端点（如
   `https://api.openai.com/v1`）。`body_override` 可改提交体字段；提交与回查路径均按

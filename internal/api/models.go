@@ -25,7 +25,7 @@ type modelResp struct {
 var validProtocols = map[string]bool{"completions": true, "responses": true, "messages": true}
 var validCurrencies = map[string]bool{"USD": true, "CNY": true}
 var validModelTypes = map[string]bool{"chat": true, "embedding": true, "rerank": true, "image": true, "tts": true, "stt": true, "video": true}
-var validBillingModes = map[string]bool{"token": true, "per_call": true, "audio_second": true, "char": true}
+var validBillingModes = map[string]bool{"token": true, "per_call": true}
 
 type modelCreateReq struct {
 	ProviderID    int64   `json:"provider_id"`
@@ -36,8 +36,6 @@ type modelCreateReq struct {
 	CachedPrice   float64 `json:"cached_price"`
 	OutputPrice   float64 `json:"output_price"`
 	PerCallPrice  float64 `json:"per_call_price"`
-	AudioSecPrice float64 `json:"audio_sec_price"`
-	CharPrice     float64 `json:"char_price"`
 	BillingMode   string  `json:"billing_mode"`
 	PriceCurrency string  `json:"price_currency"`
 	KeyIDs        []int64 `json:"key_ids"`
@@ -164,10 +162,10 @@ func (s *Server) createModel(w http.ResponseWriter, r *http.Request) {
 		req.BillingMode = "token"
 	}
 	if !validBillingModes[req.BillingMode] {
-		writeErr(w, http.StatusBadRequest, "bad_request", "billing_mode must be token, per_call, audio_second or char")
+		writeErr(w, http.StatusBadRequest, "bad_request", "billing_mode must be token or per_call")
 		return
 	}
-	if req.InputPrice < 0 || req.CachedPrice < 0 || req.OutputPrice < 0 || req.PerCallPrice < 0 || req.AudioSecPrice < 0 || req.CharPrice < 0 {
+	if req.InputPrice < 0 || req.CachedPrice < 0 || req.OutputPrice < 0 || req.PerCallPrice < 0 {
 		writeErr(w, http.StatusBadRequest, "bad_request", "prices must not be negative")
 		return
 	}
@@ -207,7 +205,7 @@ func (s *Server) createModel(w http.ResponseWriter, r *http.Request) {
 		ProviderID: req.ProviderID, Name: req.Name, Type: req.Type, Protocol: req.Protocol,
 		ApiPath: req.ApiPath, BodyOverride: req.BodyOverride,
 		InputPrice: req.InputPrice, CachedPrice: req.CachedPrice, OutputPrice: req.OutputPrice,
-		PerCallPrice: req.PerCallPrice, AudioSecPrice: req.AudioSecPrice, CharPrice: req.CharPrice,
+		PerCallPrice: req.PerCallPrice,
 		BillingMode: req.BillingMode, PriceCurrency: req.PriceCurrency, Status: "active",
 	}
 	err := s.store.DB.Transaction(func(tx *gorm.DB) error {
@@ -245,8 +243,6 @@ type modelUpdateReq struct {
 	CachedPrice   *float64 `json:"cached_price"`
 	OutputPrice   *float64 `json:"output_price"`
 	PerCallPrice  *float64 `json:"per_call_price"`
-	AudioSecPrice *float64 `json:"audio_sec_price"`
-	CharPrice     *float64 `json:"char_price"`
 	BillingMode   *string  `json:"billing_mode"`
 	ApiPath       *string  `json:"api_path"`
 	BodyOverride  *string  `json:"body_override"`
@@ -341,23 +337,9 @@ func (s *Server) updateModel(w http.ResponseWriter, r *http.Request) {
 		}
 		simple["per_call_price"] = *req.PerCallPrice
 	}
-	if req.AudioSecPrice != nil {
-		if *req.AudioSecPrice < 0 {
-			writeErr(w, http.StatusBadRequest, "bad_request", "audio_sec_price must not be negative")
-			return
-		}
-		simple["audio_sec_price"] = *req.AudioSecPrice
-	}
-	if req.CharPrice != nil {
-		if *req.CharPrice < 0 {
-			writeErr(w, http.StatusBadRequest, "bad_request", "char_price must not be negative")
-			return
-		}
-		simple["char_price"] = *req.CharPrice
-	}
 	if req.BillingMode != nil {
 		if !validBillingModes[*req.BillingMode] {
-			writeErr(w, http.StatusBadRequest, "bad_request", "billing_mode must be token, per_call, audio_second or char")
+			writeErr(w, http.StatusBadRequest, "bad_request", "billing_mode must be token or per_call")
 			return
 		}
 		simple["billing_mode"] = *req.BillingMode

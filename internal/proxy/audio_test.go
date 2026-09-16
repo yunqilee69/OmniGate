@@ -92,7 +92,7 @@ func TestTTSBinaryPassthrough(t *testing.T) {
 		_, _ = w.Write(wantAudio)
 	}))
 	defer up.Close()
-	seedAudioRoute(t, st, up.URL, "speak", "tts", "tts-1", store.Model{BillingMode: "char", CharPrice: 1e6})
+	seedAudioRoute(t, st, up.URL, "speak", "tts", "tts-1", store.Model{})
 
 	buf, _ := json.Marshal(map[string]any{"model": "speak", "input": "你好", "voice": "alloy"})
 	req := httptest.NewRequest(http.MethodPost, "/v1/audio/speech", bytes.NewReader(buf))
@@ -115,8 +115,8 @@ func TestTTSBinaryPassthrough(t *testing.T) {
 	if lg.Endpoint != "tts" || lg.InputChars != 2 || lg.Status != "success" {
 		t.Errorf("log mismatch: %+v", lg)
 	}
-	if lg.Cost != 2 { // 2 chars × 1e6 / 1e6
-		t.Errorf("cost = %v, want 2", lg.Cost)
+	if lg.Cost != 0 {
+		t.Errorf("cost = %v, want 0 (no billing mode)", lg.Cost)
 	}
 }
 
@@ -195,9 +195,7 @@ func TestSTTMultipartRewriteAndUsage(t *testing.T) {
 		fmt.Fprint(w, `{"text":"hello","language":"en","duration":0.1,"usage":{"type":"duration","seconds":0.1}}`)
 	}))
 	defer up.Close()
-	seedAudioRoute(t, st, up.URL, "transcribe", "stt", "whisper-1", store.Model{
-		BillingMode: "audio_second", AudioSecPrice: 10,
-	})
+	seedAudioRoute(t, st, up.URL, "transcribe", "stt", "whisper-1", store.Model{})
 
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
@@ -228,8 +226,8 @@ func TestSTTMultipartRewriteAndUsage(t *testing.T) {
 	if lg.Endpoint != "stt" || lg.AudioSeconds != 0.1 || lg.Status != "success" {
 		t.Errorf("log mismatch: %+v", lg)
 	}
-	if lg.Cost != 1 { // 0.1s × 10
-		t.Errorf("cost = %v, want 1", lg.Cost)
+	if lg.Cost != 0 {
+		t.Errorf("cost = %v, want 0 (no billing mode)", lg.Cost)
 	}
 }
 
@@ -241,9 +239,7 @@ func TestSTTLocalDurationFallback(t *testing.T) {
 		fmt.Fprint(w, `{"text":"hi"}`)
 	}))
 	defer up.Close()
-	seedAudioRoute(t, st, up.URL, "transcribe2", "stt", "whisper-1", store.Model{
-		BillingMode: "audio_second", AudioSecPrice: 2,
-	})
+	seedAudioRoute(t, st, up.URL, "transcribe2", "stt", "whisper-1", store.Model{})
 
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
@@ -262,9 +258,6 @@ func TestSTTLocalDurationFallback(t *testing.T) {
 	lg := logs(t, st)[0]
 	if lg.AudioSeconds != 1 {
 		t.Errorf("local duration = %v, want 1", lg.AudioSeconds)
-	}
-	if lg.Cost != 2 {
-		t.Errorf("cost = %v, want 2", lg.Cost)
 	}
 }
 
