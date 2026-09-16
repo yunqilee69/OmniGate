@@ -66,6 +66,9 @@ func Open(path string) (*Store, error) {
 	if err := migrateErrorCodeRename(db); err != nil {
 		return nil, fmt.Errorf("migrate error_code rename: %w", err)
 	}
+	if err := migrateBillingModes(db); err != nil {
+		return nil, fmt.Errorf("migrate billing modes: %w", err)
+	}
 	st := &Store{DB: db}
 	st.reclaimPending()
 	return st, nil
@@ -262,6 +265,20 @@ func migrateErrorCodeRename(db *gorm.DB) error {
 				return err
 			}
 		}
+	}
+	return nil
+}
+
+// migrateBillingModes 归一历史计费模式：audio_second/char 已移除，不迁移会落入
+// token 分支——模型若残留 input/output 价（旧表单 preserve 会一并保存），STT/TTS
+// 流量会被按 token 误计费；且该值已不是管理台合法选项，UI 回显错乱。统一改为
+// per_call（按次，语义同为按使用计），价格由用户在管理台补配。幂等：无旧值则 0 行更新。
+func migrateBillingModes(db *gorm.DB) error {
+	if !db.Migrator().HasTable("model") {
+		return nil
+	}
+	if err := db.Exec(`UPDATE model SET billing_mode = 'per_call' WHERE billing_mode IN ('audio_second', 'char')`).Error; err != nil {
+		return fmt.Errorf("normalize billing_mode: %w", err)
 	}
 	return nil
 }
