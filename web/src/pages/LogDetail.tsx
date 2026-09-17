@@ -197,7 +197,7 @@ export default function LogDetail() {
         {content ? (
           <ContentTabs content={content} />
         ) : (
-          <Typography.Text type="secondary">{contentHint || '内容捕获未开启或该请求无捕获内容'}</Typography.Text>
+          <Typography.Text type="secondary">{contentHint || '该请求无捕获内容'}</Typography.Text>
         )}
       </Card>
     </div>

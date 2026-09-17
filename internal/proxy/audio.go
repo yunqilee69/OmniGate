@@ -84,7 +84,7 @@ func (h *Handler) serveAudio(w http.ResponseWriter, r *http.Request, kind audioK
 		return
 	}
 
-	captureOn := captureEnabled(rt, routeName, snap)
+	captureOn := captureInScope(rt, routeName, snap)
 	var cw *captureWriter
 	if captureOn {
 		cw = newCaptureWriter(w, 1<<20)
@@ -104,7 +104,7 @@ func (h *Handler) serveAudio(w http.ResponseWriter, r *http.Request, kind audioK
 			} else {
 				openAIError(w, 500, "route_check_error", err.Error(), nil)
 			}
-			h.maybeCapture(requestID, routeName, cw)
+			h.maybeCapture(requestID, routeName, cw, rt, "client_error", "route_denied")
 			return
 		}
 	}
@@ -138,7 +138,7 @@ func (h *Handler) serveAudio(w http.ResponseWriter, r *http.Request, kind audioK
 		h.writeLog(start, requestID, routeName, fallbackAtt, isStream,
 			res.status, res.errCode, res.usage, res.ttft, time.Since(start), priorFails, res.errorBody, true, vkID, pendingID, attempts)
 		cw.setAttempt(res)
-		h.maybeCapture(requestID, routeName, cw)
+		h.maybeCapture(requestID, routeName, cw, rt, res.status, res.errCode)
 		return true
 	}
 
@@ -159,7 +159,7 @@ func (h *Handler) serveAudio(w http.ResponseWriter, r *http.Request, kind audioK
 					"error", errAllBackendsUnavailable, usageInfo{}, 0, time.Since(start), priorFails, "", false, vkID, pendingID, attempts)
 				openAIError(w, http.StatusServiceUnavailable, errAllBackendsUnavailable,
 					"route '"+routeName+"' has no available "+kind.modelType+" type backends", statuses)
-				h.maybeCapture(requestID, routeName, cw)
+				h.maybeCapture(requestID, routeName, cw, rt, "error", errAllBackendsUnavailable)
 				return
 			}
 			break
@@ -194,7 +194,7 @@ func (h *Handler) serveAudio(w http.ResponseWriter, r *http.Request, kind audioK
 	if !last.committed {
 		openAIError(w, http.StatusBadGateway, errAllRetriesFailed,
 			"all attempts failed after "+strconv.Itoa(priorFails)+" retries (error sequence: "+strings.Join(errCodes, " → ")+")", nil)
-		h.maybeCapture(requestID, routeName, cw)
+		h.maybeCapture(requestID, routeName, cw, rt, last.status, last.errCode)
 		return
 	}
 	if last.att.Model.ID != 0 {
@@ -204,7 +204,7 @@ func (h *Handler) serveAudio(w http.ResponseWriter, r *http.Request, kind audioK
 		ct := last.respHeaders.Get("Content-Type")
 		cw.skipResponseBody(fmt.Sprintf("[binary audio response, content-type: %s]", ct))
 	}
-	h.maybeCapture(requestID, routeName, cw)
+	h.maybeCapture(requestID, routeName, cw, rt, last.status, last.errCode)
 }
 
 func parseAudioRequest(r *http.Request, kind audioKind, rt *config.Runtime) (audioReq, string, string, int) {

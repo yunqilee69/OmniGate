@@ -20,7 +20,7 @@
 | G3 | 提供商/密钥/模型实体 | Provider → ApiKey；模型与密钥多对多绑定（须同提供商）；模型内 key 轮询 |
 | G4 | 阶梯熔断 | 模型级：30s → 1m → 3m，连续 3 次禁用并明确报错；key 级：401/403 立即禁用，429 短冷却 |
 | G5 | 多维统计 | 次数 / token / 首字延迟 / 总耗时 / 费用，按 路由·模型·提供商·key·状态·时间 聚合 |
-| G6 | 隐私默认 | 默认仅记录元数据；请求内容捕获为显式开关（默认关，全局 + 按路由两级） |
+| G6 | 隐私默认 | 成功请求内容捕获为显式开关（默认关）；关闭时默认记录转发失败；全部实例无效不记 |
 | G7 | Web 管理界面 | 实体 CRUD、健康状态、手动解禁、统计报表、请求日志查询 |
 | G8 | 分层配置 + 热生效 | 启动层（监听地址、管理鉴权）在本地 config.yaml/命令行；运行层（熔断、限流、捕获等）全存 SQLite，管理面保存即生效 |
 
@@ -244,7 +244,7 @@ CREATE TABLE request_log_daily (
   PRIMARY KEY (day, route, model, provider, status)
 );
 
--- 内容日志（可选；全局+路由开关均开启时才写入；独立短保留期）
+-- 内容日志（可选；成功捕获需全局开关；关闭时仅记转发失败；独立短保留期）
 CREATE TABLE content_log (
   request_id             TEXT PRIMARY KEY,
   route                  TEXT NOT NULL,
@@ -486,7 +486,7 @@ GET  /api/stats/breakdown?dim=&from=&to=     # 按维度分组聚合（含错误
 
 # 请求日志
 GET  /api/logs?route=&model=&status=&from=&to=&page=&size=
-GET  /api/logs/{request_id}/content           # 内容捕获开启时查看请求/响应体与出站请求 URL（request_url）
+GET  /api/logs/{request_id}/content           # 查看捕获的请求/响应体与出站请求 URL（request_url）；关闭时失败请求仍可能有记录
 
 # 配置
 GET/PUT  /api/settings                        # §9 全部配置项；保存即热生效
@@ -527,7 +527,7 @@ POST /api/maintenance/clear-stats             # body {"confirm":true}；清空�
 ### 8.2 隐私设计
 
 - `request_log` **表结构上不存在任何请求/响应正文**——错误场景仅落 `error_code` + `error_body`（上游错误体截断至 2KB），默认物理上无法泄露
-- 内容捕获需 **全局开关 且（路由未配置白名单 或 路由在白名单内）** 双重条件，写入独立 `content_log` 表
+- 内容捕获：`capture.enabled` 只控制成功请求。关闭时默认记录真正转发失败（入站/出站全文进独立 `content_log`）；`all_backends_unavailable`（未实际出站）无论开关都不记。路由白名单对成功和失败同样生效。
 - 内容日志独立保留期（`capture.retention_days` 默认 3 天，独立于 `log.retention_days`）；保留期由后台任务每小时自动清理落实（启动 30 秒后先跑一轮），也可经 `POST /api/maintenance/cleanup` 手动触发
 - key 值仅存 `api_key` 表，日志与统计中只出现 `key_id`；内容捕获的出站请求 URL（`request_url`）同理——query 中命中 key/token/auth 等片段的参数值脱敏后再落库
 
@@ -560,8 +560,8 @@ POST /api/maintenance/clear-stats             # body {"confirm":true}；清空�
 | `ratelimit.key_cooldown_s` | `60` | 429 缺省冷却（有 Retry-After 时优先） |
 | `stream.idle_timeout_s` | `300` | 流式读取空闲超时 |
 | `stream.inject_usage` | `true` | 自动注入 include_usage 获取精确 token |
-| `capture.enabled` | `false` | 全局内容捕获开关 |
-| `capture.routes` | `[]` | 路由白名单（空=开启后全路由捕获） |
+| `capture.enabled` | `false` | 是否捕获成功请求；关闭时仍记转发失败 |
+| `capture.routes` | `[]` | 路由白名单（空=全路由；对成功和失败同样生效） |
 | `capture.retention_days` | `3` | 内容日志保留期 |
 | `log.retention_days` | `0`（永久） | 请求日志保留期，0=不清理；>0 时每小时自动清理 |
 | `affinity.enabled` | `false` | 会话亲和开关（同会话粘住上次成功模型，最大化上游缓存命中） |
@@ -582,7 +582,7 @@ POST /api/maintenance/clear-stats             # body {"confirm":true}；清空�
 | 配置中心 | 左右布局：左侧提供商卡片（选中高亮、编辑/删除）；右侧 Tab = 模型 / 密钥，内容随左侧选中过滤。模型表单含上游协议（openai/responses/anthropic）+ 绑定密钥多选 |
 | 路由管理 | 逻辑 modelId CRUD + 目标模型加权编辑器（可视化权重占比条） |
 | 统计报表 | 维度切换（路由/模型/提供商/key/状态）+ 时间范围；分位数延迟；错误码分布 |
-| 请求日志 | 筛选列表；详情抽屉（元数据 + 捕获内容查看，未开启时明确提示） |
+| 请求日志 | 筛选列表；详情抽屉（元数据 + 捕获内容查看；成功未开捕获 / 全部实例无效时明确提示） |
 | 设置 | 全部配置项表单；危险操作（清空统计）二次确认 |
 
 ---

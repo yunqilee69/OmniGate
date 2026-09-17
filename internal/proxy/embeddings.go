@@ -183,7 +183,7 @@ func (h *Handler) serveTyped(w http.ResponseWriter, r *http.Request, kind typedK
 		return
 	}
 
-	captureOn := captureEnabled(rt, routeName, snap)
+	captureOn := captureInScope(rt, routeName, snap)
 	var cw *captureWriter
 	if captureOn {
 		cw = newCaptureWriter(w, 1<<20)
@@ -200,7 +200,7 @@ func (h *Handler) serveTyped(w http.ResponseWriter, r *http.Request, kind typedK
 			} else {
 				openAIError(w, 500, "route_check_error", err.Error(), nil)
 			}
-			h.maybeCapture(requestID, routeName, cw)
+			h.maybeCapture(requestID, routeName, cw, rt, "client_error", "route_denied")
 			return
 		}
 	}
@@ -233,7 +233,7 @@ func (h *Handler) serveTyped(w http.ResponseWriter, r *http.Request, kind typedK
 		h.writeLog(start, requestID, routeName, fallbackAtt, false,
 			res.status, res.errCode, res.usage, res.ttft, time.Since(start), priorFails, res.errorBody, true, vkID, pendingID, attempts)
 		cw.setAttempt(res)
-		h.maybeCapture(requestID, routeName, cw)
+		h.maybeCapture(requestID, routeName, cw, rt, res.status, res.errCode)
 		return true
 	}
 
@@ -254,7 +254,7 @@ func (h *Handler) serveTyped(w http.ResponseWriter, r *http.Request, kind typedK
 					"error", errAllBackendsUnavailable, usageInfo{}, 0, time.Since(start), priorFails, "", false, vkID, pendingID, attempts)
 				openAIError(w, http.StatusServiceUnavailable, errAllBackendsUnavailable,
 					"route '"+routeName+"' has no available "+kind.modelType+" type backends", statuses)
-				h.maybeCapture(requestID, routeName, cw)
+				h.maybeCapture(requestID, routeName, cw, rt, "error", errAllBackendsUnavailable)
 				return
 			}
 			break
@@ -289,13 +289,13 @@ func (h *Handler) serveTyped(w http.ResponseWriter, r *http.Request, kind typedK
 	if !last.committed {
 		openAIError(w, http.StatusBadGateway, errAllRetriesFailed,
 			"all attempts failed after "+strconv.Itoa(priorFails)+" retries (error sequence: "+strings.Join(errCodes, " → ")+")", nil)
-		h.maybeCapture(requestID, routeName, cw)
+		h.maybeCapture(requestID, routeName, cw, rt, last.status, last.errCode)
 		return
 	}
 	if last.att.Model.ID != 0 {
 		cw.setAttempt(last)
 	}
-	h.maybeCapture(requestID, routeName, cw)
+	h.maybeCapture(requestID, routeName, cw, rt, last.status, last.errCode)
 }
 
 // typedAttempt 单次转发：出站固定 OpenAI 风格 Bearer 头 + kind.path 路径，

@@ -10,7 +10,7 @@ import (
 	"github.com/cloudomni/omnigate/internal/store"
 )
 
-// TestContentCaptureOffByDefault：开关关闭时不写 content_log（隐私默认）。
+// TestContentCaptureOffByDefault：开关关闭时成功请求不写 content_log（隐私默认）。
 func TestContentCaptureOffByDefault(t *testing.T) {
 	st, h, vkToken := newTestStackWithVK(t)
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -256,6 +256,156 @@ func TestContentCaptureDirectProviderModelWhitelist(t *testing.T) {
 	}
 	if cl.Route != "SeekAI/deepseek-v4" {
 		t.Fatalf("content_log.route = %q", cl.Route)
+	}
+}
+
+// TestContentCaptureOffRecordsForwardedFailure：开关关闭时仍记录真正转发失败的入站/出站全文。
+func TestContentCaptureOffRecordsForwardedFailure(t *testing.T) {
+	st, h, vkToken := newTestStackWithVK(t)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":{"message":"upstream is on fire"}}`))
+	}))
+	defer up.Close()
+
+	p := store.Provider{Name: "cap-fail-prov", BaseURL: up.URL, TimeoutMs: 3000}
+	st.DB.Create(&p)
+	m := store.Model{ProviderID: p.ID, Name: "m"}
+	st.DB.Create(&m)
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-1", Status: "active"}
+	st.DB.Create(&k)
+	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k.ID})
+	rt := store.Route{Name: "glm-pool"}
+	st.DB.Create(&rt)
+	st.DB.Create(&store.RouteTarget{RouteID: rt.ID, ModelID: m.ID, Weight: 1})
+
+	resp := postWithAuth(t, h, chatBody(false), vkToken)
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("upstream 500 should surface as 502, got %d", resp.StatusCode)
+	}
+
+	var cl store.ContentLog
+	if err := st.DB.First(&cl).Error; err != nil {
+		t.Fatalf("forwarded failure must write content_log when capture is off: %v", err)
+	}
+	if !strings.Contains(cl.ClientRequestBody, `"model":"glm-pool"`) {
+		t.Fatalf("client_request_body missing inbound model: %s", cl.ClientRequestBody)
+	}
+	if cl.RequestURL == "" || !strings.Contains(cl.RequestBody, `"model":"m"`) {
+		t.Fatalf("outbound snapshot missing: url=%q body=%s", cl.RequestURL, cl.RequestBody)
+	}
+	// 可重试 5xx 最终写给客户端的是 all_retries_failed；上游错误体在 request_log.error_body。
+	if !strings.Contains(cl.ResponseBody, "all_retries_failed") {
+		t.Fatalf("response_body missing gateway failure: %s", cl.ResponseBody)
+	}
+	var log store.RequestLog
+	if err := st.DB.Where("request_id = ?", cl.RequestID).First(&log).Error; err != nil {
+		t.Fatalf("request_log missing: %v", err)
+	}
+	if !strings.Contains(log.ErrorBody, "upstream is on fire") {
+		t.Fatalf("request_log.error_body missing upstream error: %s", log.ErrorBody)
+	}
+}
+
+// TestContentCaptureSkipsAllBackendsUnavailable：全部实例无效从未出站，无论开关都不写 content_log。
+func TestContentCaptureSkipsAllBackendsUnavailable(t *testing.T) {
+	st, rtm := newStackWithRTM(t)
+	p := store.Provider{Name: "cap-all-prov", BaseURL: "http://127.0.0.1:1"}
+	st.DB.Create(&p)
+	m := store.Model{ProviderID: p.ID, Name: "m"}
+	st.DB.Create(&m)
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-1", Status: "active"}
+	st.DB.Create(&k)
+	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k.ID})
+	st.DB.Create(&store.ModelKeyBan{ModelID: m.ID, KeyID: k.ID, Status: "perm_banned", BanReason: "test"})
+	rt := store.Route{Name: "glm-pool"}
+	st.DB.Create(&rt)
+	st.DB.Create(&store.RouteTarget{RouteID: rt.ID, ModelID: m.ID, Weight: 1})
+
+	if err := rtm.Update(map[string]json.RawMessage{
+		"capture.enabled": json.RawMessage(`true`),
+	}); err != nil {
+		t.Fatalf("enable capture: %v", err)
+	}
+
+	resp := post(t, hWithRTM(st, rtm), chatBody(false))
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("all backends down should be 503, got %d", resp.StatusCode)
+	}
+	var n int64
+	st.DB.Model(&store.ContentLog{}).Count(&n)
+	if n != 0 {
+		t.Fatalf("all_backends_unavailable must not write content_log, got %d", n)
+	}
+}
+
+// TestContentCaptureOffRespectsWhitelistOnFailure：关闭时失败捕获仍受白名单约束。
+func TestContentCaptureOffRespectsWhitelistOnFailure(t *testing.T) {
+	st, rtm := newStackWithRTM(t)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":{"message":"boom"}}`))
+	}))
+	defer up.Close()
+
+	p := store.Provider{Name: "cap-wl-fail", BaseURL: up.URL, TimeoutMs: 3000}
+	st.DB.Create(&p)
+	m := store.Model{ProviderID: p.ID, Name: "m"}
+	st.DB.Create(&m)
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-1", Status: "active"}
+	st.DB.Create(&k)
+	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k.ID})
+	rt := store.Route{Name: "glm-pool"}
+	st.DB.Create(&rt)
+	st.DB.Create(&store.RouteTarget{RouteID: rt.ID, ModelID: m.ID, Weight: 1})
+
+	if err := rtm.Update(map[string]json.RawMessage{
+		"capture.routes": json.RawMessage(`["some-other-route"]`),
+	}); err != nil {
+		t.Fatalf("set whitelist: %v", err)
+	}
+
+	resp := post(t, hWithRTM(st, rtm), chatBody(false))
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("upstream 500 should surface as 502, got %d", resp.StatusCode)
+	}
+	var n int64
+	st.DB.Model(&store.ContentLog{}).Count(&n)
+	if n != 0 {
+		t.Fatalf("whitelist exclude: failed request must not write content_log, got %d", n)
+	}
+}
+
+// TestContentCaptureOffRecordsClientError：上游 400 已转发，关闭时也记 content_log。
+func TestContentCaptureOffRecordsClientError(t *testing.T) {
+	st, h, vkToken := newTestStackWithVK(t)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":{"message":"bad prompt"}}`))
+	}))
+	defer up.Close()
+
+	p := store.Provider{Name: "cap-ce-prov", BaseURL: up.URL, TimeoutMs: 3000}
+	st.DB.Create(&p)
+	m := store.Model{ProviderID: p.ID, Name: "m"}
+	st.DB.Create(&m)
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-1", Status: "active"}
+	st.DB.Create(&k)
+	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k.ID})
+	rt := store.Route{Name: "glm-pool"}
+	st.DB.Create(&rt)
+	st.DB.Create(&store.RouteTarget{RouteID: rt.ID, ModelID: m.ID, Weight: 1})
+
+	resp := postWithAuth(t, h, chatBody(false), vkToken)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("upstream 400 should pass through, got %d", resp.StatusCode)
+	}
+	var cl store.ContentLog
+	if err := st.DB.First(&cl).Error; err != nil {
+		t.Fatalf("client_error must write content_log when capture is off: %v", err)
+	}
+	if !strings.Contains(cl.ResponseBody, "bad prompt") {
+		t.Fatalf("response_body missing upstream 400: %s", cl.ResponseBody)
 	}
 }
 

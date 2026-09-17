@@ -285,18 +285,29 @@ export default function Settings() {
             {/* 日志与捕获 */}
             {activeSection === 'capture' && (
               <>
-                <Form.Item label={<span>内容捕获（默认关闭，仅元数据落库）</span>} name="capture.enabled" valuePropName="checked">
+                <Form.Item
+                  label={<span>捕获成功请求<HelpIcon tip="关闭时默认记录真正转发失败的请求/响应，便于排查。路由全部实例无效（未发出上游请求）无论开关都不记。开启后成功失败都记。" /></span>}
+                  name="capture.enabled"
+                  valuePropName="checked"
+                >
                   <Switch />
                 </Form.Item>
-                {captureOn && (
+                {captureOn ? (
                   <Alert
                     type="warning"
                     showIcon
                     style={{ marginBottom: 16 }}
-                    message="开启后将记录请求/响应全文到本地 SQLite（content_log 表），注意敏感数据暴露风险"
+                    message="开启后成功请求的全文也会写入本地 SQLite（content_log），注意敏感数据暴露风险"
+                  />
+                ) : (
+                  <Alert
+                    type="info"
+                    showIcon
+                    style={{ marginBottom: 16 }}
+                    message="关闭时仍会记录转发失败的请求/响应（受白名单与保留期约束）；成功请求与全部实例无效不记"
                   />
                 )}
-                <Form.Item label={<span>捕获路由白名单（空 = 全部路由，含 provider/model 直达）</span>} name="capture.routes">
+                <Form.Item label={<span>捕获路由白名单（空 = 全部路由，含 provider/model 直达；对成功和失败同样生效）</span>} name="capture.routes">
                   <Select
                     mode="tags"
                     placeholder="逻辑路由名或 provider/model"

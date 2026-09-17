@@ -162,10 +162,10 @@ type attemptResult struct {
 	retryAfterS int
 	streamBroke bool
 	errorBody   string      // 上游错误响应体摘要（< 2KB）；仅错误路径填充
-	respHeaders http.Header // 上游响应头快照；内容捕获开启时随 content_log 落库
-	reqURL      string      // 出站请求完整 URL（含 path 与 query，query 密钥参数已脱敏）；内容捕获开启时随 content_log 落库
-	reqHeaders  string      // 出站请求头快照（OmniGate → 上游，格式化+脱敏）；内容捕获开启时随 content_log 落库
-	reqBody     []byte      // 出站请求体（协议转换/model 替换后实际发送的字节）；内容捕获开启时随 content_log 落库
+	respHeaders http.Header // 上游响应头快照；范围内请求随 content_log 落库
+	reqURL      string      // 出站请求完整 URL（含 path 与 query，query 密钥参数已脱敏）；范围内请求随 content_log 落库
+	reqHeaders  string      // 出站请求头快照（OmniGate → 上游，格式化+脱敏）；范围内请求随 content_log 落库
+	reqBody     []byte      // 出站请求体（协议转换/model 替换后实际发送的字节）；范围内请求随 content_log 落库
 }
 
 func openAIError(w http.ResponseWriter, status int, code, msg string, detail any) {
@@ -228,10 +228,10 @@ func snapshotDirectTarget(snap *router.Snapshot) (provider, model string, ok boo
 	return p.Name, m.Name, true
 }
 
-// captureEnabled 内容捕获开关：全局开启且（白名单空=全捕获，或命中路由名 / 直达 provider/model）。
-// 直达请求 routeName 是 "SeekAI/deepseek-..."，白名单勾选逻辑路由或物理模型名都应命中。
-func captureEnabled(rt *config.Runtime, routeName string, snap *router.Snapshot) bool {
-	if rt == nil || !rt.CaptureEnabled {
+// captureInScope 内容捕获范围：白名单空=全路由，或命中逻辑路由名 / 直达 provider/model / 物理模型名。
+// 与 CaptureEnabled 无关——关闭时失败请求仍可能落 content_log。
+func captureInScope(rt *config.Runtime, routeName string, snap *router.Snapshot) bool {
+	if rt == nil {
 		return false
 	}
 	if len(rt.CaptureRoutes) == 0 {
@@ -244,6 +244,19 @@ func captureEnabled(rt *config.Runtime, routeName string, snap *router.Snapshot)
 		return containsStr(rt.CaptureRoutes, p+"/"+m) || containsStr(rt.CaptureRoutes, m)
 	}
 	return false
+}
+
+// shouldWriteCapture 是否把本次缓冲写入 content_log。
+// CaptureEnabled 只控制成功请求；关闭时默认记录真正转发失败。
+// all_backends_unavailable 从未出站，无论开关都不记。
+func shouldWriteCapture(rt *config.Runtime, status, errCode string, forwarded bool) bool {
+	if errCode == errAllBackendsUnavailable {
+		return false
+	}
+	if rt != nil && rt.CaptureEnabled {
+		return true
+	}
+	return status != "success" && forwarded
 }
 
 // emptyAttemptFor 在没有实际转发时构造 Attempt：直达路径填快照里的物理提供商/模型，便于 all_backends 日志可筛。
@@ -397,7 +410,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	rt := h.rt.Snapshot()
-	captureOn := captureEnabled(rt, routeName, snap)
+	captureOn := captureInScope(rt, routeName, snap)
 	var cw *captureWriter
 	if captureOn {
 		cw = newCaptureWriter(w, 1<<20)
@@ -443,7 +456,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.writeLog(start, requestID, routeName, fallbackAtt, isStream,
 			res.status, res.errCode, res.usage, res.ttft, time.Since(start), priorFails, res.errorBody, true, vkID, pendingID, attempts)
 		cw.setAttempt(res)
-		h.maybeCapture(requestID, routeName, cw)
+		h.maybeCapture(requestID, routeName, cw, rt, res.status, res.errCode)
 		return true
 	}
 
@@ -464,7 +477,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					"error", errAllBackendsUnavailable, usageInfo{}, 0, time.Since(start), priorFails, "", false, vkID, pendingID, attempts)
 				openAIError(w, http.StatusServiceUnavailable, errAllBackendsUnavailable,
 					fmt.Sprintf("route '%s' has no available backends", routeName), statuses)
-				h.maybeCapture(requestID, routeName, cw)
+				h.maybeCapture(requestID, routeName, cw, rt, "error", errAllBackendsUnavailable)
 				return
 			}
 			break
@@ -517,7 +530,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if last.att.Model.ID != 0 {
 		cw.setAttempt(last)
 	}
-	h.maybeCapture(requestID, routeName, cw)
+	h.maybeCapture(requestID, routeName, cw, rt, last.status, last.errCode)
 }
 
 func (h *Handler) attempt(w http.ResponseWriter, r *http.Request, req map[string]any,
@@ -1140,8 +1153,11 @@ func (cw *captureWriter) setClientReq(h http.Header, body []byte) {
 }
 
 // maybeCapture 落 content_log：客户端入站请求、出站请求（OmniGate → 上游）与上游响应。
-func (h *Handler) maybeCapture(requestID, route string, cw *captureWriter) {
+func (h *Handler) maybeCapture(requestID, route string, cw *captureWriter, rt *config.Runtime, status, errCode string) {
 	if cw == nil {
+		return
+	}
+	if !shouldWriteCapture(rt, status, errCode, cw.reqURL != "") {
 		return
 	}
 	respBody := cw.Body()
@@ -1331,7 +1347,7 @@ func (h *Handler) nativeEndpoint(w http.ResponseWriter, r *http.Request, endpoin
 		return
 	}
 
-	captureOn := captureEnabled(rt, routeName, snap)
+	captureOn := captureInScope(rt, routeName, snap)
 	var cw *captureWriter
 	if captureOn {
 		cw = newCaptureWriter(w, 1<<20)
@@ -1342,7 +1358,7 @@ func (h *Handler) nativeEndpoint(w http.ResponseWriter, r *http.Request, endpoin
 	if snap.Route.Endpoint != endpoint {
 		openAIError(w, http.StatusBadRequest, "endpoint_mismatch",
 			fmt.Sprintf("route '%s' is configured for endpoint '%s', but you called '%s'", routeName, snap.Route.Endpoint, endpoint), nil)
-		h.maybeCapture(requestID, routeName, cw)
+		h.maybeCapture(requestID, routeName, cw, rt, "client_error", "endpoint_mismatch")
 		return
 	}
 
@@ -1355,7 +1371,7 @@ func (h *Handler) nativeEndpoint(w http.ResponseWriter, r *http.Request, endpoin
 			} else {
 				openAIError(w, 500, "route_check_error", err.Error(), nil)
 			}
-			h.maybeCapture(requestID, routeName, cw)
+			h.maybeCapture(requestID, routeName, cw, rt, "client_error", "route_denied")
 			return
 		}
 	}
@@ -1387,7 +1403,7 @@ func (h *Handler) nativeEndpoint(w http.ResponseWriter, r *http.Request, endpoin
 		h.writeLog(start, requestID, routeName, fallbackAtt, isStream,
 			res.status, res.errCode, res.usage, res.ttft, time.Since(start), priorFails, res.errorBody, true, vkID, pendingID, attempts)
 		cw.setAttempt(res)
-		h.maybeCapture(requestID, routeName, cw)
+		h.maybeCapture(requestID, routeName, cw, rt, res.status, res.errCode)
 		return true
 	}
 
@@ -1408,7 +1424,7 @@ func (h *Handler) nativeEndpoint(w http.ResponseWriter, r *http.Request, endpoin
 					"error", errAllBackendsUnavailable, usageInfo{}, 0, time.Since(start), priorFails, "", false, vkID, pendingID, attempts)
 				openAIError(w, http.StatusServiceUnavailable, errAllBackendsUnavailable,
 					fmt.Sprintf("route '%s' has no available backends", routeName), statuses)
-				h.maybeCapture(requestID, routeName, cw)
+				h.maybeCapture(requestID, routeName, cw, rt, "error", errAllBackendsUnavailable)
 				return
 			}
 			break
@@ -1446,13 +1462,13 @@ func (h *Handler) nativeEndpoint(w http.ResponseWriter, r *http.Request, endpoin
 	if !last.committed {
 		openAIError(w, http.StatusBadGateway, errAllRetriesFailed,
 			fmt.Sprintf("all attempts failed after %d retries (error sequence: %s)", priorFails, strings.Join(errCodes, " → ")), nil)
-		h.maybeCapture(requestID, routeName, cw)
+		h.maybeCapture(requestID, routeName, cw, rt, last.status, last.errCode)
 		return
 	}
 	if last.att.Model.ID != 0 {
 		cw.setAttempt(last)
 	}
-	h.maybeCapture(requestID, routeName, cw)
+	h.maybeCapture(requestID, routeName, cw, rt, last.status, last.errCode)
 }
 
 // nativeAttempt 原生协议的单次转发尝试（请求体直通，不做协议转换）。

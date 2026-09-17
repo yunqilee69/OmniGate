@@ -790,19 +790,31 @@ func (s *Server) getLogContent(w http.ResponseWriter, r *http.Request) {
 	var cl store.ContentLog
 	err := s.store.DB.Where("request_id = ?", requestID).First(&cl).Error
 	if err != nil {
-		captureOn := false
-		var row store.AppConfig
-		if e := s.store.DB.Where("`key` = ?", "capture.enabled").First(&row).Error; e == nil {
-			captureOn = row.Value == "true"
-		}
-		hint := "内容捕获未开启（可在 设置 中启用）"
-		if captureOn {
-			hint = "该请求无捕获内容（路由不在白名单或捕获前请求）"
-		}
-		writeErr(w, http.StatusNotFound, "no_content", hint)
+		writeErr(w, http.StatusNotFound, "no_content", contentCaptureHint(s, requestID))
 		return
 	}
 	writeJSON(w, http.StatusOK, cl)
+}
+
+func contentCaptureHint(s *Server, requestID string) string {
+	captureOn := false
+	var row store.AppConfig
+	if e := s.store.DB.Where("`key` = ?", "capture.enabled").First(&row).Error; e == nil {
+		captureOn = row.Value == "true"
+	}
+	var log store.RequestLog
+	if e := s.store.DB.Where("request_id = ?", requestID).First(&log).Error; e == nil {
+		if log.ErrorCode == "all_backends_unavailable" {
+			return "未实际转发（全部实例无效），不捕获内容"
+		}
+		if log.Status == "success" && !captureOn {
+			return "成功请求未捕获（可在设置中开启捕获成功请求）"
+		}
+	}
+	if captureOn {
+		return "该请求无捕获内容（路由不在白名单或捕获前请求）"
+	}
+	return "该请求无捕获内容（路由不在白名单、未转发失败，或捕获前请求）"
 }
 
 func (s *Server) getLogByID(w http.ResponseWriter, r *http.Request) {

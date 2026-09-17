@@ -49,3 +49,43 @@ func TestLogContentRoute(t *testing.T) {
 		t.Fatalf("expect no_content error code, got: %s", rec.Body.String())
 	}
 }
+
+func TestLogContentHintSuccessOff(t *testing.T) {
+	h, st, _ := newTestServerWithStore(t)
+	if err := st.DB.Create(&store.RequestLog{
+		RequestID: "req-ok-nocap", Route: "glm", Model: "m", Provider: "p", Status: "success",
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	rec := do(t, h, http.MethodGet, "/api/logs/req-ok-nocap/content", nil, "test-token")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("want 404, got %d — %s", rec.Code, rec.Body.String())
+	}
+	obj := decodeObj(t, rec)
+	errObj, _ := obj["error"].(map[string]any)
+	if errObj["code"] != "no_content" {
+		t.Fatalf("expect no_content, got: %s", rec.Body.String())
+	}
+	if msg, _ := errObj["message"].(string); msg != "成功请求未捕获（可在设置中开启捕获成功请求）" {
+		t.Fatalf("hint = %q", msg)
+	}
+}
+
+func TestLogContentHintAllBackends(t *testing.T) {
+	h, st, _ := newTestServerWithStore(t)
+	if err := st.DB.Create(&store.RequestLog{
+		RequestID: "req-all-down", Route: "glm", Model: "m", Provider: "p",
+		Status: "error", ErrorCode: "all_backends_unavailable",
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	rec := do(t, h, http.MethodGet, "/api/logs/req-all-down/content", nil, "test-token")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("want 404, got %d — %s", rec.Code, rec.Body.String())
+	}
+	obj := decodeObj(t, rec)
+	errObj, _ := obj["error"].(map[string]any)
+	if msg, _ := errObj["message"].(string); msg != "未实际转发（全部实例无效），不捕获内容" {
+		t.Fatalf("hint = %q", msg)
+	}
+}
