@@ -122,7 +122,7 @@ cd web && npm ci && npm run build
 - 两者日志输出到 `logs/backend.log` 和 `logs/frontend.log`
 - `Ctrl+C` 杀死整个进程树
 - 使用本地 `./data/omnigate.db` 和 `./config.yaml`
-- **dev 实例完全独立**：数据库在仓库内 `data/`（已 gitignore），`--listen` 固定 dev 端口，PID 文件随数据库落在 `data/omnigate.pid`，不读 `~/.omnigate/` 下的任何状态
+- **dev 实例完全独立**：数据库在仓库内 `data/`（已 gitignore），`--host`/`--port` 固定 dev 端口，PID 文件随数据库落在 `data/omnigate.pid`，不读 `~/.omnigate/` 下的任何状态
 - 操作 dev 实例：`./omnigate stop --db ./data/omnigate.db`、`./omnigate status --db ./data/omnigate.db`
 
 ### 测试

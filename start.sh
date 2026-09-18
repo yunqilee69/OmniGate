@@ -131,11 +131,11 @@ if port_busy "$BACKEND_PORT"; then
 else
   build_backend
   # 开发实例与用户实例完全隔离：数据库落在仓库内 data/（已 gitignore），
-  # 端口由 --listen 固定为 $BACKEND_PORT，不读 ~/.omnigate 下的任何状态。
+  # 端口由 --host/--port 固定为 $BACKEND_PORT，不读 ~/.omnigate 下的任何状态。
   # 后端通过 db 路径自动派生 PID 文件（data/omnigate.pid），与用户实例互不干扰。
   echo "[..] 启动后端 (config: $ROOT/config.yaml, db: $DATA_DIR/omnigate.db, listen: 127.0.0.1:$BACKEND_PORT)"
   run_bg "$BIN" --config "$ROOT/config.yaml" --db "$DATA_DIR/omnigate.db" \
-    --listen "127.0.0.1:$BACKEND_PORT" --log stdout --foreground \
+    --host 127.0.0.1 --port "$BACKEND_PORT" --log stdout --foreground \
     > "$LOG_DIR/backend.log" 2>&1
   wait_healthy "$BACKEND_PORT" "后端"
   # 启用 debug 模式

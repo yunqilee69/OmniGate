@@ -62,7 +62,7 @@ omnigate help              # 显示帮助信息
 
 ```bash
 omnigate start --foreground          # 前台运行（按 Ctrl+C 停止）
-omnigate start --listen 0.0.0.0:8080 # 自定义监听地址
+omnigate start --host 0.0.0.0 --port 8080 # 自定义监听地址/端口
 omnigate start --db ~/work/og.db     # 覆盖 db 路径（支持 ~ 展开）
 omnigate start --log stdout          # 仅输出到 stdout
 omnigate start --config ~/my.yaml    # 指定配置文件
@@ -189,7 +189,8 @@ curl http://localhost:17777/v1/chat/completions \
 
 ```yaml
 server:
-  listen: 127.0.0.1:17777   # 局域网访问改成 0.0.0.0
+  host: 127.0.0.1   # 局域网访问改成 0.0.0.0
+  port: 17777
 admin:
   username: ""              # 登录账号: 设置后 Web 管理台需登录
   password: ""              # 账号密码本身也可调 /v1 (Basic base64 编码)

@@ -49,7 +49,7 @@ omnigate help              # 显示帮助信息
 
 ```bash
 omnigate start --foreground          # 前台运行（按 Ctrl+C 停止）
-omnigate start --listen 0.0.0.0:8080 # 自定义监听地址
+omnigate start --host 0.0.0.0 --port 8080 # 自定义监听地址/端口
 omnigate start --db ~/work/og.db     # 覆盖 db 路径（支持 ~ 展开）
 omnigate start --log stdout          # 仅输出到 stdout
 omnigate start --config ~/my.yaml    # 指定配置文件

@@ -153,7 +153,8 @@ func printHelp() {
 	fmt.Println("  --db <path>         数据库文件路径 (默认: ~/.omnigate/omnigate.db)")
 	fmt.Println("  --config <path>     配置文件路径 (默认: ~/.omnigate/config.yaml)")
 	fmt.Println("  --log <path>        日志输出 (默认: ~/.omnigate/omnigate.log)")
-	fmt.Println("  --listen <addr>     监听地址 (覆盖配置文件)")
+	fmt.Println("  --host <addr>       监听地址 (覆盖 config.yaml server.host)")
+	fmt.Println("  --port <n>          监听端口 (覆盖 config.yaml server.port)")
 	fmt.Println("  --foreground        前台运行模式")
 	fmt.Println("  --version           显示版本信息")
 	fmt.Println()
@@ -194,17 +195,32 @@ func removePidFile(dbPath string) error {
 	return os.Remove(pidFilePath(dbPath))
 }
 
-// webAccessURL 根据启动层配置或 --listen 覆盖生成管理台 URL。
-// 配置读失败时回退默认 127.0.0.1:17777，避免启动横幅缺地址。
-func webAccessURL(cfgPath, listenOverride string) string {
-	if listenOverride != "" {
-		return config.DisplayURL(listenOverride) + "/manage"
+// resolveListen 决定实际绑定地址：--host / --port 分别覆盖 config.yaml 对应字段。
+func resolveListen(boot config.Bootstrap, hostOverride string, portOverride int) string {
+	if hostOverride != "" {
+		boot.Server.Host = hostOverride
 	}
+	if portOverride != 0 {
+		boot.Server.Port = portOverride
+	}
+	return boot.Listen()
+}
+
+// listenFromConfig 给尚未持有 Bootstrap 的命令（status）解析绑定地址。
+// 配置读失败时回退默认 127.0.0.1:17777，避免横幅缺地址。
+func listenFromConfig(cfgPath, hostOverride string, portOverride int) string {
 	boot, err := config.LoadBootstrap(expandHome(cfgPath))
 	if err != nil {
-		return config.DisplayURL("127.0.0.1:17777") + "/manage"
+		boot.Server.Host = "127.0.0.1"
+		boot.Server.Port = 17777
 	}
-	return config.DisplayURL(boot.Listen()) + "/manage"
+	return resolveListen(boot, hostOverride, portOverride)
+}
+
+// manageURL 把绑定地址转成浏览器可打开的管理台 URL。
+// 0.0.0.0 / :: 等通配绑定由 DisplayURL 换成 127.0.0.1，不等于实际监听地址。
+func manageURL(listen string) string {
+	return config.DisplayURL(listen) + "/manage"
 }
 
 func stopCommand() {
@@ -265,12 +281,14 @@ func statusCommand() {
 	}
 
 	if isProcessRunning(pid) {
+		listen := listenFromConfig(filepath.Join(appHomeDir(), "config.yaml"), "", 0)
 		fmt.Println("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
 		fmt.Printf("  OmniGate %s\n", version)
 		fmt.Println("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
 		fmt.Println("  状态: 运行中 ✓")
 		fmt.Printf("  PID: %d\n", pid)
-		fmt.Printf("  管理台: %s\n", webAccessURL(filepath.Join(appHomeDir(), "config.yaml"), ""))
+		fmt.Printf("  监听地址: %s\n", listen)
+		fmt.Printf("  管理台: %s\n", manageURL(listen))
 		fmt.Printf("  数据目录: %s\n", appHomeDir())
 		fmt.Println("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
 	} else {
@@ -284,13 +302,14 @@ func startCommand() {
 	appHome := appHomeDir()
 
 	var (
-		dbPath         string
-		cfgPath        string
-		logPath        string
-		listenOverride string
-		showVersion    bool
-		foreground     bool
-		isChild        bool
+		dbPath       string
+		cfgPath      string
+		logPath      string
+		hostOverride string
+		portOverride int
+		showVersion  bool
+		foreground   bool
+		isChild      bool
 	)
 
 	fs := flag.NewFlagSet("start", flag.ExitOnError)
@@ -300,8 +319,10 @@ func startCommand() {
 		"bootstrap config file path (auto-initialized with defaults on first run)")
 	fs.StringVar(&logPath, "log", filepath.Join(appHome, "omnigate.log"),
 		"log output: file path (default ~/.omnigate/omnigate.log) | stdout | stderr | off")
-	fs.StringVar(&listenOverride, "listen", "",
-		"override listen address from config.yaml (debug, highest priority)")
+	fs.StringVar(&hostOverride, "host", "",
+		"override server.host from config.yaml (highest priority)")
+	fs.IntVar(&portOverride, "port", 0,
+		"override server.port from config.yaml (highest priority)")
 	fs.BoolVar(&showVersion, "version", false,
 		"print version and exit")
 	fs.BoolVar(&foreground, "foreground", false,
@@ -332,6 +353,10 @@ func startCommand() {
 		fmt.Printf("omnigate %s (commit %s, built %s)\n", version, commit, date)
 		return
 	}
+	if portOverride != 0 && (portOverride < 1 || portOverride > 65535) {
+		fmt.Fprintf(os.Stderr, "invalid --port %d (want 1-65535)\n", portOverride)
+		os.Exit(1)
+	}
 
 	// PID 文件跟随数据库：先按 CLI > config.yaml 解析生效的 db 路径，
 	// 使开发实例与用户实例可同时运行且互不干扰。
@@ -340,6 +365,7 @@ func startCommand() {
 		fmt.Fprintf(os.Stderr, "load bootstrap config failed: %v\n", err)
 		os.Exit(1)
 	}
+	listen := resolveListen(boot, hostOverride, portOverride)
 	if !dbExplicit && boot.Database.Path != "" {
 		dbPath = expandHome(boot.Database.Path)
 	}
@@ -348,7 +374,8 @@ func startCommand() {
 	if !isChild {
 		if pid, err := readPidFile(dbPath); err == nil && isProcessRunning(pid) {
 			fmt.Printf("✗ 服务已在运行 (PID: %d)\n", pid)
-			fmt.Printf("  管理台: %s\n", webAccessURL(cfgPath, listenOverride))
+			fmt.Printf("  监听地址: %s\n", listen)
+			fmt.Printf("  管理台: %s\n", manageURL(listen))
 			fmt.Println("  使用 'omnigate status' 查看状态")
 			fmt.Println("  使用 'omnigate stop' 停止服务")
 			os.Exit(1)
@@ -389,7 +416,8 @@ func startCommand() {
 		fmt.Printf("  OmniGate %s\n", version)
 		fmt.Println("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
 		fmt.Printf("✓ 服务已在后台启动 (PID: %d)\n", cmd.Process.Pid)
-		fmt.Printf("  管理台: %s\n", webAccessURL(cfgPath, listenOverride))
+		fmt.Printf("  监听地址: %s\n", listen)
+		fmt.Printf("  管理台: %s\n", manageURL(listen))
 		fmt.Printf("  数据目录: %s\n", appHome)
 		fmt.Printf("  查看日志: tail -f %s\n", expandHome(logPath))
 		fmt.Println()
@@ -432,11 +460,6 @@ func startCommand() {
 	}
 	if logFile != nil {
 		defer logFile.Close()
-	}
-
-	listen := boot.Listen()
-	if listenOverride != "" {
-		listen = listenOverride
 	}
 
 	if dir := filepath.Dir(dbPath); dir != "" && dir != "." {
@@ -524,8 +547,7 @@ func startCommand() {
 	// 等待服务器就绪
 	<-serverReady
 
-	// 输出启动信息到 stdout（即使在守护模式下也输出）
-	accessURL := config.DisplayURL(listen) + "/manage"
+	accessURL := manageURL(listen)
 
 	shortCommit := commit
 	if len(commit) > 7 {
@@ -535,6 +557,7 @@ func startCommand() {
 	fmt.Println("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
 	fmt.Printf("  OmniGate %s (%s)\n", version, shortCommit)
 	fmt.Println("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+	fmt.Printf("  监听地址:  %s\n", listen)
 	fmt.Printf("  管理台:    %s\n", accessURL)
 	fmt.Printf("  数据目录:  %s\n", appHome)
 	fmt.Printf("  数据库:    %s\n", dbPath)

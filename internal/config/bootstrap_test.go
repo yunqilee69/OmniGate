@@ -36,6 +36,41 @@ func TestLoadBootstrapPasswordMode(t *testing.T) {
 	}
 }
 
+func TestLoadBootstrapHostPort(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cfg.yaml")
+	yaml := "server:\n  host: 0.0.0.0\n  port: 18080\n"
+	if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	boot, err := LoadBootstrap(path)
+	if err != nil {
+		t.Fatalf("load bootstrap: %v", err)
+	}
+	if boot.Server.Host != "0.0.0.0" || boot.Server.Port != 18080 {
+		t.Fatalf("server = %s:%d, want 0.0.0.0:18080", boot.Server.Host, boot.Server.Port)
+	}
+	if boot.Listen() != "0.0.0.0:18080" {
+		t.Fatalf("Listen() = %q, want 0.0.0.0:18080", boot.Listen())
+	}
+}
+
+func TestLoadBootstrapEnvOverrideListen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cfg.yaml")
+	yaml := "server:\n  host: 127.0.0.1\n  port: 17777\n"
+	if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SERVER_HOST", "0.0.0.0")
+	t.Setenv("SERVER_PORT", "19000")
+	boot, err := LoadBootstrap(path)
+	if err != nil {
+		t.Fatalf("load bootstrap: %v", err)
+	}
+	if boot.Listen() != "0.0.0.0:19000" {
+		t.Fatalf("Listen() = %q, want 0.0.0.0:19000 (env overrides yaml)", boot.Listen())
+	}
+}
+
 func TestLoadBootstrapAdminValidation(t *testing.T) {
 	for _, tc := range []struct {
 		name, yaml, wantErr string
