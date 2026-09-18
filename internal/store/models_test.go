@@ -103,3 +103,34 @@ func TestReservedHeaderKeysCoverAuthAndTransport(t *testing.T) {
 		}
 	}
 }
+
+func TestParseAndEncodeExposedTools(t *testing.T) {
+	all, names := ParseExposedTools("")
+	if !all || names != nil {
+		t.Fatalf("empty: all=%v names=%v", all, names)
+	}
+	all, names = ParseExposedTools("[]")
+	if all || len(names) != 0 {
+		t.Fatalf("empty list: all=%v names=%v", all, names)
+	}
+	all, names = ParseExposedTools(`["a","b"]`)
+	if all || len(names) != 2 || names[0] != "a" || names[1] != "b" {
+		t.Fatalf("list: all=%v names=%v", all, names)
+	}
+	if EncodeExposedTools(nil) != "" {
+		t.Fatalf("nil encode: %q", EncodeExposedTools(nil))
+	}
+	if got := EncodeExposedTools([]string{}); got != "[]" {
+		t.Fatalf("empty encode: %q", got)
+	}
+	if !ToolExposed("", "x") || !ToolExposed(`["x"]`, "x") || ToolExposed(`["x"]`, "y") || ToolExposed("[]", "x") {
+		t.Fatal("ToolExposed mismatch")
+	}
+	got, err := NormalizeExposedToolNames([]string{" a ", "b", "a", " b "})
+	if err != nil || len(got) != 2 || got[0] != "a" || got[1] != "b" {
+		t.Fatalf("normalize: %v %v", got, err)
+	}
+	if _, err := NormalizeExposedToolNames([]string{"ok", "  "}); err == nil {
+		t.Fatal("expected empty name error")
+	}
+}

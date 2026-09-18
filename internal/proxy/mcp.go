@@ -21,6 +21,7 @@ type mcpSession struct {
 	id         string
 	backends   map[int64]*MCPClient // backend_id → client
 	toolCache  map[string]int64     // tool_name → backend_id (用于 tools/call 路由)
+	exposed    map[int64]string     // backend_id → ExposedToolsJSON（空=全暴露）
 	createdAt  time.Time
 	lastUsedAt time.Time
 	mu         sync.RWMutex
@@ -169,7 +170,7 @@ func (h *Handler) Mcp(w http.ResponseWriter, r *http.Request) {
 	// 根据请求方法分发
 	switch r.Method {
 	case http.MethodPost:
-		h.mcpPost(w, r, routeName, backends)
+		h.mcpPost(w, r, routeName, backends, mcpTargets)
 	case http.MethodGet:
 		h.mcpGet(w, r, routeName)
 	case http.MethodDelete:
@@ -180,7 +181,7 @@ func (h *Handler) Mcp(w http.ResponseWriter, r *http.Request) {
 }
 
 // mcpPost 处理 POST 请求（JSON-RPC）。
-func (h *Handler) mcpPost(w http.ResponseWriter, r *http.Request, routeName string, backends []store.MCPBackend) {
+func (h *Handler) mcpPost(w http.ResponseWriter, r *http.Request, routeName string, backends []store.MCPBackend, mcpTargets []store.RouteMcpTarget) {
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		openAIError(w, http.StatusBadRequest, "invalid_request", "failed to read body", nil)
@@ -198,7 +199,7 @@ func (h *Handler) mcpPost(w http.ResponseWriter, r *http.Request, routeName stri
 
 	switch req.Method {
 	case "initialize":
-		h.mcpInitialize(w, r, ctx, req, routeName, backends)
+		h.mcpInitialize(w, r, ctx, req, routeName, backends, mcpTargets)
 	case "tools/list":
 		h.mcpToolsList(w, ctx, req, sessionID, backends)
 	case "tools/call":
@@ -210,24 +211,28 @@ func (h *Handler) mcpPost(w http.ResponseWriter, r *http.Request, routeName stri
 }
 
 // mcpInitialize 处理 initialize 请求。
-func (h *Handler) mcpInitialize(w http.ResponseWriter, r *http.Request, ctx context.Context, req jsonRPCRequest, routeName string, backends []store.MCPBackend) {
+func (h *Handler) mcpInitialize(w http.ResponseWriter, r *http.Request, ctx context.Context, req jsonRPCRequest, routeName string, backends []store.MCPBackend, mcpTargets []store.RouteMcpTarget) {
 	var params InitializeParams
 	if req.Params != nil {
 		paramBytes, _ := json.Marshal(req.Params)
 		_ = json.Unmarshal(paramBytes, &params)
 	}
 
-	// 生成新会话 ID
+	exposed := make(map[int64]string, len(mcpTargets))
+	for _, t := range mcpTargets {
+		exposed[t.MCPBackendID] = t.ExposedToolsJSON
+	}
+
 	sessionID := uuid.New().String()
 	sess := &mcpSession{
 		id:         sessionID,
 		backends:   make(map[int64]*MCPClient),
 		toolCache:  make(map[string]int64),
+		exposed:    exposed,
 		createdAt:  time.Now(),
 		lastUsedAt: time.Now(),
 	}
 
-	// 为每个后端创建客户端并发送 initialize
 	var capabilities map[string]any
 	var serverInfo map[string]any
 	for _, b := range backends {
@@ -242,7 +247,6 @@ func (h *Handler) mcpInitialize(w http.ResponseWriter, r *http.Request, ctx cont
 		}
 		sess.backends[b.ID] = client
 
-		// 合并 capabilities（取并集）
 		if capabilities == nil {
 			capabilities = result.Capabilities
 		} else {
@@ -250,8 +254,6 @@ func (h *Handler) mcpInitialize(w http.ResponseWriter, r *http.Request, ctx cont
 				capabilities[k] = v
 			}
 		}
-
-		// 使用第一个后端的 serverInfo
 		if serverInfo == nil {
 			serverInfo = result.ServerInfo
 		}
@@ -264,7 +266,6 @@ func (h *Handler) mcpInitialize(w http.ResponseWriter, r *http.Request, ctx cont
 
 	globalMcpSessions.set(sessionID, sess)
 
-	// 返回聚合后的 InitializeResult
 	resp := jsonRPCResponse{
 		JSONRPC: "2.0",
 		ID:      req.ID,
@@ -282,7 +283,7 @@ func (h *Handler) mcpInitialize(w http.ResponseWriter, r *http.Request, ctx cont
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
-// mcpToolsList 处理 tools/list 请求。
+// mcpToolsList 处理 tools/list 请求。白名单在聚合前按后端过滤，冲突前缀仍按暴露后的集合计算。
 func (h *Handler) mcpToolsList(w http.ResponseWriter, ctx context.Context, req jsonRPCRequest, sessionID string, backends []store.MCPBackend) {
 	sess, ok := globalMcpSessions.get(sessionID)
 	if !ok {
@@ -290,7 +291,6 @@ func (h *Handler) mcpToolsList(w http.ResponseWriter, ctx context.Context, req j
 		return
 	}
 
-	// 并发获取所有后端的工具列表
 	type backendTools struct {
 		backendID int64
 		name      string
@@ -308,11 +308,10 @@ func (h *Handler) mcpToolsList(w http.ResponseWriter, ctx context.Context, req j
 	}
 	sess.mu.RUnlock()
 
-	// 收集并聚合工具
 	allTools := make([]Tool, 0)
-	toolNames := make(map[string]int) // tool_name → count
+	toolNames := make(map[string]int)
 	sess.mu.Lock()
-	sess.toolCache = make(map[string]int64) // 清空缓存
+	sess.toolCache = make(map[string]int64)
 	sess.mu.Unlock()
 
 	for i := 0; i < len(sess.backends); i++ {
@@ -321,16 +320,21 @@ func (h *Handler) mcpToolsList(w http.ResponseWriter, ctx context.Context, req j
 			slog.Warn("mcp: list tools failed", "backend", bt.name, "err", bt.err)
 			continue
 		}
+		sess.mu.RLock()
+		raw := sess.exposed[bt.backendID]
+		sess.mu.RUnlock()
 		for _, tool := range bt.tools {
+			if !store.ToolExposed(raw, tool.Name) {
+				continue
+			}
 			toolNames[tool.Name]++
 			sess.mu.Lock()
 			sess.toolCache[tool.Name] = bt.backendID
 			sess.mu.Unlock()
+			allTools = append(allTools, tool)
 		}
-		allTools = append(allTools, bt.tools...)
 	}
 
-	// 处理工具名冲突：冲突的工具加上 backend_name__ 前缀
 	finalTools := make([]Tool, 0, len(allTools))
 	sess.mu.RLock()
 	for _, tool := range allTools {
@@ -349,7 +353,6 @@ func (h *Handler) mcpToolsList(w http.ResponseWriter, ctx context.Context, req j
 	}
 	sess.mu.RUnlock()
 
-	// 返回工具列表
 	resp := jsonRPCResponse{
 		JSONRPC: "2.0",
 		ID:      req.ID,
@@ -402,9 +405,14 @@ func (h *Handler) mcpToolsCall(w http.ResponseWriter, ctx context.Context, req j
 		backendID = sess.toolCache[params.Name]
 		sess.mu.RUnlock()
 	}
-
-	// 找不到后端，尝试在所有后端中查找
 	if backendID == 0 {
+		h.mcpError(w, req.ID, -32601, fmt.Sprintf("tool not found: %s", params.Name))
+		return
+	}
+	sess.mu.RLock()
+	raw := sess.exposed[backendID]
+	sess.mu.RUnlock()
+	if !store.ToolExposed(raw, toolName) {
 		h.mcpError(w, req.ID, -32601, fmt.Sprintf("tool not found: %s", params.Name))
 		return
 	}

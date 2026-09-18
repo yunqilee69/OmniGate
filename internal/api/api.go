@@ -134,10 +134,13 @@ func (s *Server) Router() http.Handler {
 		ar.Route("/mcp-backends", func(er chi.Router) {
 			er.Get("/", s.listMcpBackends)
 			er.Post("/", s.createMcpBackend)
+			er.Post("/probe", s.probeMcpBackend)
 			er.Route("/{id}", func(ir chi.Router) {
 				ir.Get("/", s.getMcpBackend)
 				ir.Put("/", s.updateMcpBackend)
 				ir.Delete("/", s.deleteMcpBackend)
+				ir.Post("/probe", s.probeSavedMcpBackend)
+				ir.Get("/tools", s.getMcpBackendTools)
 			})
 		})
 		ar.Route("/virtual-keys", func(er chi.Router) {

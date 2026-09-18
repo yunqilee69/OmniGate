@@ -179,24 +179,90 @@ type RouteTarget struct {
 	Weight  int   `json:"weight" gorm:"not null;default:1"`
 }
 
-// MCPBackend 上游 MCP Server 连接信息。
+// MCPBackend 上游 MCP Server 连接信息（仅 Streamable HTTP）。
 type MCPBackend struct {
-	ID        int64  `json:"id" gorm:"primaryKey;autoIncrement"`
-	Name      string `json:"name" gorm:"size:191;not null;uniqueIndex"`
-	TargetURL string `json:"target_url" gorm:"size:512;not null"`
-	ApiKey    string `json:"api_key" gorm:"size:512;not null;default:''"`
-	TimeoutMs int    `json:"timeout_ms" gorm:"not null;default:30000"`
-	Status    string `json:"status" gorm:"size:32;not null;default:'active'"`
-	Remark    string `json:"remark" gorm:"size:1024;not null;default:''"`
-	CreatedAt int64  `json:"created_at" gorm:"autoCreateTime"`
-	UpdatedAt int64  `json:"updated_at" gorm:"autoUpdateTime"`
+	ID            int64  `json:"id" gorm:"primaryKey;autoIncrement"`
+	Name          string `json:"name" gorm:"size:191;not null;uniqueIndex"`
+	TargetURL     string `json:"target_url" gorm:"size:512;not null"`
+	ApiKey        string `json:"api_key" gorm:"size:512;not null;default:''"`
+	TimeoutMs     int    `json:"timeout_ms" gorm:"not null;default:30000"`
+	Status        string `json:"status" gorm:"size:32;not null;default:'active'"`
+	Remark        string `json:"remark" gorm:"size:1024;not null;default:''"`
+	ToolsJSON     string `json:"-" gorm:"column:tools_json;type:text;not null;default:''"`
+	ToolsSyncedAt int64  `json:"tools_synced_at" gorm:"not null;default:0"`
+	CreatedAt     int64  `json:"created_at" gorm:"autoCreateTime"`
+	UpdatedAt     int64  `json:"updated_at" gorm:"autoUpdateTime"`
 }
 
 // RouteMcpTarget 路由 ↔ MCPBackend 多对多关联。
+// ExposedToolsJSON 为该后端在本路由上对外暴露的工具名 JSON 数组：
+// 空字符串 = 暴露该后端全部工具（兼容旧数据）；"[]" = 一个都不暴露；["a","b"] = 白名单。
 type RouteMcpTarget struct {
-	ID           int64 `json:"id" gorm:"primaryKey;autoIncrement"`
-	RouteID      int64 `json:"route_id" gorm:"not null;index:idx_rmt_route;uniqueIndex:idx_rmt_route_mcp"`
-	MCPBackendID int64 `json:"mcp_backend_id" gorm:"not null;uniqueIndex:idx_rmt_route_mcp"`
+	ID               int64  `json:"id" gorm:"primaryKey;autoIncrement"`
+	RouteID          int64  `json:"route_id" gorm:"not null;index:idx_rmt_route;uniqueIndex:idx_rmt_route_mcp"`
+	MCPBackendID     int64  `json:"mcp_backend_id" gorm:"not null;uniqueIndex:idx_rmt_route_mcp"`
+	ExposedToolsJSON string `json:"-" gorm:"column:exposed_tools;type:text;not null;default:''"`
+}
+
+// ParseExposedTools 解析路由目标上的工具白名单。
+// all=true 表示未配置（暴露全部）；否则 names 为允许的工具名（可为空切片=一个都不暴露）。
+func ParseExposedTools(raw string) (all bool, names []string) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "null" {
+		return true, nil
+	}
+	var list []string
+	if err := json.Unmarshal([]byte(raw), &list); err != nil {
+		return true, nil
+	}
+	return false, list
+}
+
+// EncodeExposedTools 把工具名列表编码为存储值。nil 表示暴露全部（空字符串）。
+func EncodeExposedTools(names []string) string {
+	if names == nil {
+		return ""
+	}
+	b, err := json.Marshal(names)
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
+}
+
+// ToolExposed 判断工具名是否在该路由目标的白名单内。
+func ToolExposed(raw, name string) bool {
+	all, names := ParseExposedTools(raw)
+	if all {
+		return true
+	}
+	for _, n := range names {
+		if n == name {
+			return true
+		}
+	}
+	return false
+}
+
+// NormalizeExposedToolNames 去空白、去重（保序）；空名报错。
+func NormalizeExposedToolNames(names []string) ([]string, error) {
+	if names == nil {
+		return nil, nil
+	}
+	out := make([]string, 0, len(names))
+	seen := map[string]bool{}
+	for _, n := range names {
+		n = strings.TrimSpace(n)
+		if n == "" {
+			return nil, fmt.Errorf("exposed tool name must not be empty")
+		}
+		if seen[n] {
+			continue
+		}
+		seen[n] = true
+		out = append(out, n)
+	}
+	return out, nil
 }
 
 // AppConfig 运行层配置（key-value，value 为 JSON 编码）。

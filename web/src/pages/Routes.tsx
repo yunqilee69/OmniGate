@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import {
-  Button, Form, Input, InputNumber, Modal, Popconfirm, Progress, Select, Space, Table,
+  Button, Checkbox, Form, Input, InputNumber, Modal, Popconfirm, Progress, Select, Space, Table, Tag,
   Tabs, Tooltip, Typography, message,
 } from 'antd'
 import { PlusOutlined, DeleteOutlined, CodeOutlined } from '@ant-design/icons'
@@ -18,12 +18,19 @@ interface Target {
   weight: number
 }
 
+interface McpTool {
+  name: string
+  description?: string
+}
+
 interface McpTarget {
   id: number
   mcp_backend_id: number
   backend_name: string
   target_url: string
   status: string
+  exposed_tools: string[]
+  exposed_all: boolean
 }
 
 interface Route {
@@ -38,7 +45,13 @@ interface Route {
 
 interface Model { id: number; name: string; provider_id: number; protocol: string; type: string }
 interface Provider { id: number; name: string }
-interface MCPBackend { id: number; name: string; target_url: string; status: string }
+interface MCPBackend {
+  id: number
+  name: string
+  target_url: string
+  status: string
+  tools?: McpTool[]
+}
 const errorMessage = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
 
@@ -81,7 +94,11 @@ export default function RoutesPage() {
         fallback_model_id: r.fallback_model_id || 0,
         remark: r.remark,
         targets: r.targets?.map((t) => ({ model_id: t.model_id, weight: t.weight })) || [],
-        mcp_targets: r.mcp_targets?.map((t) => ({ mcp_backend_id: t.mcp_backend_id })) || [],
+        mcp_targets: r.mcp_targets?.map((t) => ({
+          mcp_backend_id: t.mcp_backend_id,
+          exposed_all: t.exposed_all !== false,
+          exposed_tools: t.exposed_all ? undefined : (t.exposed_tools ?? []),
+        })) || [],
       })
     } else if (family) {
       form.setFieldsValue({ endpoint: familyDefaultEndpoint(family), fallback_model_id: 0 })
@@ -92,18 +109,19 @@ export default function RoutesPage() {
   const submit = async () => {
     const values = await form.validateFields()
     const endpoint = values.endpoint || 'completions'
-    const payload: any = {
+    const payload: Record<string, unknown> = {
       name: values.name,
       endpoint: values.endpoint,
       fallback_model_id: endpoint === 'mcp' ? 0 : Number(values.fallback_model_id || 0),
       remark: values.remark,
     }
     if (endpoint === 'mcp') {
-      payload.mcp_targets = (values.mcp_targets ?? []).map((t: any) => ({
+      payload.mcp_targets = (values.mcp_targets ?? []).map((t: { mcp_backend_id: number; exposed_all?: boolean; exposed_tools?: string[] }) => ({
         mcp_backend_id: Number(t.mcp_backend_id),
+        exposed_tools: t.exposed_all === false ? (t.exposed_tools ?? []) : null,
       }))
     } else {
-      payload.targets = (values.targets ?? []).map((t: any) => ({
+      payload.targets = (values.targets ?? []).map((t: { model_id: number; weight: number }) => ({
         model_id: Number(t.model_id),
         weight: Number(t.weight),
       }))
@@ -160,6 +178,13 @@ export default function RoutesPage() {
             <Table<McpTarget> rowKey="id" dataSource={r.mcp_targets} pagination={false} size="small">
               <Table.Column title="MCP" dataIndex="backend_name" />
               <Table.Column title="目标 URL" dataIndex="target_url" ellipsis />
+              <Table.Column title="暴露工具" render={(_, t: McpTarget) => (
+                t.exposed_all
+                  ? <Typography.Text type="secondary">全部</Typography.Text>
+                  : (t.exposed_tools ?? []).length === 0
+                    ? <Typography.Text type="secondary">无</Typography.Text>
+                    : (t.exposed_tools ?? []).map((name) => <Tag key={name}>{name}</Tag>)
+              )} />
               <Table.Column title="状态" dataIndex="status" width={80} render={(v) => (
                 <span style={{ color: v === 'active' ? '#52c41a' : '#999' }}>{v === 'active' ? '启用' : '禁用'}</span>
               )} />
@@ -227,7 +252,7 @@ export default function RoutesPage() {
 
       <RequestExample route={exampleRoute} onClose={() => setExampleRoute(null)} />
 
-      <Modal title={editing ? '编辑路由' : '新增路由'} open={open} onOk={submit} onCancel={() => setOpen(false)} destroyOnHidden width={640}>
+      <Modal title={editing ? '编辑路由' : '新增路由'} open={open} onOk={submit} onCancel={() => setOpen(false)} destroyOnHidden width={720}>
         <Form form={form} layout="vertical">
           <Form.Item name="name" label="模型别名（客户端 model 参数填写）" rules={[{ required: true }]}>
             <Input placeholder="如 glm" />
@@ -286,40 +311,74 @@ export default function RoutesPage() {
               )
             }}
           </Form.Item>
-          <Form.Item noStyle shouldUpdate={(prev, cur) => prev.endpoint !== cur.endpoint}>
+          <Form.Item noStyle shouldUpdate={(prev, cur) => prev.endpoint !== cur.endpoint || prev.mcp_targets !== cur.mcp_targets}>
             {({ getFieldValue }) => {
               const endpoint = getFieldValue('endpoint') || 'completions'
               if (endpoint === 'mcp') {
+                const activeBackends = mcpBackends.filter((b) => b.status === 'active')
                 return (
-                  <Form.Item label="MCP">
+                  <Form.Item label="MCP" extra="每个后端可勾选对外暴露的工具；不勾选「暴露全部」时，未选中的工具不会出现在 /v1/mcp 的 tools/list 里">
                     <Form.List name="mcp_targets">
                       {(fields, { add, remove }) => (
                         <>
-                          {fields.map((field) => (
-                            <Space key={field.key} align="baseline" style={{ display: 'flex', marginBottom: 8 }}>
-                              <Form.Item name={[field.name, 'mcp_backend_id']} rules={[{ required: true, message: '选择后端' }]} noStyle>
-                                <Select
-                                  placeholder="选择 MCP"
-                                  style={{ width: 450 }}
-                                  options={mcpBackends.filter((b) => b.status === 'active').map((b) => ({ 
-                                    value: b.id, 
-                                    label: `${b.name} — ${b.target_url}` 
-                                  }))}
-                                  showSearch
-                                  optionFilterProp="label"
-                                />
-                              </Form.Item>
-                              <DeleteOutlined onClick={() => remove(field.name)} />
-                            </Space>
-                          ))}
-                          <Button 
-                            type="dashed" 
-                            block 
-                            icon={<PlusOutlined />} 
-                            onClick={() => add()}
-                            disabled={mcpBackends.filter((b) => b.status === 'active').length === 0}
+                          {fields.map((field) => {
+                            const backendID = getFieldValue(['mcp_targets', field.name, 'mcp_backend_id']) as number | undefined
+                            const backend = mcpBackends.find((b) => b.id === backendID)
+                            const tools = backend?.tools ?? []
+                            const exposeAll = getFieldValue(['mcp_targets', field.name, 'exposed_all']) !== false
+                            return (
+                              <div key={field.key} style={{ marginBottom: 12, padding: 12, border: '1px solid #f0f0f0', borderRadius: 8 }}>
+                                <Space align="baseline" style={{ display: 'flex', marginBottom: 8 }}>
+                                  <Form.Item name={[field.name, 'mcp_backend_id']} rules={[{ required: true, message: '选择后端' }]} noStyle>
+                                    <Select
+                                      placeholder="选择 MCP"
+                                      style={{ width: 480 }}
+                                      options={activeBackends.map((b) => ({
+                                        value: b.id,
+                                        label: `${b.name} — ${b.target_url}`,
+                                      }))}
+                                      showSearch
+                                      optionFilterProp="label"
+                                      onChange={() => {
+                                        form.setFieldValue(['mcp_targets', field.name, 'exposed_all'], true)
+                                        form.setFieldValue(['mcp_targets', field.name, 'exposed_tools'], undefined)
+                                      }}
+                                    />
+                                  </Form.Item>
+                                  <DeleteOutlined onClick={() => remove(field.name)} />
+                                </Space>
+                                <Form.Item name={[field.name, 'exposed_all']} valuePropName="checked" initialValue={true} style={{ marginBottom: 8 }}>
+                                  <Checkbox>暴露全部工具（含后续新增）</Checkbox>
+                                </Form.Item>
+                                {!exposeAll && (
+                                  <Form.Item
+                                    name={[field.name, 'exposed_tools']}
+                                    rules={[{ required: true, type: 'array', min: 1, message: '至少选择一个工具' }]}
+                                    extra={tools.length === 0 ? '该 MCP 尚未同步到工具，请先到 MCP 页刷新' : undefined}
+                                    style={{ marginBottom: 0 }}
+                                  >
+                                    <Select
+                                      mode="multiple"
+                                      placeholder="选择要暴露的工具"
+                                      options={tools.map((t) => ({
+                                        value: t.name,
+                                        label: t.description ? `${t.name} — ${t.description}` : t.name,
+                                      }))}
+                                      disabled={tools.length === 0}
+                                    />
+                                  </Form.Item>
+                                )}
+                              </div>
+                            )
+                          })}
+                          <Button
+                            type="dashed"
+                            block
+                            icon={<PlusOutlined />}
+                            onClick={() => add({ exposed_all: true })}
+                            disabled={activeBackends.length === 0}
                           >
-                            添加 MCP{mcpBackends.filter((b) => b.status === 'active').length === 0 ? '（无可用后端，请先在 MCP 页面创建）' : ''}
+                            添加 MCP{activeBackends.length === 0 ? '（无可用后端，请先在 MCP 页面创建）' : ''}
                           </Button>
                         </>
                       )}

@@ -22,11 +22,13 @@ type routeTargetResp struct {
 
 // routeMcpTargetResp MCP 后端目标的对外展示。
 type routeMcpTargetResp struct {
-	ID           int64  `json:"id"`
-	MCPBackendID int64  `json:"mcp_backend_id"`
-	BackendName  string `json:"backend_name"`
-	TargetURL    string `json:"target_url"`
-	Status       string `json:"status"`
+	ID           int64    `json:"id"`
+	MCPBackendID int64    `json:"mcp_backend_id"`
+	BackendName  string   `json:"backend_name"`
+	TargetURL    string   `json:"target_url"`
+	Status       string   `json:"status"`
+	ExposedTools []string `json:"exposed_tools"`
+	ExposedAll   bool     `json:"exposed_all"`
 }
 
 // routeResp 内嵌 store.Route；外层 Targets/McpTargets 字段遮蔽内层同名 json 键，输出富化后的目标。
@@ -42,7 +44,8 @@ type routeTargetReq struct {
 }
 
 type routeMcpTargetReq struct {
-	MCPBackendID int64 `json:"mcp_backend_id"`
+	MCPBackendID int64     `json:"mcp_backend_id"`
+	ExposedTools *[]string `json:"exposed_tools"`
 }
 
 type routeCreateReq struct {
@@ -92,7 +95,14 @@ func (s *Server) enrichMcpTargets(targets []store.RouteMcpTarget) []routeMcpTarg
 	}
 	out := make([]routeMcpTargetResp, 0, len(targets))
 	for _, t := range targets {
-		tr := routeMcpTargetResp{ID: t.ID, MCPBackendID: t.MCPBackendID}
+		all, names := store.ParseExposedTools(t.ExposedToolsJSON)
+		if names == nil {
+			names = []string{}
+		}
+		tr := routeMcpTargetResp{
+			ID: t.ID, MCPBackendID: t.MCPBackendID,
+			ExposedTools: names, ExposedAll: all,
+		}
 		if b, ok := bInfo[t.MCPBackendID]; ok {
 			tr.BackendName = b.Name
 			tr.TargetURL = b.TargetURL
@@ -201,14 +211,15 @@ func (s *Server) validateFallbackModel(endpoint string, id *int64) (bool, string
 	return true, ""
 }
 
-// validateMcpTargets 校验 MCP 后端存在、无重复后端。
+// validateMcpTargets 校验 MCP 后端存在、无重复后端；白名单工具名必须属于该后端已缓存工具。
 func (s *Server) validateMcpTargets(targets []routeMcpTargetReq) (bool, string) {
 	if len(targets) == 0 {
 		return false, "mcp endpoint requires at least one mcp backend"
 	}
 	seen := map[int64]bool{}
 	var ids []int64
-	for _, t := range targets {
+	for i := range targets {
+		t := &targets[i]
 		if t.MCPBackendID <= 0 {
 			return false, "mcp_backend_id must be positive"
 		}
@@ -217,6 +228,13 @@ func (s *Server) validateMcpTargets(targets []routeMcpTargetReq) (bool, string) 
 		}
 		seen[t.MCPBackendID] = true
 		ids = append(ids, t.MCPBackendID)
+		if t.ExposedTools != nil {
+			names, err := store.NormalizeExposedToolNames(*t.ExposedTools)
+			if err != nil {
+				return false, err.Error()
+			}
+			t.ExposedTools = &names
+		}
 	}
 	var backends []store.MCPBackend
 	if err := s.store.DB.Where("id IN ?", ids).Find(&backends).Error; err != nil {
@@ -225,7 +243,36 @@ func (s *Server) validateMcpTargets(targets []routeMcpTargetReq) (bool, string) 
 	if len(backends) != len(ids) {
 		return false, "部分 MCP 后端不存在"
 	}
+	byID := map[int64]store.MCPBackend{}
+	for _, b := range backends {
+		byID[b.ID] = b
+	}
+	for _, t := range targets {
+		if t.ExposedTools == nil {
+			continue
+		}
+		known := decodeMCPTools(byID[t.MCPBackendID].ToolsJSON)
+		if len(known) == 0 {
+			continue
+		}
+		have := map[string]bool{}
+		for _, tool := range known {
+			have[tool.Name] = true
+		}
+		for _, name := range *t.ExposedTools {
+			if !have[name] {
+				return false, "MCP '" + byID[t.MCPBackendID].Name + "' 没有工具 '" + name + "'"
+			}
+		}
+	}
 	return true, ""
+}
+
+func encodeExposedFromReq(names *[]string) string {
+	if names == nil {
+		return ""
+	}
+	return store.EncodeExposedTools(*names)
 }
 
 func endpointToProtocol(endpoint string) string {
@@ -288,7 +335,11 @@ func (s *Server) createRoute(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.Endpoint == "mcp" {
 			for _, t := range req.McpTargets {
-				if err := tx.Create(&store.RouteMcpTarget{RouteID: rt.ID, MCPBackendID: t.MCPBackendID}).Error; err != nil {
+				row := store.RouteMcpTarget{
+					RouteID: rt.ID, MCPBackendID: t.MCPBackendID,
+					ExposedToolsJSON: encodeExposedFromReq(t.ExposedTools),
+				}
+				if err := tx.Create(&row).Error; err != nil {
 					return err
 				}
 			}
@@ -415,7 +466,11 @@ func (s *Server) updateRoute(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 			for _, t := range req.McpTargets {
-				if err := tx.Create(&store.RouteMcpTarget{RouteID: id, MCPBackendID: t.MCPBackendID}).Error; err != nil {
+				row := store.RouteMcpTarget{
+					RouteID: id, MCPBackendID: t.MCPBackendID,
+					ExposedToolsJSON: encodeExposedFromReq(t.ExposedTools),
+				}
+				if err := tx.Create(&row).Error; err != nil {
 					return err
 				}
 			}
