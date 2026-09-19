@@ -22,7 +22,7 @@ import (
 // Runway 用 /image_to_video，参数集互不兼容），因此与 embeddings/images 同方针：
 // 请求体直通、仅重写 model 字段，不做协议转换。
 //
-// 提交走 serveTyped（复用类型过滤、密钥轮询、熔断、重试、日志与 VK 结算）；
+// 提交走 serveTyped（复用类型过滤、密钥权重、熔断、模型 hop 重试、日志与 VK 结算）；
 // 轮询与下载不是模型调用而是任务回查，无法用 model 字段定位上游，故由 video_task
 // 表把上游返回的 task id 映射回提交时命中的 提供商×模型×密钥。
 

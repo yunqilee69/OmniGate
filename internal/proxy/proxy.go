@@ -430,12 +430,17 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	pendingID := h.createPendingLog(requestID, routeName, "completions", isStream, vkID, snap)
 
 	tried := map[router.Combo]bool{}
-	maxAttempts := rt.BreakerMaxHops + 1
+	maxHops := rt.BreakerMaxHops
+	if maxHops <= 0 {
+		maxHops = 1
+	}
 	var last attemptResult
 	var errCodes []string
 	priorFails := 0
 	var attempts []store.RequestAttempt
 	finalLogged := false
+	modelHops := 0
+	skipModels := map[int64]bool{}
 
 	useFallback := func() bool {
 		fbID := snap.Route.FallbackModelID
@@ -460,13 +465,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return true
 	}
 
-	for attempt := range maxAttempts {
-		att, ok := h.sel.Pick(snap, tried, time.Now(), affModel)
+	for modelHops < maxHops {
+		model, ok := h.sel.PickModel(snap, tried, time.Now(), affModel, skipModels)
 		if !ok {
 			if useFallback() {
 				return
 			}
-			if attempt == 0 {
+			if modelHops == 0 {
 				emptyAtt := emptyAttemptFor(snap)
 				attempts = append(attempts, h.attemptRow(requestID, routeName, 0, emptyAtt, attemptResult{
 					status:  "error",
@@ -482,24 +487,36 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			break
 		}
-		tried[att.Combo()] = true
-		attemptStart := time.Now()
-		res := h.attempt(w, r, req, att, isStream, rt)
-		res.latencyMs, res.elapsed = time.Since(attemptStart).Milliseconds(), time.Since(attemptStart)
-		h.record(res, rt)
-		attempts = append(attempts, h.attemptRow(requestID, routeName, attempt, att, res, attemptStart))
-		last = res
-
-		if res.committed || !res.retryable {
-			h.writeLog(start, requestID, routeName, att, isStream,
-				res.status, res.errCode, res.usage, res.ttft, time.Since(start), priorFails, res.errorBody, false, vkID, pendingID, attempts)
-			finalLogged = true
+		skipModels[model.ID] = true
+		modelHops++
+		hopDone := false
+		for {
+			att, ok := h.sel.PickKey(snap, model, tried, time.Now())
+			if !ok {
+				break
+			}
+			tried[att.Combo()] = true
+			attemptStart := time.Now()
+			res := h.attempt(w, r, req, att, isStream, rt)
+			res.latencyMs, res.elapsed = time.Since(attemptStart).Milliseconds(), time.Since(attemptStart)
+			h.record(res, rt)
+			attempts = append(attempts, h.attemptRow(requestID, routeName, len(attempts), att, res, attemptStart))
+			last = res
+			if res.committed || !res.retryable {
+				h.writeLog(start, requestID, routeName, att, isStream,
+					res.status, res.errCode, res.usage, res.ttft, time.Since(start), priorFails, res.errorBody, false, vkID, pendingID, attempts)
+				finalLogged = true
+				hopDone = true
+				break
+			}
+			priorFails++
+			errCodes = append(errCodes, res.errCode)
+			slog.Warn("attempt failed, transferring", "route", routeName,
+				"model", att.Model.Name, "key_id", att.Key.ID, "code", res.errCode)
+		}
+		if hopDone {
 			break
 		}
-		priorFails++
-		errCodes = append(errCodes, res.errCode)
-		slog.Warn("attempt failed, transferring", "route", routeName,
-			"model", att.Model.Name, "key_id", att.Key.ID, "code", res.errCode)
 	}
 
 	if !finalLogged {
@@ -1377,12 +1394,17 @@ func (h *Handler) nativeEndpoint(w http.ResponseWriter, r *http.Request, endpoin
 	}
 	pendingID := h.createPendingLog(requestID, routeName, endpoint, isStream, vkID, snap)
 	tried := map[router.Combo]bool{}
-	maxAttempts := rt.BreakerMaxHops + 1
+	maxHops := rt.BreakerMaxHops
+	if maxHops <= 0 {
+		maxHops = 1
+	}
 	var last attemptResult
 	var errCodes []string
 	priorFails := 0
 	var attempts []store.RequestAttempt
 	finalLogged := false
+	modelHops := 0
+	skipModels := map[int64]bool{}
 
 	useFallback := func() bool {
 		fbID := snap.Route.FallbackModelID
@@ -1407,13 +1429,13 @@ func (h *Handler) nativeEndpoint(w http.ResponseWriter, r *http.Request, endpoin
 		return true
 	}
 
-	for attempt := range maxAttempts {
-		att, ok := h.sel.Pick(snap, tried, time.Now(), 0)
+	for modelHops < maxHops {
+		model, ok := h.sel.PickModel(snap, tried, time.Now(), 0, skipModels)
 		if !ok {
 			if useFallback() {
 				return
 			}
-			if attempt == 0 {
+			if modelHops == 0 {
 				emptyAtt := emptyAttemptFor(snap)
 				attempts = append(attempts, h.attemptRow(requestID, routeName, 0, emptyAtt, attemptResult{
 					status:  "error",
@@ -1429,24 +1451,36 @@ func (h *Handler) nativeEndpoint(w http.ResponseWriter, r *http.Request, endpoin
 			}
 			break
 		}
-
-		tried[att.Combo()] = true
-		attemptStart := time.Now()
-		res := h.nativeAttempt(w, r, body, att, isStream, rt, endpoint)
-		res.latencyMs, res.elapsed = time.Since(attemptStart).Milliseconds(), time.Since(attemptStart)
-		h.record(res, rt)
-		attempts = append(attempts, h.attemptRow(requestID, routeName, attempt, att, res, attemptStart))
-		last = res
-		if res.committed || !res.retryable {
-			h.writeLog(start, requestID, routeName, att, isStream,
-				res.status, res.errCode, res.usage, res.ttft, time.Since(start), priorFails, res.errorBody, false, vkID, pendingID, attempts)
-			finalLogged = true
+		skipModels[model.ID] = true
+		modelHops++
+		hopDone := false
+		for {
+			att, ok := h.sel.PickKey(snap, model, tried, time.Now())
+			if !ok {
+				break
+			}
+			tried[att.Combo()] = true
+			attemptStart := time.Now()
+			res := h.nativeAttempt(w, r, body, att, isStream, rt, endpoint)
+			res.latencyMs, res.elapsed = time.Since(attemptStart).Milliseconds(), time.Since(attemptStart)
+			h.record(res, rt)
+			attempts = append(attempts, h.attemptRow(requestID, routeName, len(attempts), att, res, attemptStart))
+			last = res
+			if res.committed || !res.retryable {
+				h.writeLog(start, requestID, routeName, att, isStream,
+					res.status, res.errCode, res.usage, res.ttft, time.Since(start), priorFails, res.errorBody, false, vkID, pendingID, attempts)
+				finalLogged = true
+				hopDone = true
+				break
+			}
+			priorFails++
+			errCodes = append(errCodes, res.errCode)
+			slog.Warn("attempt failed, transferring", "route", routeName,
+				"model", att.Model.Name, "key_id", att.Key.ID, "code", res.errCode, "endpoint", endpoint)
+		}
+		if hopDone {
 			break
 		}
-		priorFails++
-		errCodes = append(errCodes, res.errCode)
-		slog.Warn("attempt failed, transferring", "route", routeName,
-			"model", att.Model.Name, "key_id", att.Key.ID, "code", res.errCode, "endpoint", endpoint)
 	}
 
 	if !finalLogged {

@@ -186,6 +186,43 @@ func TestProbeModelKeys(t *testing.T) {
 	}
 }
 
+// TestProbeModelKeysIgnoresWeight 探测必须覆盖绑定的每一把密钥，不受权重影响。
+func TestProbeModelKeysIgnoresWeight(t *testing.T) {
+	st, rtm := newProbeStack(t)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"pong"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
+	}))
+	defer up.Close()
+
+	p := store.Provider{Name: "pk-weight", BaseURL: up.URL, TimeoutMs: 5000}
+	if err := st.DB.Create(&p).Error; err != nil {
+		t.Fatal(err)
+	}
+	m := store.Model{ProviderID: p.ID, Name: "m-weight", Protocol: "completions"}
+	if err := st.DB.Create(&m).Error; err != nil {
+		t.Fatal(err)
+	}
+	for i, w := range []int{9, 1, 1} {
+		k := store.ApiKey{ProviderID: p.ID, KeyValue: fmt.Sprintf("sk-w%dxxxx", i), Name: fmt.Sprintf("k%d", i), Status: "active"}
+		if err := st.DB.Create(&k).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k.ID, Weight: w}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	res, found := proxy.ProbeModelKeys(st, rtm, m.ID)
+	if !found || len(res.Keys) != 3 {
+		t.Fatalf("probe must cover all 3 keys regardless of weight: found=%v n=%d", found, len(res.Keys))
+	}
+	for _, k := range res.Keys {
+		if !k.Ok {
+			t.Fatalf("weighted key should still be probed: %+v", k)
+		}
+	}
+}
+
 func seedNamedProbeTarget(t *testing.T, st *store.Store, p store.Provider) int64 {
 	t.Helper()
 	if err := st.DB.Create(&p).Error; err != nil {

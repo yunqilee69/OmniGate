@@ -137,6 +137,7 @@ type Model struct {
 type ModelKey struct {
 	ModelID int64 `json:"model_id" gorm:"primaryKey"`
 	KeyID   int64 `json:"key_id" gorm:"primaryKey"`
+	Weight  int   `json:"weight" gorm:"not null;default:1"`
 }
 
 // ModelKeyBan 模型-密钥组合禁用记录（细粒度熔断）。

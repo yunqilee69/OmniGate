@@ -39,6 +39,12 @@ func newTestStack(t *testing.T) (*store.Store, http.Handler) {
 
 func newTestStackWithVK(t *testing.T) (*store.Store, http.Handler, string) {
 	t.Helper()
+	st, h, vk, _ := newTestStackWithVKAndRuntime(t)
+	return st, h, vk
+}
+
+func newTestStackWithVKAndRuntime(t *testing.T) (*store.Store, http.Handler, string, *config.RuntimeManager) {
+	t.Helper()
 	st, err := store.Open(filepath.Join(t.TempDir(), "proxy.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
@@ -49,19 +55,18 @@ func newTestStackWithVK(t *testing.T) (*store.Store, http.Handler, string) {
 		t.Fatalf("init runtime: %v", err)
 	}
 
-	// 为测试创建一个无限制的虚拟 key
 	vk := &store.VirtualKey{
 		Name:           "test-key",
 		Status:         "active",
-		RPMLimit:       0,    // 无限制
-		TotalBudgetUSD: 0,    // 无限制
-		AllowedRoutes:  "[]", // 允许所有路由
+		RPMLimit:       0,
+		TotalBudgetUSD: 0,
+		AllowedRoutes:  "[]",
 	}
 	if err := st.CreateVirtualKey(vk); err != nil {
 		t.Fatalf("create test virtual key: %v", err)
 	}
-
-	return st, api.New(st, rt, api.AdminAuth{}, proxy.New(st, rt), proxy.New(st, rt)).Router(), vk.KeyValue
+	ph := proxy.New(st, rt)
+	return st, api.New(st, rt, api.AdminAuth{}, ph, ph).Router(), vk.KeyValue, rt
 }
 
 func chatBody(stream bool) map[string]any {
@@ -379,6 +384,68 @@ func TestFailoverOn500(t *testing.T) {
 	}
 }
 
+func TestModelHopLimitExhaustsKeys(t *testing.T) {
+	st, h, vkToken, rtMgr := newTestStackWithVKAndRuntime(t)
+	if err := rtMgr.Update(map[string]json.RawMessage{"breaker.max_hops": json.RawMessage(`2`)}); err != nil {
+		t.Fatal(err)
+	}
+
+	seen := map[string]int{}
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		seen[auth]++
+		w.WriteHeader(500)
+		fmt.Fprint(w, `{"error":"down"}`)
+	}))
+	defer up.Close()
+
+	p := store.Provider{Name: "zhipu", BaseURL: up.URL, TimeoutMs: 3000}
+	st.DB.Create(&p)
+	rt := store.Route{Name: "glm-pool"}
+	st.DB.Create(&rt)
+	for i, name := range []string{"m1", "m2", "m3", "m4", "m5"} {
+		m := store.Model{ProviderID: p.ID, Name: name}
+		st.DB.Create(&m)
+		kA := store.ApiKey{ProviderID: p.ID, KeyValue: fmt.Sprintf("sk-%d-a", i+1), Status: "active"}
+		kB := store.ApiKey{ProviderID: p.ID, KeyValue: fmt.Sprintf("sk-%d-b", i+1), Status: "active"}
+		st.DB.Create(&kA)
+		st.DB.Create(&kB)
+		st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: kA.ID})
+		st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: kB.ID})
+		st.DB.Create(&store.RouteTarget{RouteID: rt.ID, ModelID: m.ID, Weight: 1})
+	}
+
+	resp := postWithAuth(t, h, chatBody(false), vkToken)
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expect 502 after 2 model hops, got %d", resp.StatusCode)
+	}
+	if len(seen) != 4 {
+		t.Fatalf("2 model hops × 2 keys = 4 attempts, got %d keys: %v", len(seen), seen)
+	}
+	var log store.RequestLog
+	st.DB.Order("id DESC").First(&log)
+	if log.Retries != 3 {
+		t.Fatalf("retries should be 3 (4 attempts, 3 prior fails), got %d", log.Retries)
+	}
+	var attempts []store.RequestAttempt
+	st.DB.Where("request_id = ?", log.RequestID).Find(&attempts)
+	if len(attempts) != 4 {
+		t.Fatalf("expect 4 attempt rows, got %d", len(attempts))
+	}
+	models := map[string]int{}
+	for _, a := range attempts {
+		models[a.Model]++
+	}
+	if len(models) != 2 {
+		t.Fatalf("max_hops=2 should touch 2 models, got %v", models)
+	}
+	for name, n := range models {
+		if n != 2 {
+			t.Fatalf("model %s should exhaust both keys, got %d", name, n)
+		}
+	}
+}
+
 func TestAllAttemptsFail(t *testing.T) {
 	st, h, vkToken := newTestStackWithVK(t)
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -409,8 +476,14 @@ func TestAllAttemptsFail(t *testing.T) {
 		t.Fatalf("expect 1 log row, got %d", len(ls))
 	}
 	l := ls[0]
-	if l.Status != "error" || l.ErrorCode != "500" || l.Retries != 3 {
+	// 单模型 hop 会耗尽该模型全部密钥（5 把），retries 记中间失败次数。
+	if l.Status != "error" || l.ErrorCode != "500" || l.Retries != 4 {
 		t.Fatalf("final log wrong: %+v", l)
+	}
+	var attempts []store.RequestAttempt
+	st.DB.Where("request_id = ?", l.RequestID).Find(&attempts)
+	if len(attempts) != 5 {
+		t.Fatalf("one model hop must exhaust all 5 keys, got %d attempts", len(attempts))
 	}
 }
 
@@ -627,7 +700,6 @@ func TestProviderModelDirectAllBackendsLogsTarget(t *testing.T) {
 		t.Fatalf("provider/model = %s/%s", ls[0].Provider, ls[0].Model)
 	}
 }
-
 
 func TestProviderModelDirectUnknown(t *testing.T) {
 	st, h, vkToken := newTestStackWithVK(t)

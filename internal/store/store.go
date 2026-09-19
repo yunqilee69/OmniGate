@@ -35,6 +35,9 @@ func Open(path string) (*Store, error) {
 	if err := migratePoolsAway(db); err != nil {
 		return nil, fmt.Errorf("migrate key pools away: %w", err)
 	}
+	if err := migrateModelKeyWeight(db); err != nil {
+		return nil, fmt.Errorf("migrate model_key weight: %w", err)
+	}
 	// vk_rate_limits（旧版 DB 落库限流计数）已废弃：限流改为进程内固定分钟窗口，
 	// 见 internal/api/vk_limiter.go；表中数据无消费方，直接删除。
 	if err := dropLegacyVKRateLimits(db); err != nil {
@@ -184,8 +187,8 @@ func migratePoolsAway(db *gorm.DB) error {
 	}
 	if db.Migrator().HasTable("model_pool") {
 		if err := db.Exec(`CREATE TABLE IF NOT EXISTS model_key (
-			model_id INTEGER NOT NULL, key_id INTEGER NOT NULL, PRIMARY KEY (model_id, key_id)
-		)`).Error; err != nil {
+				model_id INTEGER NOT NULL, key_id INTEGER NOT NULL, weight INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (model_id, key_id)
+			)`).Error; err != nil {
 			return err
 		}
 		if err := db.Exec(`INSERT OR IGNORE INTO model_key (model_id, key_id)
@@ -200,6 +203,18 @@ func migratePoolsAway(db *gorm.DB) error {
 		}
 	}
 	return db.Exec(`DROP TABLE key_pool`).Error
+}
+
+// migrateModelKeyWeight 给历史 model_key 表补权重列。复合主键表走显式 ALTER，
+// 避免部分 SQLite 驱动 AutoMigrate 整表重建。新库由建表/AutoMigrate 带上该列。
+func migrateModelKeyWeight(db *gorm.DB) error {
+	if !db.Migrator().HasTable("model_key") {
+		return nil
+	}
+	if db.Migrator().HasColumn(&ModelKey{}, "weight") {
+		return nil
+	}
+	return db.Exec(`ALTER TABLE model_key ADD COLUMN weight INTEGER NOT NULL DEFAULT 1`).Error
 }
 
 // migrateContentLog 建表或给旧表补列。不加进 AutoMigrate：

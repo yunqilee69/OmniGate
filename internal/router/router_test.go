@@ -435,3 +435,123 @@ func TestLoadSnapshotProviderModelNativeEndpoint(t *testing.T) {
 		t.Fatalf("endpoint = %q, want messages", snap.Route.Endpoint)
 	}
 }
+
+func TestWeightedKeysWithinModel(t *testing.T) {
+	st := newStore(t)
+	p := store.Provider{Name: "zhipu", BaseURL: "https://example.com"}
+	if err := st.DB.Create(&p).Error; err != nil {
+		t.Fatal(err)
+	}
+	k7 := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-7", Status: "active"}
+	k3 := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-3", Status: "active"}
+	st.DB.Create(&k7)
+	st.DB.Create(&k3)
+	m := store.Model{ProviderID: p.ID, Name: "glm-4.6", Status: "active"}
+	st.DB.Create(&m)
+	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k7.ID, Weight: 7})
+	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k3.ID, Weight: 3})
+	rt := store.Route{Name: "glm-pool"}
+	st.DB.Create(&rt)
+	st.DB.Create(&store.RouteTarget{RouteID: rt.ID, ModelID: m.ID, Weight: 1})
+
+	sel := NewSelector(st)
+	snap, _, err := sel.LoadSnapshot(rt.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	counts := map[int64]int{}
+	const n = 10000
+	for i := 0; i < n; i++ {
+		att, ok := sel.Pick(snap, map[Combo]bool{}, now, 0)
+		if !ok {
+			t.Fatal("pick failed")
+		}
+		counts[att.Key.ID]++
+	}
+	if counts[k7.ID] < 6700 || counts[k7.ID] > 7300 {
+		t.Fatalf("7:3 key distribution broken: %v", counts)
+	}
+	if counts[k3.ID] < 2700 || counts[k3.ID] > 3300 {
+		t.Fatalf("7:3 key distribution broken: %v", counts)
+	}
+}
+
+func TestWeightedKeysSkipBanned(t *testing.T) {
+	st := newStore(t)
+	p := store.Provider{Name: "zhipu", BaseURL: "https://example.com"}
+	if err := st.DB.Create(&p).Error; err != nil {
+		t.Fatal(err)
+	}
+	kHot := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-hot", Status: "active"}
+	kCold := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-cold", Status: "active"}
+	st.DB.Create(&kHot)
+	st.DB.Create(&kCold)
+	m := store.Model{ProviderID: p.ID, Name: "glm-4.6", Status: "active"}
+	st.DB.Create(&m)
+	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: kHot.ID, Weight: 99})
+	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: kCold.ID, Weight: 1})
+	st.DB.Create(&store.ModelKeyBan{
+		ModelID: m.ID, KeyID: kHot.ID, Status: "perm_banned", BanReason: "test",
+	})
+	rt := store.Route{Name: "glm-pool"}
+	st.DB.Create(&rt)
+	st.DB.Create(&store.RouteTarget{RouteID: rt.ID, ModelID: m.ID, Weight: 1})
+
+	sel := NewSelector(st)
+	snap, _, err := sel.LoadSnapshot(rt.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	for i := 0; i < 20; i++ {
+		att, ok := sel.Pick(snap, map[Combo]bool{}, now, 0)
+		if !ok {
+			t.Fatal("only remaining key must still be pickable")
+		}
+		if att.Key.ID != kCold.ID {
+			t.Fatalf("banned high-weight key must be skipped, got key %d", att.Key.ID)
+		}
+	}
+}
+
+func TestPickModelSkipsExhausted(t *testing.T) {
+	st := newStore(t)
+	route := seed(t, st)
+	sel := NewSelector(st)
+	snap, _, _ := sel.LoadSnapshot(route)
+	now := time.Now()
+	tried := map[Combo]bool{}
+	skip := map[int64]bool{}
+
+	m1, ok := sel.PickModel(snap, tried, now, 0, skip)
+	if !ok {
+		t.Fatal("first model hop must succeed")
+	}
+	skip[m1.ID] = true
+	for {
+		att, ok := sel.PickKey(snap, m1, tried, now)
+		if !ok {
+			break
+		}
+		tried[att.Combo()] = true
+	}
+	m2, ok := sel.PickModel(snap, tried, now, 0, skip)
+	if !ok {
+		t.Fatal("second model hop must succeed after exhausting first")
+	}
+	if m2.ID == m1.ID {
+		t.Fatalf("exhausted model must not be reselected, got %s", m1.Name)
+	}
+	skip[m2.ID] = true
+	for {
+		att, ok := sel.PickKey(snap, m2, tried, now)
+		if !ok {
+			break
+		}
+		tried[att.Combo()] = true
+	}
+	if _, ok := sel.PickModel(snap, tried, now, 0, skip); ok {
+		t.Fatal("no remaining models: PickModel must fail")
+	}
+}

@@ -2,7 +2,7 @@
 
 ## 项目概述
 
-**OmniGate** 是用 Go 编写的 OpenAI 兼容 AI 网关。它将多个模型提供商聚合为统一端点，提供加权负载均衡、密钥轮询、熔断保护和多维统计。打包为单个约 34MB 的静态二进制文件，内嵌 React 18 管理界面，使用 SQLite 存储，零外部依赖。
+**OmniGate** 是用 Go 编写的 OpenAI 兼容 AI 网关。它将多个模型提供商聚合为统一端点，提供加权负载均衡、模型内密钥权重、熔断保护和多维统计。打包为单个约 34MB 的静态二进制文件，内嵌 React 18 管理界面，使用 SQLite 存储，零外部依赖。
 
 **核心定位**：本地优先的模型代理，面向需要跨多个 LLM 提供商（智谱、OpenAI 兼容端点、Anthropic）路由请求的开发者，具备自动故障转移、密钥管理和隐私默认的请求日志。
 
@@ -27,7 +27,7 @@
 
 **三级路由**：
 1. **逻辑路由**（如 `glm`）→ 加权选择物理模型；`provider/model`（仅第一个 `/`）在路由未命中时直达对应物理模型
-2. **物理模型** → 模型内绑定密钥的轮询
+2. **物理模型** → 模型内绑定密钥按权重分配（等权轮询）
 3. **熔断器**在选择前过滤不可用的模型/密钥
 
 ### 核心模块
@@ -35,7 +35,7 @@
 | 模块 | 路径 | 职责 |
 |--------|------|----------------|
 | **Proxy** | `internal/proxy/` | `/v1/*` 处理器、SSE 流式传输、协议适配器（OpenAI/Anthropic/Responses）、重试逻辑 |
-| **Router** | `internal/router/` | 加权模型选择、密钥轮询游标、会话亲和、基于快照的路由 |
+| **Router** | `internal/router/` | 加权模型选择、密钥权重/轮询游标、会话亲和、基于快照的路由 |
 | **Breaker** | `internal/breaker/` | 熔断器状态机（模型级 30s→1m→3m 阶梯，密钥级 401/403/429 处理）|
 | **Store** | `internal/store/` | GORM 模型、迁移、SQLite 访问（纯 Go `modernc.org/sqlite`，无 CGO）|
 | **Config** | `internal/config/` | 两层配置：启动层（YAML）+ 运行层（SQLite，`atomic.Pointer` 热更新）|
@@ -46,7 +46,7 @@
 **请求路径**：
 1. 客户端 → `/v1/chat/completions`，逻辑 `model="glm"` 或直达 `model="zhipu/glm-4.6"`
 2. `proxy.Handler` 加载配置快照（`atomic.Pointer`）
-3. `router.Selector.Pick()` → 加权模型 + 轮询密钥（直达路径只有一个目标）
+3. `router.Selector.Pick()` → 加权模型 + 模型内密钥按权重分配（直达路径只有一个目标；失败重试按模型 hop 耗尽密钥后再换模型）
 4. 适配器将请求转换为上游协议（OpenAI/Anthropic/Responses）
 5. 使用提供商专用 `http.Client` 转发（每提供商缓存，支持代理）
 6. SSE 流式或完整响应 → 客户端
@@ -67,7 +67,7 @@ internal/
   ├── breaker/         # 熔断器状态机（模型 + 密钥级别）
   ├── config/          # 启动层（YAML）+ 运行层配置（SQLite 快照）
   ├── proxy/           # 核心转发：协议适配器、SSE、重试、费用计算
-  ├── router/          # 两级选择：加权 + 轮询、亲和缓存
+  ├── router/          # 两级选择：模型加权 + 密钥权重/轮询、亲和缓存
   ├── store/           # GORM 模型（Provider、Model、ApiKey、Route、RequestLog 等）
   └── webui/           # go:embed 封装 React 构建产物
 web/                   # React 18 + Ant Design 5 + ECharts 前端

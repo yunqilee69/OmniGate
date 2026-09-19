@@ -249,7 +249,7 @@ export default function Settings() {
                 >
                   <InputNumber min={numericRanges['breaker.disable_threshold'][0]} max={numericRanges['breaker.disable_threshold'][1]} style={{ width: '100%' }} />
                 </Form.Item>
-                <Form.Item label={<span>单请求最大转移次数</span>} name="breaker.max_hops">
+                <Form.Item label={<span>单请求最大转移模型数<HelpIcon tip="默认 3：按路由权重依次尝试不同模型；每个模型会先耗尽其全部可用密钥，再计入一次 hop" /></span>} name="breaker.max_hops">
                   <InputNumber min={1} max={10} style={{ width: '100%' }} />
                 </Form.Item>
               </>
@@ -262,7 +262,7 @@ export default function Settings() {
                   <InputNumber min={1} max={86400} style={{ width: '100%' }} />
                 </Form.Item>
                 <Form.Item 
-                  label={<span>可重试 HTTP 状态码<HelpIcon tip="遇到这些状态码时会重试同模型其他密钥或切换模型，而不是直接返回错误" /></span>} 
+                  label={<span>可重试 HTTP 状态码<HelpIcon tip="遇到这些状态码时会先换同模型其他密钥，该模型全部密钥失败后再换下一个路由模型" /></span>} 
                   name="retry.statuses"
                 >
                   <Select mode="tags" placeholder="如 401, 429, 500" tokenSeparators={[',']} />

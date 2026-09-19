@@ -1,6 +1,6 @@
 # OmniGate 设计文档
 
-> 本地大模型代理：聚合多个模型提供商，提供加权负载均衡、密钥轮询、阶梯熔断与多维统计。
+> 本地大模型代理：聚合多个模型提供商，提供加权负载均衡、模型内密钥权重、阶梯熔断与多维统计。
 > 单进程 + 单二进制 + SQLite，零外部依赖，默认不记录任何请求内容。
 
 - 版本：v1.0（设计定稿）
@@ -17,7 +17,7 @@
 |---|------|------|
 | G1 | OpenAI 兼容代理 | 对下游暴露 `/v1/chat/completions`（含 SSE 流式）、`/v1/embeddings`、`/v1/rerank`、`/v1/images/generations`、`/v1/audio/speech`、`/v1/audio/transcriptions`、`/v1/videos`（异步提交 + 轮询 + 下载）、`/v1/models` |
 | G2 | 逻辑模型路由 | 请求一个逻辑 modelId（如 `glm`），按权重分发到 N 个真实模型（可以是不同模型）；也可直接用 `provider/model` 锁定物理模型 |
-| G3 | 提供商/密钥/模型实体 | Provider → ApiKey；模型与密钥多对多绑定（须同提供商）；模型内 key 轮询 |
+| G3 | 提供商/密钥/模型实体 | Provider → ApiKey；模型与密钥多对多绑定（须同提供商）；模型内 key 按权重分配（等权轮询） |
 | G4 | 阶梯熔断 | 模型级：30s → 1m → 3m，连续 3 次禁用并明确报错；key 级：401/403 立即禁用，429 短冷却 |
 | G5 | 多维统计 | 次数 / token / 首字延迟 / 总耗时 / 费用，按 路由·模型·提供商·key·状态·时间 聚合 |
 | G6 | 隐私默认 | 成功请求内容捕获为显式开关（默认关）；关闭时默认记录转发失败；全部实例无效不记 |
@@ -141,6 +141,7 @@ CREATE TABLE model (
 CREATE TABLE model_key (
   model_id INTEGER NOT NULL REFERENCES model(id) ON DELETE CASCADE,
   key_id   INTEGER NOT NULL REFERENCES api_key(id) ON DELETE CASCADE,
+  weight   INTEGER NOT NULL DEFAULT 1,
   PRIMARY KEY (model_id, key_id)
 );
 
@@ -292,8 +293,8 @@ CREATE TABLE video_task (
 ③ 命中 model → 取其绑定的候选 api_key 列表（模型与密钥须同提供商）
    过滤：disabled / cooldown 中的 key
 
-④ 模型内 key 轮询（每模型独立原子游标）
-   游标环扫一周全跳过 → 该模型视为不可用，回到②换目标
+④ 模型内密钥选择：等权轮询（每模型独立原子游标）；权重不等则加权随机
+   该模型全部可用密钥失败后视为 hop 耗尽，回到②换目标
 ```
 
 进行中请求持有当前配置快照（atomic.Pointer 加载的不可变视图），配置热替换不影响已开始的请求。
@@ -307,7 +308,7 @@ CREATE TABLE video_task (
 | 智谱 / glm-4.6 | 7 | 70% |
 | 智谱 / glm-4.5-flash | 3 | 30% |
 
-glm-4.6 绑定 3 个企业 key，glm-4.5-flash 绑定 2 个轻量 key（各自模型内轮询）。
+glm-4.6 绑定 3 个企业 key，glm-4.5-flash 绑定 2 个轻量 key（各自模型内按权重分配；等权则轮询）。
 glm-4.6 的 key 全部冷却时，glm-4.6 临时不可用，流量自然全部落到 glm-4.5-flash 上。
 
 ---
@@ -368,9 +369,9 @@ HTTP 503
 
 **路由级兜底模型**（`route.fallback_model_id`，路由 CRUD 各自配置，无全局开关）：
 
-- 触发条件：**首跳即无可用候选**（入口时该路由所有目标模型与密钥组合均不可用）。重试耗尽（`all_retries_failed`）不触发——那是后端质量问题，兜底会掩盖真实错误
+- 触发条件：路由模型 hop 全部耗尽（入口即无候选，或已尝试模型达到 `max_hops` / 没有更多目标）。兜底不计入 hop
 - 兜底模型必须与路由端点协议/类型匹配（创建/更新时校验，口径同目标模型）；mcp 路由不支持兜底
-- 兜底为单次尝试、不重试：`PickFallback` 取该模型第一个未禁用组合（不走加权/轮询），失败就地终结
+- 兜底为单次尝试、不重试：`PickFallback` 按该模型密钥权重选一把未禁用组合（等权轮询），失败就地终结
 - 命中时记 `request_log.is_fallback=1`（统计口径：fallback_count / fallback_rate 不变）
 - 历史全局配置 `fallback.enabled` / `fallback.<endpoint>_model_id` 已删除，启动时清库不做迁移
 
@@ -381,12 +382,12 @@ HTTP 503
 ```
 收到请求
   ├─ 解析逻辑 modelId（body.model）→ 未配置 → 404 model_not_found
-  ├─ 转移预算检查（max_hops 默认 3 次）
-  ├─ 【尝试】选目标模型 → 选 key → 改写 body.model 为真实模型名 → 转发
+  ├─ 转移预算检查（max_hops 默认 3 个路由模型）
+  ├─ 【尝试】选目标模型 → 耗尽该模型全部可用 key → 改写 body.model 为真实模型名 → 转发
   │    ├─ 首字节前失败（超时/connection_failed/5xx/429/401/403）
   │    │     ├─ 按 §5 归因更新状态
-  │    │     ├─ 429/401/403/5xx/超时 → 消耗一跳，回到【尝试】
-  │    │     │    转移顺序：同模型下一个 key → 下一个目标模型
+  │    │     ├─ 429/401/403/5xx/超时 → 先换同模型下一把 key；该模型密钥全部失败后才消耗一个模型 hop
+  │    │     │    转移顺序：同模型全部 key → 下一个目标模型
   │    │     └─ 4xx 其他 → 透传错误给客户端，结束
   │    ├─ 首字节到达（流式：首个 SSE data；非流式：响应完整）
   │    │     ├─ 记录 ttft_ms —— ⚠️ 从此不可再换后端重试
@@ -401,7 +402,7 @@ HTTP 503
 - **重试窗口 = 收到首字节之前**。一旦开始向客户端吐流，错误只能就地终结（LLM 代理标准做法）
 - 每次尝试独立计时：`provider.timeout_ms` 约束"建连 + 首字节"；流式读取阶段设 300s 空闲超时兜底
 - token 统计：流式请求自动注入 `stream_options.include_usage=true` 获取上游精确 usage（可按提供商关闭）；上游不给则按 字符数/4 估算并标记 `tokens_estimated=1`
-- `retries` 字段记录本次请求消耗的跳数，用于报表观察后端质量
+- `retries` 字段记录本次请求消耗的失败尝试次数（不含最终成功那一跳），用于报表观察后端质量；`breaker.max_hops` 限制的是尝试过的不同路由模型数，不是 attempt 次数
 
 ---
 
@@ -557,7 +558,7 @@ POST /api/maintenance/clear-stats             # body {"confirm":true}；清空�
 |---|---|---|
 | `breaker.cooldown_ladder` | `["30s","1m","3m"]` | 阶梯序列，末档重复 |
 | `breaker.disable_threshold` | `3` | 连续失败禁用阈值 |
-| `breaker.max_hops` | `3` | 单请求最大转移次数 |
+| `breaker.max_hops` | `3` | 单请求最多尝试的不同路由模型数；每个模型会先耗尽其可用密钥 |
 | `ratelimit.key_cooldown_s` | `60` | 429 缺省冷却（有 Retry-After 时优先） |
 | `stream.idle_timeout_s` | `300` | 流式读取空闲超时 |
 | `stream.inject_usage` | `true` | 自动注入 include_usage 获取精确 token |
@@ -580,7 +581,7 @@ POST /api/maintenance/clear-stats             # body {"confirm":true}；清空�
 | 页面 | 内容 |
 |---|---|
 | Dashboard | 今日请求量/成功率/token/费用卡片；TTFT 与耗时趋势图；后端健康卡片（熔断态一目了然，禁用项红色+解禁按钮） |
-| 配置中心 | 左右布局：左侧提供商卡片（选中高亮、编辑/删除）；右侧 Tab = 模型 / 密钥，内容随左侧选中过滤。模型表单含上游协议（openai/responses/anthropic）+ 绑定密钥多选 |
+| 配置中心 | 左右布局：左侧提供商卡片（选中高亮、编辑/删除）；右侧 Tab = 模型 / 密钥，内容随左侧选中过滤。模型表单含上游协议（openai/responses/anthropic）+ 绑定密钥及权重 |
 | 路由管理 | 逻辑 modelId CRUD + 目标模型加权编辑器（可视化权重占比条） |
 | 统计报表 | 维度切换（路由/模型/提供商/key/状态）+ 时间范围；分位数延迟；错误码分布 |
 | 请求日志 | 筛选列表；详情抽屉（元数据 + 捕获内容查看；成功未开捕获 / 全部实例无效时明确提示） |

@@ -259,17 +259,23 @@ type exportKeyData struct {
 	KeyValue string `json:"key_value"`
 }
 
+type exportKeyBinding struct {
+	Name   string `json:"name"`
+	Weight int    `json:"weight"`
+}
+
 type exportModelData struct {
-	Name          string   `json:"name"`
-	Type          string   `json:"type"`
-	Protocol      string   `json:"protocol"`
-	InputPrice    float64  `json:"input_price"`
-	CachedPrice   float64  `json:"cached_price"`
-	OutputPrice   float64  `json:"output_price"`
-	PerCallPrice  float64  `json:"per_call_price"`
-	BillingMode   string   `json:"billing_mode"`
-	PriceCurrency string   `json:"price_currency"`
-	KeyNames      []string `json:"key_names"` // 使用密钥名称而不是ID
+	Name          string             `json:"name"`
+	Type          string             `json:"type"`
+	Protocol      string             `json:"protocol"`
+	InputPrice    float64            `json:"input_price"`
+	CachedPrice   float64            `json:"cached_price"`
+	OutputPrice   float64            `json:"output_price"`
+	PerCallPrice  float64            `json:"per_call_price"`
+	BillingMode   string             `json:"billing_mode"`
+	PriceCurrency string             `json:"price_currency"`
+	KeyNames      []string           `json:"key_names"` // 旧字段：仅名称，导入时权重按 1
+	KeyBindings   []exportKeyBinding `json:"key_bindings,omitempty"`
 }
 
 // exportProviders 导出所有提供商配置（包括密钥和模型）
@@ -311,9 +317,15 @@ func (s *Server) exportProviders(w http.ResponseWriter, _ *http.Request) {
 			s.store.DB.Where("model_id = ?", m.ID).Find(&modelKeys)
 
 			keyNames := make([]string, 0, len(modelKeys))
+			keyBindings := make([]exportKeyBinding, 0, len(modelKeys))
 			for _, mk := range modelKeys {
 				if name, ok := keyIDToName[mk.KeyID]; ok {
 					keyNames = append(keyNames, name)
+					w := mk.Weight
+					if w <= 0 {
+						w = 1
+					}
+					keyBindings = append(keyBindings, exportKeyBinding{Name: name, Weight: w})
 				}
 			}
 
@@ -328,6 +340,7 @@ func (s *Server) exportProviders(w http.ResponseWriter, _ *http.Request) {
 				BillingMode:   m.BillingMode,
 				PriceCurrency: m.PriceCurrency,
 				KeyNames:      keyNames,
+				KeyBindings:   keyBindings,
 			})
 		}
 
@@ -425,18 +438,44 @@ func (s *Server) importProviders(w http.ResponseWriter, r *http.Request) {
 				goto nextProvider
 			}
 
-			// 绑定密钥
-			for _, keyName := range md.KeyNames {
-				if keyID, ok := keyNameToID[keyName]; ok {
-					modelKey := store.ModelKey{
-						ModelID: model.ID,
-						KeyID:   keyID,
+			// 绑定密钥：优先 key_bindings（带权重），否则回退旧字段 key_names（权重 1）
+			type namedBinding struct {
+				name   string
+				weight int
+			}
+			toBind := make([]namedBinding, 0)
+			if len(md.KeyBindings) > 0 {
+				for _, b := range md.KeyBindings {
+					w := b.Weight
+					if w <= 0 {
+						w = 1
 					}
-					if err := tx.Create(&modelKey).Error; err != nil {
-						tx.Rollback()
-						errors = append(errors, "model-key binding: "+err.Error())
-						goto nextProvider
-					}
+					toBind = append(toBind, namedBinding{name: b.Name, weight: w})
+				}
+			} else {
+				for _, name := range md.KeyNames {
+					toBind = append(toBind, namedBinding{name: name, weight: 1})
+				}
+			}
+			seen := map[string]bool{}
+			for _, b := range toBind {
+				if b.name == "" || seen[b.name] {
+					continue
+				}
+				seen[b.name] = true
+				keyID, ok := keyNameToID[b.name]
+				if !ok {
+					continue
+				}
+				modelKey := store.ModelKey{
+					ModelID: model.ID,
+					KeyID:   keyID,
+					Weight:  b.weight,
+				}
+				if err := tx.Create(&modelKey).Error; err != nil {
+					tx.Rollback()
+					errors = append(errors, "model-key binding: "+err.Error())
+					goto nextProvider
 				}
 			}
 		}

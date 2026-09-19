@@ -7,7 +7,7 @@
 [![Release](https://img.shields.io/github/v/release/yunqilee69/OmniGate)](https://github.com/yunqilee69/OmniGate/releases)
 [![MCP](https://img.shields.io/badge/MCP-已支持-brightgreen)](#路线图)
 
-OmniGate 把多个模型提供方聚合成一个 OpenAI 兼容端点,提供加权负载均衡、密钥轮询、阶梯熔断和多维统计,内嵌管理控制台——全部打包在一个 34 MB 的静态二进制里。
+OmniGate 把多个模型提供方聚合成一个 OpenAI 兼容端点,提供加权负载均衡、模型内密钥权重、阶梯熔断和多维统计,内嵌管理控制台——全部打包在一个 34 MB 的静态二进制里。
 
 ![banner](docs/images/banner.png)
 
@@ -21,7 +21,7 @@ OmniGate 把多个模型提供方聚合成一个 OpenAI 兼容端点,提供加�
 | **混合协议端点** | `/v1/messages`(Anthropic 原生)、`/v1/responses`(OpenAI Responses 原生) — 直通模式,零损耗;跨协议转换时 `thinking` 以 `reasoning_content` 透出 |
 | **MCP 工具网关** | `/v1/mcp/<路由>` 聚合多个 MCP Server:一个会话集中管理,tools/list 自动汇总,tools/call 按工具路由到后端;对话测试页可把 MCP 工具直接注入模型自动调用 |
 | **虚拟密钥** | 消费者凭证体系:RPM 限流、美元预算与用量累计、按路由授权;管理台独立用量统计与预算重置 |
-| **两级路由** | 逻辑模型 → 加权选模型 → 模型内 key 轮询。请求 `glm`,落地到背后任意真实模型;也可直接用 `provider/model` 锁定某个物理模型 |
+| **两级路由** | 逻辑模型 → 加权选模型 → 模型内密钥按权重分配（等权轮询）。请求 `glm`,落地到背后任意真实模型;也可直接用 `provider/model` 锁定某个物理模型 |
 | **阶梯熔断** | 模型级 30s → 1m → 3m;key 级 401/403 立即禁用,429 短冷却;禁用粒度精确到 模型×key 组合 |
 | **多维统计** | 次数 / token / 首字延迟 / 总耗时 / 费用,按 路由·模型·提供方·key·虚拟密钥·状态·时间 聚合;含逐次尝试明细(request_attempt) |
 | **对话测试页** | 管理台内置 Playground:对话(流式 Markdown 渲染、思考过程折叠面板)、Embedding、Rerank、生图 四面板,挂载 MCP 路由即自动工具调用 |

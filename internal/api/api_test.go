@@ -576,6 +576,177 @@ func TestModelRequiresKeys(t *testing.T) {
 	}
 }
 
+func TestModelKeyBindingsWeight(t *testing.T) {
+	h, _ := newTestServer(t)
+	do(t, h, "POST", "/api/providers", map[string]any{"name": "zhipu", "base_url": "https://x"}, "test-token")
+	k1 := idOf(t, decodeObj(t, do(t, h, "POST", "/api/keys", map[string]any{"provider_id": 1, "key_value": "sk-aaaa1111", "name": "k1"}, "test-token")))
+	k2 := idOf(t, decodeObj(t, do(t, h, "POST", "/api/keys", map[string]any{"provider_id": 1, "key_value": "sk-bbbb2222", "name": "k2"}, "test-token")))
+
+	rec := do(t, h, "POST", "/api/models", map[string]any{
+		"provider_id": 1, "name": "glm-legacy", "key_ids": []int64{k1, k2},
+	}, "test-token")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("legacy key_ids create: %d — %s", rec.Code, rec.Body.String())
+	}
+	m := decodeObj(t, rec)
+	bindings := m["key_bindings"].([]any)
+	if len(bindings) != 2 {
+		t.Fatalf("legacy create should return 2 bindings, got %v", m["key_bindings"])
+	}
+	for _, raw := range bindings {
+		b := raw.(map[string]any)
+		if b["weight"].(float64) != 1 {
+			t.Fatalf("legacy key_ids weight must default to 1: %v", b)
+		}
+	}
+
+	rec = do(t, h, "POST", "/api/models", map[string]any{
+		"provider_id": 1, "name": "glm-weighted",
+		"key_bindings": []map[string]any{
+			{"key_id": k1, "weight": 7},
+			{"key_id": k2, "weight": 0},
+		},
+	}, "test-token")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("weighted create: %d — %s", rec.Code, rec.Body.String())
+	}
+	m = decodeObj(t, rec)
+	byID := map[int64]float64{}
+	for _, raw := range m["key_bindings"].([]any) {
+		b := raw.(map[string]any)
+		byID[int64(b["key_id"].(float64))] = b["weight"].(float64)
+	}
+	if byID[k1] != 7 || byID[k2] != 1 {
+		t.Fatalf("weights wrong after create: %v", byID)
+	}
+
+	modelID := idOf(t, m)
+	rec = do(t, h, "PUT", fmt.Sprintf("/api/models/%d", modelID), map[string]any{
+		"name": "glm-weighted-renamed",
+	}, "test-token")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("update name only: %d — %s", rec.Code, rec.Body.String())
+	}
+	m = decodeObj(t, rec)
+	byID = map[int64]float64{}
+	for _, raw := range m["key_bindings"].([]any) {
+		b := raw.(map[string]any)
+		byID[int64(b["key_id"].(float64))] = b["weight"].(float64)
+	}
+	if byID[k1] != 7 || byID[k2] != 1 {
+		t.Fatalf("omitted bindings must keep weights: %v", byID)
+	}
+
+	rec = do(t, h, "PUT", fmt.Sprintf("/api/models/%d", modelID), map[string]any{
+		"key_bindings": []map[string]any{
+			{"key_id": k2, "weight": 3},
+		},
+	}, "test-token")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("replace bindings: %d — %s", rec.Code, rec.Body.String())
+	}
+	m = decodeObj(t, rec)
+	got := m["key_bindings"].([]any)
+	if len(got) != 1 {
+		t.Fatalf("replace should drop old binding, got %v", got)
+	}
+	b := got[0].(map[string]any)
+	if int64(b["key_id"].(float64)) != k2 || b["weight"].(float64) != 3 {
+		t.Fatalf("replaced binding wrong: %v", b)
+	}
+
+	rec = do(t, h, "PUT", fmt.Sprintf("/api/models/%d", modelID), map[string]any{
+		"key_bindings": []map[string]any{},
+	}, "test-token")
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "至少绑定一个密钥") {
+		t.Fatalf("empty key_bindings must be rejected: %d — %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestProviderImportExportKeyBindings(t *testing.T) {
+	h, _ := newTestServer(t)
+	do(t, h, "POST", "/api/providers", map[string]any{"name": "zhipu", "base_url": "https://x"}, "test-token")
+	k1 := decodeObj(t, do(t, h, "POST", "/api/keys", map[string]any{"provider_id": 1, "key_value": "sk-aaaa1111", "name": "premium"}, "test-token"))
+	k2 := decodeObj(t, do(t, h, "POST", "/api/keys", map[string]any{"provider_id": 1, "key_value": "sk-bbbb2222", "name": "basic"}, "test-token"))
+	rec := do(t, h, "POST", "/api/models", map[string]any{
+		"provider_id": 1, "name": "glm-4.6",
+		"key_bindings": []map[string]any{
+			{"key_id": idOf(t, k1), "weight": 5},
+			{"key_id": idOf(t, k2), "weight": 1},
+		},
+	}, "test-token")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create model: %d — %s", rec.Code, rec.Body.String())
+	}
+
+	exported := decodeObj(t, do(t, h, "GET", "/api/providers/export", nil, "test-token"))
+	if exported["version"] != "1.0" {
+		t.Fatalf("export version: %v", exported["version"])
+	}
+	models := exported["providers"].([]any)[0].(map[string]any)["models"].([]any)
+	md := models[0].(map[string]any)
+	bindings := md["key_bindings"].([]any)
+	if len(bindings) != 2 {
+		t.Fatalf("export should include key_bindings, got %v", md)
+	}
+
+	do(t, h, "DELETE", "/api/providers/1", nil, "test-token")
+	rec = do(t, h, "POST", "/api/providers/import", exported, "test-token")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("reimport: %d — %s", rec.Code, rec.Body.String())
+	}
+
+	listed := decodeArr(t, do(t, h, "GET", "/api/models", nil, "test-token"))
+	if len(listed) != 1 {
+		t.Fatalf("imported models: %d", len(listed))
+	}
+	byName := map[string]float64{}
+	keys := decodeArr(t, do(t, h, "GET", "/api/keys", nil, "test-token"))
+	idToName := map[int64]string{}
+	for _, raw := range keys {
+		k := raw.(map[string]any)
+		idToName[int64(k["id"].(float64))] = k["name"].(string)
+	}
+	for _, raw := range listed[0].(map[string]any)["key_bindings"].([]any) {
+		b := raw.(map[string]any)
+		byName[idToName[int64(b["key_id"].(float64))]] = b["weight"].(float64)
+	}
+	if byName["premium"] != 5 || byName["basic"] != 1 {
+		t.Fatalf("imported weights lost: %v", byName)
+	}
+
+	legacy := map[string]any{
+		"version": "1.0",
+		"providers": []map[string]any{{
+			"provider": map[string]any{"name": "other", "base_url": "https://y"},
+			"keys":     []map[string]any{{"name": "only", "key_value": "sk-cccc3333"}},
+			"models": []map[string]any{{
+				"name": "legacy-model", "type": "chat", "protocol": "completions",
+				"key_names": []string{"only"},
+			}},
+		}},
+	}
+	rec = do(t, h, "POST", "/api/providers/import", legacy, "test-token")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("legacy import: %d — %s", rec.Code, rec.Body.String())
+	}
+	listed = decodeArr(t, do(t, h, "GET", "/api/models", nil, "test-token"))
+	var legacyModel map[string]any
+	for _, raw := range listed {
+		m := raw.(map[string]any)
+		if m["name"] == "legacy-model" {
+			legacyModel = m
+		}
+	}
+	if legacyModel == nil {
+		t.Fatal("legacy model missing after import")
+	}
+	b := legacyModel["key_bindings"].([]any)[0].(map[string]any)
+	if b["weight"].(float64) != 1 {
+		t.Fatalf("legacy import weight must be 1: %v", b)
+	}
+}
+
 func TestModelTypeValidation(t *testing.T) {
 	h, _ := newTestServer(t)
 	do(t, h, "POST", "/api/providers", map[string]any{"name": "zhipu", "base_url": "https://x"}, "test-token")

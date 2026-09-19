@@ -16,10 +16,16 @@ import (
 	"github.com/cloudomni/omnigate/internal/store"
 )
 
+type modelKeyBinding struct {
+	KeyID  int64 `json:"key_id"`
+	Weight int   `json:"weight"`
+}
+
 type modelResp struct {
 	store.Model
-	KeyIDs     []int64          `json:"key_ids"`
-	BannedKeys map[int64]string `json:"banned_keys"` // 组合禁用 key_id → 原因（手动或失败归因）
+	KeyIDs      []int64           `json:"key_ids"`
+	KeyBindings []modelKeyBinding `json:"key_bindings"`
+	BannedKeys  map[int64]string  `json:"banned_keys"` // 组合禁用 key_id → 原因（手动或失败归因）
 }
 
 var validProtocols = map[string]bool{"completions": true, "responses": true, "messages": true}
@@ -28,19 +34,20 @@ var validModelTypes = map[string]bool{"chat": true, "embedding": true, "rerank":
 var validBillingModes = map[string]bool{"token": true, "per_call": true}
 
 type modelCreateReq struct {
-	ProviderID    int64   `json:"provider_id"`
-	Name          string  `json:"name"`
-	Type          string  `json:"type"`
-	Protocol      string  `json:"protocol"`
-	InputPrice    float64 `json:"input_price"`
-	CachedPrice   float64 `json:"cached_price"`
-	OutputPrice   float64 `json:"output_price"`
-	PerCallPrice  float64 `json:"per_call_price"`
-	BillingMode   string  `json:"billing_mode"`
-	PriceCurrency string  `json:"price_currency"`
-	KeyIDs        []int64 `json:"key_ids"`
-	ApiPath       string  `json:"api_path"`
-	BodyOverride  string  `json:"body_override"`
+	ProviderID    int64             `json:"provider_id"`
+	Name          string            `json:"name"`
+	Type          string            `json:"type"`
+	Protocol      string            `json:"protocol"`
+	InputPrice    float64           `json:"input_price"`
+	CachedPrice   float64           `json:"cached_price"`
+	OutputPrice   float64           `json:"output_price"`
+	PerCallPrice  float64           `json:"per_call_price"`
+	BillingMode   string            `json:"billing_mode"`
+	PriceCurrency string            `json:"price_currency"`
+	KeyIDs        []int64           `json:"key_ids"`
+	KeyBindings   []modelKeyBinding `json:"key_bindings"`
+	ApiPath       string            `json:"api_path"`
+	BodyOverride  string            `json:"body_override"`
 }
 
 func (s *Server) listModels(w http.ResponseWriter, _ *http.Request) {
@@ -50,13 +57,15 @@ func (s *Server) listModels(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	var mks []store.ModelKey
-	if err := s.store.DB.Find(&mks).Error; err != nil {
+	if err := s.store.DB.Order("model_id, key_id").Find(&mks).Error; err != nil {
 		writeErr(w, http.StatusInternalServerError, "db_error", err.Error())
 		return
 	}
-	byModel := map[int64][]int64{}
+	byModel := map[int64][]modelKeyBinding{}
 	for _, mk := range mks {
-		byModel[mk.ModelID] = append(byModel[mk.ModelID], mk.KeyID)
+		byModel[mk.ModelID] = append(byModel[mk.ModelID], modelKeyBinding{
+			KeyID: mk.KeyID, Weight: normalizeBindingWeight(mk.Weight),
+		})
 	}
 	now := time.Now().Unix()
 	bansByModel := map[int64]map[int64]string{}
@@ -76,15 +85,15 @@ func (s *Server) listModels(w http.ResponseWriter, _ *http.Request) {
 	}
 	out := make([]modelResp, 0, len(models))
 	for _, m := range models {
-		ids := byModel[m.ID]
-		if ids == nil {
-			ids = []int64{}
+		bindings := byModel[m.ID]
+		if bindings == nil {
+			bindings = []modelKeyBinding{}
 		}
 		banned := bansByModel[m.ID]
 		if banned == nil {
 			banned = map[int64]string{}
 		}
-		out = append(out, modelResp{Model: m, KeyIDs: ids, BannedKeys: banned})
+		out = append(out, modelResp{Model: m, KeyIDs: keyIDsFromBindings(bindings), KeyBindings: bindings, BannedKeys: banned})
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -119,6 +128,67 @@ func uniqueInt64(xs []int64) []int64 {
 		}
 	}
 	return out
+}
+
+func normalizeBindingWeight(w int) int {
+	if w <= 0 {
+		return 1
+	}
+	return w
+}
+
+func keyIDsFromBindings(bindings []modelKeyBinding) []int64 {
+	ids := make([]int64, 0, len(bindings))
+	for _, b := range bindings {
+		ids = append(ids, b.KeyID)
+	}
+	if ids == nil {
+		return []int64{}
+	}
+	return ids
+}
+
+func bindingsFromKeyIDs(ids []int64) []modelKeyBinding {
+	out := make([]modelKeyBinding, 0, len(ids))
+	seen := map[int64]bool{}
+	for _, id := range ids {
+		if id <= 0 || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, modelKeyBinding{KeyID: id, Weight: 1})
+	}
+	return out
+}
+
+func normalizeKeyBindings(bindings []modelKeyBinding) []modelKeyBinding {
+	out := make([]modelKeyBinding, 0, len(bindings))
+	index := map[int64]int{}
+	for _, b := range bindings {
+		if b.KeyID <= 0 {
+			continue
+		}
+		b.Weight = normalizeBindingWeight(b.Weight)
+		if i, ok := index[b.KeyID]; ok {
+			out[i] = b // 重复 key_id 后写覆盖
+			continue
+		}
+		index[b.KeyID] = len(out)
+		out = append(out, b)
+	}
+	return out
+}
+
+// resolveKeyBindings 优先使用 key_bindings；否则把旧字段 key_ids 转成权重 1。
+// set=false 表示请求未提供任何绑定字段。
+func resolveKeyBindings(ids []int64, bindings []modelKeyBinding) (out []modelKeyBinding, set bool) {
+	if bindings != nil {
+		return normalizeKeyBindings(bindings), true
+	}
+	if ids != nil {
+		return bindingsFromKeyIDs(ids), true
+	}
+	return nil, false
 }
 
 func (s *Server) createModel(w http.ResponseWriter, r *http.Request) {
@@ -193,12 +263,13 @@ func (s *Server) createModel(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "db_error", err.Error())
 		return
 	}
-	if ok, msg := s.validateKeysBelongToProvider(req.KeyIDs, req.ProviderID); !ok {
-		writeErr(w, http.StatusBadRequest, "bad_request", msg)
+	bindings, _ := resolveKeyBindings(req.KeyIDs, req.KeyBindings)
+	if len(bindings) == 0 {
+		writeErr(w, http.StatusBadRequest, "bad_request", "至少绑定一个密钥（模型必须通过密钥访问上游）")
 		return
 	}
-	if len(req.KeyIDs) == 0 {
-		writeErr(w, http.StatusBadRequest, "bad_request", "至少绑定一个密钥（模型必须通过密钥访问上游）")
+	if ok, msg := s.validateKeysBelongToProvider(keyIDsFromBindings(bindings), req.ProviderID); !ok {
+		writeErr(w, http.StatusBadRequest, "bad_request", msg)
 		return
 	}
 	m := store.Model{
@@ -206,14 +277,14 @@ func (s *Server) createModel(w http.ResponseWriter, r *http.Request) {
 		ApiPath: req.ApiPath, BodyOverride: req.BodyOverride,
 		InputPrice: req.InputPrice, CachedPrice: req.CachedPrice, OutputPrice: req.OutputPrice,
 		PerCallPrice: req.PerCallPrice,
-		BillingMode: req.BillingMode, PriceCurrency: req.PriceCurrency, Status: "active",
+		BillingMode:  req.BillingMode, PriceCurrency: req.PriceCurrency, Status: "active",
 	}
 	err := s.store.DB.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(&m).Error; err != nil {
 			return err
 		}
-		for _, kid := range uniqueInt64(req.KeyIDs) {
-			if err := tx.Create(&store.ModelKey{ModelID: m.ID, KeyID: kid}).Error; err != nil {
+		for _, b := range bindings {
+			if err := tx.Create(&store.ModelKey{ModelID: m.ID, KeyID: b.KeyID, Weight: b.Weight}).Error; err != nil {
 				return err
 			}
 		}
@@ -227,27 +298,24 @@ func (s *Server) createModel(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "db_error", err.Error())
 		return
 	}
-	ids := uniqueInt64(req.KeyIDs)
-	if ids == nil {
-		ids = []int64{}
-	}
-	writeJSON(w, http.StatusCreated, modelResp{Model: m, KeyIDs: ids})
+	writeJSON(w, http.StatusCreated, modelResp{Model: m, KeyIDs: keyIDsFromBindings(bindings), KeyBindings: bindings, BannedKeys: map[int64]string{}})
 }
 
 type modelUpdateReq struct {
-	ProviderID    *int64   `json:"provider_id"`
-	Name          *string  `json:"name"`
-	Type          *string  `json:"type"`
-	Protocol      *string  `json:"protocol"`
-	InputPrice    *float64 `json:"input_price"`
-	CachedPrice   *float64 `json:"cached_price"`
-	OutputPrice   *float64 `json:"output_price"`
-	PerCallPrice  *float64 `json:"per_call_price"`
-	BillingMode   *string  `json:"billing_mode"`
-	ApiPath       *string  `json:"api_path"`
-	BodyOverride  *string  `json:"body_override"`
-	PriceCurrency *string  `json:"price_currency"`
-	KeyIDs        []int64  `json:"key_ids"`
+	ProviderID    *int64            `json:"provider_id"`
+	Name          *string           `json:"name"`
+	Type          *string           `json:"type"`
+	Protocol      *string           `json:"protocol"`
+	InputPrice    *float64          `json:"input_price"`
+	CachedPrice   *float64          `json:"cached_price"`
+	OutputPrice   *float64          `json:"output_price"`
+	PerCallPrice  *float64          `json:"per_call_price"`
+	BillingMode   *string           `json:"billing_mode"`
+	ApiPath       *string           `json:"api_path"`
+	BodyOverride  *string           `json:"body_override"`
+	PriceCurrency *string           `json:"price_currency"`
+	KeyIDs        []int64           `json:"key_ids"`
+	KeyBindings   []modelKeyBinding `json:"key_bindings"`
 }
 
 func (s *Server) updateModel(w http.ResponseWriter, r *http.Request) {
@@ -370,17 +438,18 @@ func (s *Server) updateModel(w http.ResponseWriter, r *http.Request) {
 		}
 		simple["body_override"] = *req.BodyOverride
 	}
-	if len(simple) == 0 && req.KeyIDs == nil {
+	bindings, bindingsSet := resolveKeyBindings(req.KeyIDs, req.KeyBindings)
+	if len(simple) == 0 && !bindingsSet {
 		writeErr(w, http.StatusBadRequest, "bad_request", "no fields to update")
 		return
 	}
-	if req.KeyIDs != nil {
-		if ok, msg := s.validateKeysBelongToProvider(req.KeyIDs, m.ProviderID); !ok {
-			writeErr(w, http.StatusBadRequest, "bad_request", msg)
+	if bindingsSet {
+		if len(bindings) == 0 {
+			writeErr(w, http.StatusBadRequest, "bad_request", "至少绑定一个密钥（清空绑定请直接删除模型）")
 			return
 		}
-		if len(req.KeyIDs) == 0 {
-			writeErr(w, http.StatusBadRequest, "bad_request", "至少绑定一个密钥（清空绑定请直接删除模型）")
+		if ok, msg := s.validateKeysBelongToProvider(keyIDsFromBindings(bindings), m.ProviderID); !ok {
+			writeErr(w, http.StatusBadRequest, "bad_request", msg)
 			return
 		}
 	}
@@ -390,12 +459,12 @@ func (s *Server) updateModel(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 		}
-		if req.KeyIDs != nil {
+		if bindingsSet {
 			if err := tx.Where("model_id = ?", id).Delete(&store.ModelKey{}).Error; err != nil {
 				return err
 			}
-			for _, kid := range uniqueInt64(req.KeyIDs) {
-				if err := tx.Create(&store.ModelKey{ModelID: id, KeyID: kid}).Error; err != nil {
+			for _, b := range bindings {
+				if err := tx.Create(&store.ModelKey{ModelID: id, KeyID: b.KeyID, Weight: b.Weight}).Error; err != nil {
 					return err
 				}
 			}
@@ -411,10 +480,11 @@ func (s *Server) updateModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.store.DB.First(&m, id).Error
-	var keyIDs []int64
-	_ = s.store.DB.Model(&store.ModelKey{}).Where("model_id = ?", id).Pluck("key_id", &keyIDs).Error
-	if keyIDs == nil {
-		keyIDs = []int64{}
+	var mks []store.ModelKey
+	_ = s.store.DB.Where("model_id = ?", id).Order("key_id").Find(&mks).Error
+	outBindings := make([]modelKeyBinding, 0, len(mks))
+	for _, mk := range mks {
+		outBindings = append(outBindings, modelKeyBinding{KeyID: mk.KeyID, Weight: normalizeBindingWeight(mk.Weight)})
 	}
 	banned := map[int64]string{}
 	var bans []store.ModelKeyBan
@@ -423,7 +493,7 @@ func (s *Server) updateModel(w http.ResponseWriter, r *http.Request) {
 			banned[b.KeyID] = b.BanReason
 		}
 	}
-	writeJSON(w, http.StatusOK, modelResp{Model: m, KeyIDs: keyIDs, BannedKeys: banned})
+	writeJSON(w, http.StatusOK, modelResp{Model: m, KeyIDs: keyIDsFromBindings(outBindings), KeyBindings: outBindings, BannedKeys: banned})
 }
 
 func (s *Server) deleteModel(w http.ResponseWriter, r *http.Request) {

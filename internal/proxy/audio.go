@@ -112,12 +112,17 @@ func (h *Handler) serveAudio(w http.ResponseWriter, r *http.Request, kind audioK
 	isStream := !kind.isSTT // TTS 出站按流处理（二进制也走流式 copy）
 	pendingID := h.createPendingLog(requestID, routeName, kind.modelType, isStream, vkID, snap)
 	tried := map[router.Combo]bool{}
-	maxAttempts := rt.BreakerMaxHops + 1
+	maxHops := rt.BreakerMaxHops
+	if maxHops <= 0 {
+		maxHops = 1
+	}
 	var last attemptResult
 	var errCodes []string
 	priorFails := 0
 	var attempts []store.RequestAttempt
 	finalLogged := false
+	modelHops := 0
+	skipModels := map[int64]bool{}
 
 	useFallback := func() bool {
 		fbID := snap.Route.FallbackModelID
@@ -142,13 +147,13 @@ func (h *Handler) serveAudio(w http.ResponseWriter, r *http.Request, kind audioK
 		return true
 	}
 
-	for attempt := range maxAttempts {
-		att, ok := h.sel.PickTyped(snap, tried, time.Now(), kind.modelType)
+	for modelHops < maxHops {
+		model, ok := h.sel.PickModelTyped(snap, tried, time.Now(), kind.modelType, skipModels)
 		if !ok {
 			if useFallback() {
 				return
 			}
-			if attempt == 0 {
+			if modelHops == 0 {
 				emptyAtt := emptyAttemptFor(snap)
 				attempts = append(attempts, h.attemptRow(requestID, routeName, 0, emptyAtt, attemptResult{
 					status:  "error",
@@ -164,21 +169,34 @@ func (h *Handler) serveAudio(w http.ResponseWriter, r *http.Request, kind audioK
 			}
 			break
 		}
-		tried[att.Combo()] = true
-		attemptStart := time.Now()
-		res := h.audioAttempt(w, r, areq, att, kind, rt)
-		res.latencyMs, res.elapsed = time.Since(attemptStart).Milliseconds(), time.Since(attemptStart)
-		h.record(res, rt)
-		attempts = append(attempts, h.attemptRow(requestID, routeName, attempt, att, res, attemptStart))
-		last = res
-		if res.committed || !res.retryable {
-			h.writeLog(start, requestID, routeName, att, isStream,
-				res.status, res.errCode, res.usage, res.ttft, time.Since(start), priorFails, res.errorBody, false, vkID, pendingID, attempts)
-			finalLogged = true
+		skipModels[model.ID] = true
+		modelHops++
+		hopDone := false
+		for {
+			att, ok := h.sel.PickKey(snap, model, tried, time.Now())
+			if !ok {
+				break
+			}
+			tried[att.Combo()] = true
+			attemptStart := time.Now()
+			res := h.audioAttempt(w, r, areq, att, kind, rt)
+			res.latencyMs, res.elapsed = time.Since(attemptStart).Milliseconds(), time.Since(attemptStart)
+			h.record(res, rt)
+			attempts = append(attempts, h.attemptRow(requestID, routeName, len(attempts), att, res, attemptStart))
+			last = res
+			if res.committed || !res.retryable {
+				h.writeLog(start, requestID, routeName, att, isStream,
+					res.status, res.errCode, res.usage, res.ttft, time.Since(start), priorFails, res.errorBody, false, vkID, pendingID, attempts)
+				finalLogged = true
+				hopDone = true
+				break
+			}
+			priorFails++
+			errCodes = append(errCodes, res.errCode)
+		}
+		if hopDone {
 			break
 		}
-		priorFails++
-		errCodes = append(errCodes, res.errCode)
 	}
 
 	if !finalLogged {

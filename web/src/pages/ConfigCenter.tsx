@@ -39,6 +39,11 @@ interface Key {
   last_error: string
 }
 
+interface KeyBinding {
+  key_id: number
+  weight: number
+}
+
 interface Model {
   id: number
   provider_id: number
@@ -59,6 +64,7 @@ interface Model {
   disable_reason: string
   last_error: string
   key_ids: number[]
+  key_bindings?: KeyBinding[]
   banned_keys: Record<number, string>
 }
 
@@ -782,26 +788,36 @@ function ModelsTab({ provider, keys, models, onSaved }: {
     setEditing(m ?? null)
     setAvailableModels([]) // 清空可用模型列表，避免干扰
     if (m) {
+      const bindings = (m.key_bindings && m.key_bindings.length > 0)
+        ? m.key_bindings.map((b) => ({ key_id: b.key_id, weight: b.weight > 0 ? b.weight : 1 }))
+        : (m.key_ids ?? []).map((id) => ({ key_id: id, weight: 1 }))
       form.setFieldsValue({
         name: m.name, type: m.type || 'chat', protocol: m.protocol,
         api_path: m.api_path, body_override: m.body_override,
         input_price: m.input_price, cached_price: m.cached_price ?? 0, output_price: m.output_price,
         per_call_price: m.per_call_price ?? 0,
         billing_mode: m.billing_mode || 'token',
+        price_currency: m.price_currency || 'USD',
+        key_bindings: bindings,
       })
     } else {
       form.resetFields()
+      form.setFieldsValue({ key_bindings: [{ key_id: undefined, weight: 1 }] })
     }
     setOpen(true)
   }
 
   const submit = async () => {
     const values = await form.validateFields()
+    const keyBindings = ((values.key_bindings ?? []) as { key_id?: number; weight?: number }[])
+      .filter((b) => typeof b.key_id === 'number')
+      .map((b) => ({ key_id: b.key_id as number, weight: b.weight && b.weight > 0 ? b.weight : 1 }))
+    const payload = { ...values, key_bindings: keyBindings, key_ids: keyBindings.map((b) => b.key_id) }
     try {
       if (editing) {
-        await api('PUT', `/api/models/${editing.id}`, values)
+        await api('PUT', `/api/models/${editing.id}`, payload)
       } else {
-        await api('POST', '/api/models', { ...values, provider_id: provider.id })
+        await api('POST', '/api/models', { ...payload, provider_id: provider.id })
       }
       message.success('已保存（即时生效）')
       setOpen(false)
@@ -832,16 +848,20 @@ function ModelsTab({ provider, keys, models, onSaved }: {
         <Table.Column title="协议" dataIndex="protocol" width={200} render={(v) => (
           <span className="mono" style={{ fontSize: 12, color: '#4d4d4d' }}>{v}</span>
         )} />
-        <Table.Column title="绑定密钥" dataIndex="key_ids" render={(ids: number[], m: Model) => {
+        <Table.Column title="绑定密钥" render={(_, m: Model) => {
           const banned = m.banned_keys ?? {}
-          return (ids ?? []).map((id) => {
-            const k = keys.find((x) => x.id === id)
-            const name = k ? (k.name || k.key_value) : `#${id}`
-            return banned[id] ? (
-              <Tooltip key={id} title={`已禁用: ${banned[id]}`}>
-                <Tag color="red">{name}</Tag>
+          const bindings = (m.key_bindings && m.key_bindings.length > 0)
+            ? m.key_bindings
+            : (m.key_ids ?? []).map((id) => ({ key_id: id, weight: 1 }))
+          return bindings.map((b) => {
+            const k = keys.find((x) => x.id === b.key_id)
+            const name = k ? (k.name || k.key_value) : `#${b.key_id}`
+            const label = `${name} ×${b.weight > 0 ? b.weight : 1}`
+            return banned[b.key_id] ? (
+              <Tooltip key={b.key_id} title={`已禁用: ${banned[b.key_id]}`}>
+                <Tag color="red">{label}</Tag>
               </Tooltip>
-            ) : <Tag key={id}>{name}</Tag>
+            ) : <Tag key={b.key_id}>{label}</Tag>
           })
         }} />
         <Table.Column title="价格" width={150} render={(_, m: Model) => {
@@ -1040,16 +1060,41 @@ function ModelsTab({ provider, keys, models, onSaved }: {
               )
             }}
           </Form.Item>
-          <Form.Item name="key_ids" label="绑定密钥（多选）" extra="仅显示当前提供商下的密钥"
-            rules={[{ required: true, message: '至少绑定一个密钥' }]}>
-            <Select
-              mode="multiple"
-              placeholder="选择可访问该模型的密钥"
-              options={keys.map((k) => ({
-                value: k.id,
-                label: k.name || k.key_value,
-              }))}
-            />
+          <Form.Item label="绑定密钥" extra="同一模型内可按权重分配流量；权重相同则轮询" required>
+            <Form.List name="key_bindings" rules={[{
+              validator: async (_, value) => {
+                const rows = (value ?? []) as { key_id?: number }[]
+                if (!rows.some((b) => typeof b?.key_id === 'number')) {
+                  throw new Error('至少绑定一个密钥')
+                }
+              },
+            }]}>
+              {(fields, { add, remove }, { errors }) => (
+                <>
+                  {fields.map((field) => (
+                    <Space key={field.key} align="baseline" style={{ display: 'flex', marginBottom: 8 }}>
+                      <Form.Item name={[field.name, 'key_id']} rules={[{ required: true, message: '选择密钥' }]} noStyle>
+                        <Select
+                          placeholder="选择密钥"
+                          style={{ width: 280 }}
+                          options={keys.map((k) => ({ value: k.id, label: k.name || k.key_value }))}
+                          showSearch
+                          optionFilterProp="label"
+                        />
+                      </Form.Item>
+                      <Form.Item name={[field.name, 'weight']} initialValue={1} noStyle>
+                        <InputNumber min={1} placeholder="权重" style={{ width: 110 }} />
+                      </Form.Item>
+                      {fields.length > 1 ? <DeleteOutlined onClick={() => remove(field.name)} /> : null}
+                    </Space>
+                  ))}
+                  <Button type="dashed" block icon={<PlusOutlined />} onClick={() => add({ weight: 1 })}>
+                    添加密钥
+                  </Button>
+                  <Form.ErrorList errors={errors} />
+                </>
+              )}
+            </Form.List>
           </Form.Item>
         </Form>
       </Modal>
