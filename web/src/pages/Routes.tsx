@@ -5,6 +5,7 @@ import {
 } from 'antd'
 import { PlusOutlined, DeleteOutlined, CodeOutlined } from '@ant-design/icons'
 import { api } from '../api'
+import StatusTag from '../components/StatusTag'
 import {
   ENDPOINT_META, ENDPOINT_ORDER, FAMILY_KEYS,
   endpointFamily, familyDefaultEndpoint, familyLabel,
@@ -52,7 +53,94 @@ interface MCPBackend {
   status: string
   tools?: McpTool[]
 }
+interface KeyStats {
+  total: number
+  active: number
+  cooldown: number
+  disabled: number
+}
+interface HealthModel {
+  id: number
+  name: string
+  provider: string
+  status: string
+  fail_count: number
+  cooldown_until: number
+  disable_reason: string
+  last_error: string
+  key_stats?: KeyStats
+}
 const errorMessage = (e: unknown) => (e instanceof Error ? e.message : String(e))
+
+const healthById = (health: HealthModel[], id: number) => health.find((m) => m.id === id)
+
+const hasBannedKeys = (h?: HealthModel) =>
+  !!h?.key_stats && (h.key_stats.disabled > 0 || h.key_stats.cooldown > 0)
+
+const targetStatusTag = (h?: HealthModel) => {
+  if (!h) return <StatusTag tone="mute">未知</StatusTag>
+  if (h.status === 'active') {
+    if (hasBannedKeys(h)) return <StatusTag tone="warn">部分禁用</StatusTag>
+    return <StatusTag tone="ok">正常</StatusTag>
+  }
+  if (h.status === 'cooldown') {
+    const remain = h.cooldown_until - Math.floor(Date.now() / 1000)
+    return (
+      <Tooltip title={h.disable_reason || '全部密钥冷却中'}>
+        <StatusTag tone="warn">限流冷却{remain > 0 ? ` ${remain}s` : ''}</StatusTag>
+      </Tooltip>
+    )
+  }
+  if (h.status === 'no_key') {
+    const unbound = !h.key_stats || h.key_stats.total === 0
+    return (
+      <Tooltip title={h.disable_reason || (unbound ? '未绑定密钥' : '无活跃密钥')}>
+        <StatusTag tone={unbound ? 'mute' : 'error'}>{unbound ? '未绑定' : '不可用'}</StatusTag>
+      </Tooltip>
+    )
+  }
+  return <Tooltip title={h.disable_reason}><StatusTag tone="error">不可用</StatusTag></Tooltip>
+}
+
+const modelNeedsUnban = (h?: HealthModel) => {
+  if (!h) return false
+  if (h.status === 'disabled' || h.status === 'cooldown') return true
+  if (h.status === 'no_key' && (h.key_stats?.total ?? 0) > 0) return true
+  return hasBannedKeys(h)
+}
+
+const routeHealthSummary = (r: Route, health: HealthModel[]) => {
+  if (r.endpoint === 'mcp') {
+    const disabled = (r.mcp_targets ?? []).filter((t) => t.status !== 'active').length
+    return { cooldown: 0, disabled, partial: 0, total: r.mcp_targets?.length || 0 }
+  }
+  let cooldown = 0
+  let disabled = 0
+  let partial = 0
+  for (const t of r.targets ?? []) {
+    const h = healthById(health, t.model_id)
+    const st = h?.status
+    if (st === 'cooldown') cooldown++
+    else if (st && st !== 'active') disabled++
+    else if (hasBannedKeys(h)) partial++
+  }
+  return { cooldown, disabled, partial, total: r.targets?.length || 0 }
+}
+
+const keyStatsText = (h?: HealthModel) => {
+  if (!h?.key_stats || h.key_stats.total === 0) {
+    return <span style={{ color: '#8f8f8f' }}>无密钥</span>
+  }
+  const { total, active, cooldown, disabled } = h.key_stats
+  return (
+    <span style={{ fontSize: 12 }}>
+      {active > 0 && <span style={{ color: '#52c41a', marginRight: 8 }}>正常 {active}</span>}
+      {cooldown > 0 && <span style={{ color: '#faad14', marginRight: 8 }}>限流 {cooldown}</span>}
+      {disabled > 0 && <span style={{ color: '#cf1322', marginRight: 8 }}>禁用 {disabled}</span>}
+      <span style={{ color: '#8f8f8f' }}>共 {total}</span>
+    </span>
+  )
+}
 
 
 export default function RoutesPage() {
@@ -60,6 +148,8 @@ export default function RoutesPage() {
   const [models, setModels] = useState<Model[]>([])
   const [providers, setProviders] = useState<Provider[]>([])
   const [mcpBackends, setMcpBackends] = useState<MCPBackend[]>([])
+  const [health, setHealth] = useState<HealthModel[]>([])
+  const [toggling, setToggling] = useState<number | null>(null)
   const [open, setOpen] = useState(false)
   const [editing, setEditing] = useState<Route | null>(null)
   const [exampleRoute, setExampleRoute] = useState<Route | null>(null)
@@ -68,21 +158,48 @@ export default function RoutesPage() {
 
   const load = async () => {
     try {
-      const [rs, ms, ps, mbs] = await Promise.all([
+      const [rs, ms, ps, mbs, h] = await Promise.all([
         api('GET', '/api/routes'),
         api('GET', '/api/models'),
         api('GET', '/api/providers'),
         api('GET', '/api/mcp-backends'),
+        api('GET', '/api/health'),
       ])
       setRows(rs)
       setModels(ms)
       setProviders(ps)
       setMcpBackends(mbs)
+      setHealth(h.models ?? [])
     } catch (e) {
       message.error(errorMessage(e))
     }
   }
   useEffect(() => { load() }, [])
+  useEffect(() => {
+    const t = setInterval(async () => {
+      try {
+        const h = await api('GET', '/api/health')
+        setHealth(h.models ?? [])
+      } catch {
+        /* 轮询失败不打断页面 */
+      }
+    }, 10000)
+    return () => clearInterval(t)
+  }, [])
+
+  const toggleModel = async (modelId: number, enable: boolean) => {
+    setToggling(modelId)
+    try {
+      await api('POST', `/api/models/${modelId}/${enable ? 'enable' : 'disable'}`)
+      message.success(enable ? '已解禁' : '已禁用')
+      const h = await api('GET', '/api/health')
+      setHealth(h.models ?? [])
+    } catch (e) {
+      message.error(errorMessage(e))
+    } finally {
+      setToggling(null)
+    }
+  }
 
   const openForm = (r?: Route, family?: string) => {
     setEditing(r ?? null)
@@ -171,7 +288,7 @@ export default function RoutesPage() {
   const activeKey = tabKeys.includes(tab) ? tab : FAMILY_KEYS[0]
 
   const renderTable = (key: string, list: Route[]) => (
-    <Table<Route> rowKey="id" dataSource={list} expandable={{
+    <Table<Route> rowKey="id" dataSource={list} rowClassName={(r) => routeHealthSummary(r, health).disabled > 0 ? 'log-row-error' : ''} expandable={{
       expandedRowRender: (r) => {
         if (r.endpoint === 'mcp') {
           return (
@@ -192,14 +309,54 @@ export default function RoutesPage() {
           )
         }
         return (
-          <Table<Target> rowKey="id" dataSource={r.targets} pagination={false} size="small">
+          <Table<Target>
+            rowKey="id"
+            dataSource={r.targets}
+            pagination={false}
+            size="small"
+            rowClassName={(t) => {
+              const st = healthById(health, t.model_id)?.status
+              return st && st !== 'active' && st !== 'cooldown' ? 'log-row-error' : ''
+            }}
+          >
             <Table.Column title="目标模型" render={(_, t: Target) => `${t.provider_name} / ${t.model_name}`} />
             <Table.Column title="权重" dataIndex="weight" width={80} />
-            <Table.Column title="流量占比" width={200} render={(_, t: Target) => (
+            <Table.Column title="流量占比" width={180} render={(_, t: Target) => (
               <Progress percent={targetPercent(t, r.targets)} size="small" />
             )} />
+            <Table.Column title="密钥" width={180} render={(_, t: Target) => keyStatsText(healthById(health, t.model_id))} />
+            <Table.Column title="状态" width={120} render={(_, t: Target) => targetStatusTag(healthById(health, t.model_id))} />
+            <Table.Column
+              title="操作"
+              width={90}
+              render={(_, t: Target) => {
+                const h = healthById(health, t.model_id)
+                if (!h || (h.status === 'no_key' && (h.key_stats?.total ?? 0) === 0)) {
+                  return <span style={{ color: '#8f8f8f' }}>-</span>
+                }
+                if (modelNeedsUnban(h)) {
+                  return (
+                    <Button
+                      size="small"
+                      type="primary"
+                      danger
+                      ghost
+                      loading={toggling === t.model_id}
+                      onClick={() => toggleModel(t.model_id, true)}
+                    >
+                      解禁
+                    </Button>
+                  )
+                }
+                return (
+                  <Popconfirm title="禁用后该模型将不再被路由选中，确认？" onConfirm={() => toggleModel(t.model_id, false)}>
+                    <Button size="small" loading={toggling === t.model_id}>禁用</Button>
+                  </Popconfirm>
+                )
+              }}
+            />
             {r.fallback_model_id ? (
-              <Table.Column title="兜底模型" width={260} render={() => modelName(r.fallback_model_id)} />
+              <Table.Column title="兜底模型" width={220} render={() => modelName(r.fallback_model_id)} />
             ) : null}
           </Table>
         )
@@ -216,6 +373,20 @@ export default function RoutesPage() {
       ) : null}
       <Table.Column title="映射路径" render={(_, r: Route) => <code>{routePath(r)}</code>} width={200} />
       <Table.Column title="目标数" render={(_, r: Route) => r.endpoint === 'mcp' ? r.mcp_targets?.length || 0 : r.targets?.length || 0} width={80} />
+      <Table.Column title="健康" width={150} render={(_, r: Route) => {
+        const { cooldown, disabled, partial, total } = routeHealthSummary(r, health)
+        if (total === 0) return <span style={{ color: '#8f8f8f' }}>-</span>
+        if (disabled === 0 && cooldown === 0 && partial === 0) return <StatusTag tone="ok">正常</StatusTag>
+        const parts: string[] = []
+        if (disabled > 0) parts.push(`${disabled} 不可用`)
+        if (cooldown > 0) parts.push(`${cooldown} 冷却`)
+        if (partial > 0) parts.push(`${partial} 部分`)
+        return (
+          <Tooltip title={r.endpoint === 'mcp' ? '展开查看目标状态' : '展开查看目标并解禁'}>
+            <StatusTag tone={disabled > 0 ? 'error' : 'warn'}>{parts.join(' · ')}</StatusTag>
+          </Tooltip>
+        )
+      }} />
       <Table.Column title="备注" dataIndex="remark" ellipsis />
       <Table.Column title="操作" width={230} render={(_, r: Route) => (
         <Space>
