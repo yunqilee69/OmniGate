@@ -5,10 +5,17 @@ on:
   push:
     tags:
       - 'v*'
+  # 已有 GitHub Release 时单独补发 npm(例如 provenance 失败)
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要发布到 npm 的已有 git tag,例如 v0.7.1'
+        required: true
+        type: string
 
 permissions:
   contents: write   # 创建 GitHub Release
-  id-token: write   # npm provenance 签名(OIDC)
+  id-token: write   # npm Trusted Publishing(OIDC)
 
 concurrency:
   group: release-${{ github.ref }}
@@ -16,7 +23,9 @@ concurrency:
 
 jobs:
   # ---------- 1. 全面测试:三大平台矩阵跑 vet + test ----------
+  # tag 正式发版才跑;workflow_dispatch 补发 npm 时跳过
   test:
+    if: github.event_name == 'push'
     name: test (${{ matrix.os }})
     strategy:
       fail-fast: true
@@ -41,6 +50,7 @@ jobs:
 
   # ---------- 2. 构建发行包:goreleaser 6 目标交叉编译 + GitHub Release ----------
   release:
+    if: github.event_name == 'push'
     needs: test
     runs-on: ubuntu-latest
     steps:
@@ -114,12 +124,40 @@ jobs:
   # id-token: write 换取短期发布凭证。前提:npmjs.com 包设置里已把本仓库
   # 配置为 trusted publisher(见 docs/RELEASE.md §4.2),且 npm CLI ≥11.5.1
   # / Node ≥22.14(故用 Node 24)。
+  #
+  # provenance 必须关闭:本仓库是 private,npm provenance 只接受 public
+  # 源仓(v0.7.0/v0.7.1 因此 422)。CLI --provenance=false 覆盖旧 tag 里
+  # publishConfig.provenance,并关掉 Actions 环境下的自动签名。
   npm-publish:
-    needs: release   # 必须等二进制落到 GitHub Release,postinstall 才拉得到
+    needs: [release]
+    if: >-
+      always() &&
+      !cancelled() &&
+      (
+        (github.event_name == 'push' && needs.release.result == 'success') ||
+        github.event_name == 'workflow_dispatch'
+      )
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
+      - name: Resolve tag
+        id: ver
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            REF="${{ inputs.tag }}"
+          else
+            REF="${GITHUB_REF_NAME}"
+          fi
+          REF="${REF#v}"
+          echo "version=${REF}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${REF}" >> "$GITHUB_OUTPUT"
+
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.ver.outputs.tag }}
 
       - name: Set up Node
         uses: actions/setup-node@v4
@@ -129,16 +167,17 @@ jobs:
 
       - name: Sync version from tag
         working-directory: npm
-        run: npm version "${GITHUB_REF_NAME#v}" --no-git-tag-version --allow-same-version
+        run: npm version "${{ steps.ver.outputs.version }}" --no-git-tag-version --allow-same-version
 
-      # 无需任何令牌:npm CLI 检测到 Actions OIDC 环境自动走 trusted publishing,
-      # provenance 亦随之自动生成(publishConfig.provenance: true)
       - name: Publish to npm
         working-directory: npm
+        env:
+          NPM_CONFIG_PROVENANCE: "false"
         run: |
-          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
-            # 预发布版本(-rc/-beta)发到 @next,@latest 保持 stable
-            npm publish --access public --tag next
+          npm pkg delete publishConfig.provenance || true
+          npm pkg set bin.omnigate=bin/omnigate
+          if [[ "${{ steps.ver.outputs.version }}" == *-* ]]; then
+            npm publish --access public --provenance=false --tag next
           else
-            npm publish --access public
+            npm publish --access public --provenance=false
           fi

@@ -53,7 +53,7 @@
 - `v1.1.0-rc.1` / `v1.1.0-beta.2` — 预发布,npm 默认不安装(`@latest` 仍指向上一 stable)
 - `v1.1.0` — 正式版
 
-**当前版本线:** `v0.1.0` (v1.0 设计已定稿,但生产实战前先以 0.x 迭代几个补丁)
+**当前版本线:** `v0.7.1` (v1.0 设计已定稿,但生产实战前先以 0.x 迭代)
 
 ---
 
@@ -100,8 +100,20 @@ npm 发布不用 secret。取而代之,需在 npmjs.com 上把 GitHub 仓库配�
 3. 保存即生效。之后 `release.yaml` 的 npm-publish job 凭 workflow 级 `id-token: write` 权限自动换取短期发布凭证(要求 npm CLI ≥11.5.1 / Node ≥22.14,job 已用 Node 24)
 
 > 背景:npm 自 2026 年起逐步禁用"绕过 2FA 的令牌"直接发布(2027-01 全面生效),官方推荐的 CI 发布方式即 Trusted Publishing。本包 v0.1.0 即因旧式 Automation 令牌被 registry 拒绝,已于 2026-08 迁移至此方案。
+>
+> **不启用 provenance**:npm provenance 只接受 **public** 源仓。本仓库是 private,`publishConfig.provenance: true` 会在 PUT 时 422(`Unsupported GitHub Actions source repository visibility: "private"`),v0.7.0 / v0.7.1 因此失败。发布命令固定 `--provenance=false`。
 
 **顺序约束:** goreleaser 必须先完成(把二进制推到 GitHub Releases),npm publish 再跑;否则用户装 npm 包时 postinstall 拉不到对应版本二进制。workflow 里用 `needs: release` 保证。
+
+**仅补发 npm**(GitHub Release 已存在,npm 失败时):
+
+```bash
+# GitHub Actions → release → Run workflow,输入 tag 如 v0.7.1
+# 或 API:
+# gh workflow run release.yaml -f tag=v0.7.1
+```
+
+该路径跳过 test / goreleaser,只 checkout 指定 tag 后 `npm publish --provenance=false`。
 
 ### 4.3 验证发布
 
