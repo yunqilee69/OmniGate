@@ -5,6 +5,7 @@ import {
 } from 'antd'
 import { PlusOutlined, DeleteOutlined, EyeOutlined, ReloadOutlined } from '@ant-design/icons'
 import { api } from '../api'
+import { formatCost } from '../utils/format'
 
 interface VirtualKey {
   id: number
@@ -208,11 +209,11 @@ export default function VirtualKeys() {
       render: (_: any, rec: VirtualKey) => (
         <Space direction="vertical" size={0}>
           <div>
-            {rec.total_budget > 0 ? `$${rec.total_budget.toFixed(2)}` : <span style={{ color: '#999' }}>无限制</span>}
+            {rec.total_budget > 0 ? formatCost(rec.total_budget) : <span style={{ color: '#999' }}>无限制</span>}
           </div>
           {rec.total_budget > 0 && (
             <div style={{ fontSize: 11, color: '#666' }}>
-              已用: ${rec.used_usd.toFixed(2)}
+              已用: {formatCost(rec.used_usd)}
             </div>
           )}
         </Space>
@@ -320,7 +321,7 @@ export default function VirtualKeys() {
           </Form.Item>
 
           <Form.Item label="总限额 (USD)" name="total_budget">
-            <InputNumber min={0} step={0.01} placeholder="0 = 无限制" style={{ width: '100%' }} />
+            <InputNumber min={0} precision={4} step={0.01} placeholder="0 = 无限制" style={{ width: '100%' }} />
           </Form.Item>
 
           <Form.Item label="允许的路由" name="allowed_routes">

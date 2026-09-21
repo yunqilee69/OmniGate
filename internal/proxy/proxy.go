@@ -981,7 +981,7 @@ func (h *Handler) writeLog(start time.Time, requestID, routeName string, att rou
 		AudioSeconds: u.seconds, InputChars: u.chars,
 		TTFTMs: ttft.Milliseconds(), TotalMs: total.Milliseconds(),
 		Tps:  streamTPS(isStream, status, u, tpsTTFT, tpsTotal),
-		Cost: cost(att.Model, u, h.rt.Snapshot().USDCNY, status), Retries: retries,
+		Cost: cost(att.Model, u, status), Retries: retries,
 		VKID: vkID,
 	}
 	if att.Provider.Name != "" || att.Model.Name != "" {
@@ -1042,21 +1042,20 @@ func (h *Handler) attemptRow(requestID, routeName string, attempt int, att route
 	}
 }
 
-// cost 计费基准为 USD：CNY 定价模型按快照汇率折算入库，保证跨币种模型聚合一致。
-// 只有成功请求计费：失败/断流可能已解析到半截 usage（Anthropic message_start 带 input_tokens），
-// 按量计也不能入账。billing_mode=per_call 时忽略 token 用量，仅成功调用记 per_call_price。
+// cost 计费基准为 USD。只有成功请求计费：失败/断流可能已解析到半截 usage
+//（Anthropic message_start 带 input_tokens），按量计也不能入账。
+// billing_mode=per_call 时忽略 token 用量，仅成功调用记 per_call_price。
 // billing_mode=token（缺省/历史行）按 token 计价：缓存命中 token 单价取 cached_price，
 // 未配置（<=0）回退输入价——OpenAI 系 prompt_tokens 本就把命中量包含在内，历史上即按输入价计费，回退保持兼容。
 // 落库口径统一为 inclusive：prompt 含 cache_read 与 cache_creation，计费时先扣除再按各自单价。
 // cache_creation 默认按输入价 × 1.25（Anthropic 5m cache write 官方倍率）；估算 usage 不计费。
-func cost(m store.Model, u usageInfo, usdCNY float64, status string) float64 {
+func cost(m store.Model, u usageInfo, status string) float64 {
 	if status != "success" || u.estimated {
 		return 0
 	}
-	var raw float64
 	switch m.BillingMode {
 	case "per_call":
-		raw = m.PerCallPrice
+		return m.PerCallPrice
 	default:
 		prompt := u.prompt - u.cached - u.cacheWrite
 		if prompt < 0 {
@@ -1067,17 +1066,10 @@ func cost(m store.Model, u usageInfo, usdCNY float64, status string) float64 {
 			cachedPrice = m.InputPrice
 		}
 		cacheWritePrice := m.InputPrice * 1.25
-		raw = (float64(prompt)*m.InputPrice + float64(u.cached)*cachedPrice +
+		return (float64(prompt)*m.InputPrice + float64(u.cached)*cachedPrice +
 			float64(u.cacheWrite)*cacheWritePrice +
 			float64(u.completion)*m.OutputPrice) / 1e6
 	}
-	if m.PriceCurrency == "CNY" {
-		if usdCNY <= 0 {
-			usdCNY = 7.25
-		}
-		return raw / usdCNY
-	}
-	return raw
 }
 
 const errorBodyLimit = 2048

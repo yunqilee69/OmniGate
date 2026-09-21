@@ -29,7 +29,6 @@ type modelResp struct {
 }
 
 var validProtocols = map[string]bool{"completions": true, "responses": true, "messages": true}
-var validCurrencies = map[string]bool{"USD": true, "CNY": true}
 var validModelTypes = map[string]bool{"chat": true, "embedding": true, "rerank": true, "image": true, "tts": true, "stt": true, "video": true}
 var validBillingModes = map[string]bool{"token": true, "per_call": true}
 
@@ -43,7 +42,6 @@ type modelCreateReq struct {
 	OutputPrice   float64           `json:"output_price"`
 	PerCallPrice  float64           `json:"per_call_price"`
 	BillingMode   string            `json:"billing_mode"`
-	PriceCurrency string            `json:"price_currency"`
 	KeyIDs        []int64           `json:"key_ids"`
 	KeyBindings   []modelKeyBinding `json:"key_bindings"`
 	ApiPath       string            `json:"api_path"`
@@ -221,13 +219,6 @@ func (s *Server) createModel(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad_request", "非 chat 模型仅支持 completions 协议")
 		return
 	}
-	if req.PriceCurrency == "" {
-		req.PriceCurrency = "USD"
-	}
-	if !validCurrencies[req.PriceCurrency] {
-		writeErr(w, http.StatusBadRequest, "bad_request", "price_currency must be USD or CNY")
-		return
-	}
 	if req.BillingMode == "" {
 		req.BillingMode = "token"
 	}
@@ -277,7 +268,7 @@ func (s *Server) createModel(w http.ResponseWriter, r *http.Request) {
 		ApiPath: req.ApiPath, BodyOverride: req.BodyOverride,
 		InputPrice: req.InputPrice, CachedPrice: req.CachedPrice, OutputPrice: req.OutputPrice,
 		PerCallPrice: req.PerCallPrice,
-		BillingMode:  req.BillingMode, PriceCurrency: req.PriceCurrency, Status: "active",
+		BillingMode:  req.BillingMode, PriceCurrency: "USD", Status: "active",
 	}
 	err := s.store.DB.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(&m).Error; err != nil {
@@ -313,7 +304,6 @@ type modelUpdateReq struct {
 	BillingMode   *string           `json:"billing_mode"`
 	ApiPath       *string           `json:"api_path"`
 	BodyOverride  *string           `json:"body_override"`
-	PriceCurrency *string           `json:"price_currency"`
 	KeyIDs        []int64           `json:"key_ids"`
 	KeyBindings   []modelKeyBinding `json:"key_bindings"`
 }
@@ -411,13 +401,6 @@ func (s *Server) updateModel(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		simple["billing_mode"] = *req.BillingMode
-	}
-	if req.PriceCurrency != nil {
-		if !validCurrencies[*req.PriceCurrency] {
-			writeErr(w, http.StatusBadRequest, "bad_request", "price_currency must be USD or CNY")
-			return
-		}
-		simple["price_currency"] = *req.PriceCurrency
 	}
 	if req.ApiPath != nil {
 		if *req.ApiPath != "" {

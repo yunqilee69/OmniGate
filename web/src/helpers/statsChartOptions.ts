@@ -1,6 +1,7 @@
 import type { EChartsOption } from 'echarts'
 import dayjs from 'dayjs'
 import type { Item, TimeseriesPoint } from '../fixtures/statsFixtures'
+import { formatCost, truncateDecimal } from '../utils/format'
 
 const colors = {
   ink: '#171717',
@@ -49,11 +50,11 @@ export function costTokenOption(points: TimeseriesPoint[], bucket: string): ECha
     grid: baseGrid,
     xAxis: { type: 'category', data: points.map((point) => bucketLabel(point.bucket, bucket)), axisLabel: { ...axisStyle.axisLabel, interval: Math.max(0, Math.floor(points.length / 8) - 1) }, axisLine: axisStyle.axisLine },
     yAxis: [
-      { type: 'value', name: '费用', axisLabel: axisStyle.axisLabel, splitLine: { lineStyle: { color: colors.hairline } } },
+      { type: 'value', name: '费用', axisLabel: { ...axisStyle.axisLabel, formatter: (v: number) => formatCost(v) }, splitLine: { lineStyle: { color: colors.hairline } } },
       { type: 'value', name: 'Tokens', axisLabel: axisStyle.axisLabel, splitLine: { show: false } },
     ],
     series: [
-      { name: '费用', type: 'line', smooth: true, showSymbol: false, data: points.map((point) => point.cost) },
+      { name: '费用', type: 'line', smooth: true, showSymbol: false, data: points.map((point) => truncateDecimal(point.cost)), tooltip: { valueFormatter: (value) => typeof value === 'number' ? formatCost(value) : String(value ?? '') } },
       { name: '总 Tokens', type: 'bar', yAxisIndex: 1, data: points.map((point) => point.total_tokens), barMaxWidth: 18 },
     ],
   }

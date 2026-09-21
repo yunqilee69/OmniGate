@@ -73,8 +73,8 @@ internal/
 web/                   # React 18 + Ant Design 5 + ECharts 前端
   ├── src/
   │   ├── pages/       # Dashboard、Stats、Routes、Models、Keys、Logs、Settings
-  │   ├── components/  # StatusTag、Chart、ModelTestModal、CurrencyToggle
-  │   └── utils/       # format.ts（货币、字节、时长）
+  │   ├── components/  # StatusTag、Chart、ModelTestModal
+  │   └── utils/       # format.ts（数字、费用、计数）
   └── vite.config.ts   # 构建到 internal/webui/dist/，代理 /api、/v1 到 :27777
 docs/
   ├── design.md        # 实体模型、熔断器 FSM、重试策略、schema DDL

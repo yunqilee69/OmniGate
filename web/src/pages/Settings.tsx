@@ -34,7 +34,7 @@ type Section =
   | 'stream'
   | 'capture'
   | 'affinity'
-  | 'pricing'
+  | 'audio'
   | 'danger'
 
 const sectionLabels: Record<Section, string> = {
@@ -43,7 +43,7 @@ const sectionLabels: Record<Section, string> = {
   stream: '流式处理',
   capture: '日志与捕获',
   affinity: '会话亲和',
-  pricing: '计费设置',
+  audio: '上传限制',
   danger: '危险操作',
 }
 
@@ -166,7 +166,7 @@ export default function Settings() {
           }}>
             <div className="eyebrow">配置分组</div>
           </div>
-          {(['breaker', 'retry', 'stream', 'capture', 'affinity', 'pricing'] as Section[]).map(sec => (
+          {(['breaker', 'retry', 'stream', 'capture', 'affinity', 'audio'] as Section[]).map(sec => (
             <div
               key={sec}
               onClick={() => setActiveSection(sec)}
@@ -343,15 +343,8 @@ export default function Settings() {
               </>
             )}
 
-            {/* 计费设置 */}
-            {activeSection === 'pricing' && (
+            {activeSection === 'audio' && (
               <>
-                <Form.Item
-                  label={<span>美元兑人民币汇率（1 USD = ? CNY）<HelpIcon tip="人民币定价的模型按此汇率折算为美元计费入库；仪表盘/统计页可切换展示币种" /></span>}
-                  name="pricing.usd_cny"
-                >
-                  <InputNumber min={0.01} max={10000} step={0.01} style={{ width: '100%' }} />
-                </Form.Item>
                 <Form.Item
                   label={<span>STT 上传上限（MB）<HelpIcon tip="语音识别 multipart 请求体上限，默认 25（OpenAI 官方上限）；Groq 等兼容端点可调高" /></span>}
                   name="audio.max_upload_mb"

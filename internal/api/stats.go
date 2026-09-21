@@ -168,31 +168,20 @@ func (s *Server) rollupHasData(dayFrom, dayTo int64) bool {
 	return n > 0
 }
 
-// costRate 费用输出换算系数：存储层计价基准为 USD，currency=CNY 时按快照汇率放大。
-func (s *Server) costRate(r *http.Request) float64 {
-	if r.URL.Query().Get("currency") == "CNY" {
-		if rate := s.rt.Snapshot().USDCNY; rate > 0 {
-			return rate
-		}
-	}
-	return 1
-}
-
 func (s *Server) getStatsOverview(w http.ResponseWriter, r *http.Request) {
 	from, to := parseTimeRange(r)
 	dayFrom, dayTo := dayRange(from, to)
-	rate := s.costRate(r)
 	f := parseStatsFilter(r)
 
 	if rollupCoversRange(from, to) && s.rollupHasData(dayFrom, dayTo) {
-		s.overviewFromRollup(w, dayFrom, dayTo, rate, f)
+		s.overviewFromRollup(w, dayFrom, dayTo, f)
 		return
 	}
-	s.overviewFromRaw(w, from, to, rate, f)
+	s.overviewFromRaw(w, from, to, f)
 }
 
 // overviewFromRollup 走预聚合：单次 SUM 扫描返回所有标量 + 直方桶均值/p95。
-func (s *Server) overviewFromRollup(w http.ResponseWriter, dayFrom, dayTo int64, rate float64, f statsFilter) {
+func (s *Server) overviewFromRollup(w http.ResponseWriter, dayFrom, dayTo int64, f statsFilter) {
 	var agg struct {
 		Total, Success, Errors, PTok, CTok, CachedTok int64
 		Cost                                          float64
@@ -270,7 +259,7 @@ func (s *Server) overviewFromRollup(w http.ResponseWriter, dayFrom, dayTo int64,
 		"prompt_tokens": agg.PTok, "completion_tokens": agg.CTok, "cached_tokens": agg.CachedTok,
 		"total_tokens":   totalTokens(agg.PTok, agg.CTok, agg.CachedTok),
 		"cache_hit_rate": cacheHitRate(agg.PTok, agg.CachedTok),
-		"cost":           agg.Cost * rate,
+		"cost":           agg.Cost,
 		"avg_ttft_ms":    avgTTFT, "avg_total_ms": avgTotal,
 		"p95_ttft_ms": p95TTFT, "p95_total_ms": p95Total,
 		"avg_tps": avgTPS, "p95_tps": p95TPS,
@@ -280,7 +269,7 @@ func (s *Server) overviewFromRollup(w http.ResponseWriter, dayFrom, dayTo int64,
 }
 
 // overviewFromRaw rollup 不可用时的回退路径（测试夹具、冷启动首请求）。
-func (s *Server) overviewFromRaw(w http.ResponseWriter, from, to int64, rate float64, f statsFilter) {
+func (s *Server) overviewFromRaw(w http.ResponseWriter, from, to int64, f statsFilter) {
 	where, args := f.where("created_at BETWEEN ? AND ?")
 	args = append([]any{from, to}, args...)
 
@@ -350,7 +339,7 @@ func (s *Server) overviewFromRaw(w http.ResponseWriter, from, to int64, rate flo
 		"prompt_tokens": agg.PTokens, "completion_tokens": agg.CTokens, "cached_tokens": agg.CachedTokens,
 		"total_tokens":   totalTokens(agg.PTokens, agg.CTokens, agg.CachedTokens),
 		"cache_hit_rate": cacheHitRate(agg.PTokens, agg.CachedTokens),
-		"cost":           agg.Cost * rate,
+		"cost":           agg.Cost,
 		"avg_ttft_ms":    agg.AvgTTFT.Float64, "avg_total_ms": agg.AvgTotal.Float64,
 		"p95_ttft_ms": percentile95(ttfts), "p95_total_ms": percentile95(totals),
 		"avg_tps": agg.AvgTPS.Float64, "p95_tps": percentile95f(tpsVals),
@@ -378,18 +367,17 @@ func (s *Server) getStatsBreakdown(w http.ResponseWriter, r *http.Request) {
 	}
 	from, to := parseTimeRange(r)
 	dayFrom, dayTo := dayRange(from, to)
-	rate := s.costRate(r)
 	f := parseStatsFilter(r)
 
 	if !rollupUnsupported[dim] && rollupCoversRange(from, to) && s.rollupHasData(dayFrom, dayTo) {
-		s.breakdownFromRollup(w, col, dayFrom, dayTo, rate, f)
+		s.breakdownFromRollup(w, col, dayFrom, dayTo, f)
 		return
 	}
-	s.breakdownFromRaw(w, col, from, to, rate, f)
+	s.breakdownFromRaw(w, col, from, to, f)
 }
 
 // breakdownFromRollup 走预聚合：GROUP BY 维度键，扫描 O(天×维度组合)。
-func (s *Server) breakdownFromRollup(w http.ResponseWriter, col string, dayFrom, dayTo int64, rate float64, f statsFilter) {
+func (s *Server) breakdownFromRollup(w http.ResponseWriter, col string, dayFrom, dayTo int64, f statsFilter) {
 	type item struct {
 		Dim        string  `json:"dim"`
 		Total      int64   `json:"total"`
@@ -464,14 +452,13 @@ func (s *Server) breakdownFromRollup(w http.ResponseWriter, col string, dayFrom,
 		if it.Total > 0 {
 			it.AvgRetries = float64(retriesSum) / float64(it.Total)
 		}
-		it.Cost *= rate
 		items = append(items, it)
 	}
 	writeJSON(w, http.StatusOK, items)
 }
 
 // breakdownFromRaw rollup 不可用时的回退路径。
-func (s *Server) breakdownFromRaw(w http.ResponseWriter, col string, from, to int64, rate float64, f statsFilter) {
+func (s *Server) breakdownFromRaw(w http.ResponseWriter, col string, from, to int64, f statsFilter) {
 	where, filterArgs := f.where("created_at BETWEEN ? AND ?")
 	args := append([]any{from, to}, filterArgs...)
 
@@ -533,7 +520,6 @@ func (s *Server) breakdownFromRaw(w http.ResponseWriter, col string, from, to in
 		it.Dim = dim.String
 		it.AvgTTFT, it.AvgTotal = ttft.Float64, total.Float64
 		it.AvgTPS = tps.Float64
-		it.Cost *= rate
 		items = append(items, it)
 	}
 	// dim=key 的 dim 是裸 key_id，附名称与脱敏值让客户端不查库即可辨认密钥
@@ -598,7 +584,6 @@ func (s *Server) getStatsTimeseries(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	from, to := parseTimeRange(r)
-	rate := s.costRate(r)
 	f := parseStatsFilter(r)
 	where, filterArgs := f.where("created_at BETWEEN ? AND ?")
 	args := append([]any{bucket, bucket, from, to}, filterArgs...)
@@ -646,7 +631,6 @@ func (s *Server) getStatsTimeseries(w http.ResponseWriter, r *http.Request) {
 		}
 		p.AvgTTFT, p.AvgTotal = ttft.Float64, total.Float64
 		p.AvgTPS = tps.Float64
-		p.Cost *= rate
 		points = append(points, p)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"bucket_s": bucket, "points": points})
@@ -910,10 +894,9 @@ type VKStatsResponse struct {
 	TotalCost    float64 `json:"total_cost"`
 }
 
-// GetVKStats 获取虚拟密钥统计：默认最近 24h，可用 from/to/currency 对齐总览。
+// GetVKStats 获取虚拟密钥统计：默认最近 24h，可用 from/to 对齐总览。
 func (s *Server) GetVKStats(w http.ResponseWriter, r *http.Request) {
 	from, to := parseTimeRange(r)
-	rate := s.costRate(r)
 
 	type row struct {
 		VKID         int64   `gorm:"column:vk_id"`
@@ -958,7 +941,7 @@ GROUP BY vk_id`, from, to).Scan(&rows).Error; err != nil {
 			Requests:     int(row.Requests),
 			SuccessCount: int(row.SuccessCount),
 			ErrorCount:   int(row.ErrorCount),
-			TotalCost:    row.TotalCost * rate,
+			TotalCost:    row.TotalCost,
 		})
 	}
 	writeJSON(w, http.StatusOK, result)

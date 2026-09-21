@@ -10,6 +10,7 @@ import {
 } from '@ant-design/icons'
 import dayjs from 'dayjs'
 import { api } from '../api'
+import { formatCost } from '../utils/format'
 import StatusTag from '../components/StatusTag'
 import ModelTestModal, { type TestTarget } from '../components/ModelTestModal'
 import BanManagerModal from '../components/BanManagerModal'
@@ -57,7 +58,6 @@ interface Model {
   output_price: number
   per_call_price: number
   billing_mode: string
-  price_currency: string
   status: string
   fail_count: number
   cooldown_until: number
@@ -797,7 +797,6 @@ function ModelsTab({ provider, keys, models, onSaved }: {
         input_price: m.input_price, cached_price: m.cached_price ?? 0, output_price: m.output_price,
         per_call_price: m.per_call_price ?? 0,
         billing_mode: m.billing_mode || 'token',
-        price_currency: m.price_currency || 'USD',
         key_bindings: bindings,
       })
     } else {
@@ -865,16 +864,15 @@ function ModelsTab({ provider, keys, models, onSaved }: {
           })
         }} />
         <Table.Column title="价格" width={150} render={(_, m: Model) => {
-          const sym = m.price_currency === 'CNY' ? '¥' : '$'
           if (m.billing_mode === 'per_call') {
-            return <div>{sym}{m.per_call_price}/次</div>
+            return <div>{formatCost(m.per_call_price)}/次</div>
           }
           return (
             <div style={{ lineHeight: 1.45 }}>
-              <div>输入：{sym}{m.input_price}/1M</div>
-              <div>输出：{sym}{m.output_price}/1M</div>
+              <div>输入：{formatCost(m.input_price)}/1M</div>
+              <div>输出：{formatCost(m.output_price)}/1M</div>
               <div style={{ color: '#8f8f8f', fontSize: 12 }}>
-                缓存：{m.cached_price > 0 ? `${sym}${m.cached_price}/1M` : '按输入价'}
+                缓存：{m.cached_price > 0 ? `${formatCost(m.cached_price)}/1M` : '按输入价'}
               </div>
             </div>
           )
@@ -1009,51 +1007,28 @@ function ModelsTab({ provider, keys, models, onSaved }: {
           <Form.Item noStyle shouldUpdate={(prev, cur) => prev.billing_mode !== cur.billing_mode}>
             {({ getFieldValue }) => {
               const mode = getFieldValue('billing_mode') as string | undefined
-              const currencySelect = (
-                <Form.Item name="price_currency" label="币种" initialValue="USD" style={{ marginBottom: 0, minWidth: 130 }}>
-                  <Select
-                    style={{ width: '100%' }}
-                    options={[
-                      { value: 'USD', label: '$ 美元' },
-                      { value: 'CNY', label: '¥ 人民币' },
-                    ]}
-                  />
-                </Form.Item>
-              )
               if (mode === 'per_call') {
                 return (
-                  <Form.Item label="价格（每次调用）"
+                  <Form.Item label="价格（每次调用，USD）"
                     extra="每次成功调用记一次费用，与 token 用量无关；失败不计费">
-                    <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
-                      <Form.Item name="per_call_price" label="每次" initialValue={0} style={{ marginBottom: 0, flex: 1, minWidth: 160 }}>
-                        <InputNumber min={0} style={{ width: '100%' }} />
-                      </Form.Item>
-                      {currencySelect}
-                    </div>
+                    <Form.Item name="per_call_price" initialValue={0} style={{ marginBottom: 0 }}>
+                      <InputNumber min={0} precision={4} style={{ width: '100%' }} />
+                    </Form.Item>
                   </Form.Item>
                 )
               }
               return (
-                <Form.Item label="价格（每 1M token）"
-                  extra="三个单价共用输出价后的币种；缓存价指命中提示缓存（cache read）的输入 token 单价，0 表示按输入价计费">
+                <Form.Item label="价格（每 1M token，USD）"
+                  extra="缓存价指命中提示缓存（cache read）的输入 token 单价，0 表示按输入价计费">
                   <div style={{ display: 'flex', gap: 8, flexWrap: 'nowrap' }}>
                     <Form.Item name="input_price" label="输入价" initialValue={0} style={{ marginBottom: 0, flex: 1, minWidth: 0 }}>
-                      <InputNumber min={0} style={{ width: '100%' }} />
+                      <InputNumber min={0} precision={4} style={{ width: '100%' }} />
                     </Form.Item>
                     <Form.Item name="cached_price" label="缓存价" initialValue={0} style={{ marginBottom: 0, flex: 1, minWidth: 0 }}>
-                      <InputNumber min={0} style={{ width: '100%' }} />
+                      <InputNumber min={0} precision={4} style={{ width: '100%' }} />
                     </Form.Item>
                     <Form.Item name="output_price" label="输出价" initialValue={0} style={{ marginBottom: 0, flex: 1, minWidth: 0 }}>
-                      <InputNumber min={0} style={{ width: '100%' }} />
-                    </Form.Item>
-                    <Form.Item name="price_currency" label="币种" initialValue="USD" style={{ marginBottom: 0, width: 108, flex: 'none' }}>
-                      <Select
-                        style={{ width: '100%' }}
-                        options={[
-                          { value: 'USD', label: '$ 美元' },
-                          { value: 'CNY', label: '¥ 人民币' },
-                        ]}
-                      />
+                      <InputNumber min={0} precision={4} style={{ width: '100%' }} />
                     </Form.Item>
                   </div>
                 </Form.Item>

@@ -204,7 +204,7 @@ export default function Logs() {
         <Table.Column title="速度" width={118} render={(_, l: Log) => (
           l.tps > 0 ? <code style={{ whiteSpace: 'nowrap' }}>{l.tps.toFixed(1)} tok/s</code> : <span style={{ color: '#8f8f8f' }}>-</span>
         )} />
-        <Table.Column title="费用" dataIndex="cost" width={90} render={(v) => formatCost(Number(v), 'USD')} />
+        <Table.Column title="费用" dataIndex="cost" width={90} render={(v) => formatCost(Number(v))} />
         <Table.Column title="重试" dataIndex="retries" width={60} />
       </Table>
     </div>

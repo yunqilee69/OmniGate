@@ -3,7 +3,6 @@ import { Card, Col, DatePicker, Empty, Radio, Row, Select, Space, Statistic, Tab
 import dayjs, { Dayjs } from 'dayjs'
 import { api } from '../api'
 import Chart from '../components/Chart'
-import { CurrencyToggle, useCurrency } from '../components/CurrencyToggle'
 import { formatNumber, formatCost } from '../utils/format'
 import {
   type BucketSize, type FixtureRequest, type Item, type Overview, makeStatsFixture,
@@ -77,7 +76,6 @@ export default function Stats() {
   const [filterItems, setFilterItems] = useState<Record<'route' | 'model' | 'provider', Item[]>>({ route: [], model: [], provider: [] })
   const [series, setSeries] = useState<TimeseriesResponse>(emptyTimeseries)
   const [ov, setOv] = useState<Overview | null>(null)
-  const [currency, setCurrency] = useCurrency()
   const [route, setRoute] = useState<string>()
   const [model, setModel] = useState<string>()
   const [provider, setProvider] = useState<string>()
@@ -85,7 +83,7 @@ export default function Stats() {
 
   useEffect(() => {
     const request: FixtureRequest = {
-      from: range[0].unix(), to: range[1].unix(), bucket, currency, dim, route, model, provider,
+      from: range[0].unix(), to: range[1].unix(), bucket, dim, route, model, provider,
     }
     if (fixture) {
       const fixturePayload = makeStatsFixture(request)
@@ -104,14 +102,14 @@ export default function Stats() {
 
     const from = range[0].startOf('day').unix()
     const to = range[1].endOf('day').unix()
-    const qs = new URLSearchParams({ from: String(from), to: String(to), currency })
+    const qs = new URLSearchParams({ from: String(from), to: String(to) })
     if (route) qs.set('route', route)
     if (model) qs.set('model', model)
     if (provider) qs.set('provider', provider)
     const base = qs.toString()
     const timeseriesQuery = new URLSearchParams(qs)
     timeseriesQuery.set('bucket', queryBucket(bucket))
-    const unfiltered = `from=${from}&to=${to}&currency=${currency}`
+    const unfiltered = `from=${from}&to=${to}`
     Promise.all([
       api<Overview>('GET', `/api/stats/overview?${base}`),
       api<Item[]>('GET', `/api/stats/breakdown?dim=${dim}&${base}`),
@@ -129,7 +127,7 @@ export default function Stats() {
       setErrorItems(errors)
       setFilterItems({ route: routes, model: models, provider: providers })
     }).catch((error: unknown) => message.error(errorMessage(error)))
-  }, [bucket, currency, dim, fixture, model, provider, range, route])
+  }, [bucket, dim, fixture, model, provider, range, route])
 
   const points = useMemo(() => chartData(series.points, bucket), [bucket, series.points])
   const statusDistribution = statusItems
@@ -143,7 +141,7 @@ export default function Stats() {
     <div style={{ minWidth: 0 }}>
       <Row gutter={[12, 12]} style={{ marginBottom: 16 }}>
         <Col xs={24} sm={12} md={8} lg={6}><StatTile title="总调用次数" value={formatNumber(ov?.total ?? 0)} tint="#eaf4ff" suffix={ov ? `成功率 ${(ov.success_rate * 100).toFixed(1)}%` : undefined} /></Col>
-        <Col xs={24} sm={12} md={8} lg={6}><StatTile title="费用" value={formatCost(ov?.cost ?? 0, currency)} tint="#f0fbe8" /></Col>
+        <Col xs={24} sm={12} md={8} lg={6}><StatTile title="费用" value={formatCost(ov?.cost ?? 0)} tint="#f0fbe8" /></Col>
         <Col xs={24} sm={12} md={8} lg={6}><StatTile title="总 Tokens" value={formatNumber(ov?.total_tokens ?? 0)} tint="#f4f0ff" /></Col>
         <Col xs={24} sm={12} md={8} lg={6}><StatTile title="输入 / 输出" value={`${formatNumber(ov?.prompt_tokens ?? 0)} / ${formatNumber(ov?.completion_tokens ?? 0)}`} tint="#e8fbf4" suffix="tok" /></Col>
         <Col xs={24} sm={12} md={8} lg={6}><StatTile title="P95 首字响应" value={`${Math.round(ov?.p95_ttft_ms ?? 0)}`} tint="#fff4e6" suffix="ms" /></Col>
@@ -160,7 +158,6 @@ export default function Stats() {
           <Select allowClear value={model} onChange={setModel} options={filterOptions('model')} placeholder="模型" style={{ width: 176 }} showSearch />
           <Select allowClear value={provider} onChange={setProvider} options={filterOptions('provider')} placeholder="提供商" style={{ width: 150 }} />
           <DatePicker.RangePicker value={range} onChange={(value) => value?.[0] && value[1] && setRange([value[0].startOf('day'), value[1].endOf('day')])} />
-          <CurrencyToggle value={currency} onChange={setCurrency} />
         </Space>
       </Card>
 
@@ -187,7 +184,7 @@ export default function Stats() {
           <Table.Column title="错误率" render={(_, item: Item) => item.total ? `${((1 - item.success / item.total) * 100).toFixed(1)}%` : '-'} />
           <Table.Column title="输入 Tokens" dataIndex="prompt_tokens" render={(value) => formatNumber(Number(value))} />
           <Table.Column title="输出 Tokens" dataIndex="completion_tokens" render={(value) => formatNumber(Number(value))} />
-          <Table.Column title="费用" dataIndex="cost" render={(value) => formatCost(Number(value), currency)} />
+          <Table.Column title="费用" dataIndex="cost" render={(value) => formatCost(Number(value))} />
           <Table.Column title="平均首字响应" dataIndex="avg_ttft_ms" render={(value) => `${Math.round(Number(value))}ms`} />
           <Table.Column title="平均耗时" dataIndex="avg_total_ms" render={(value) => `${Math.round(Number(value))}ms`} />
           <Table.Column title="平均生成速度" dataIndex="avg_tps" render={(value) => `${Number(value).toFixed(1)} tok/s`} />

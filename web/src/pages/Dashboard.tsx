@@ -4,7 +4,6 @@ import dayjs from 'dayjs'
 import { api } from '../api'
 import Chart from '../components/Chart'
 import StatusTag from '../components/StatusTag'
-import { CurrencyToggle, useCurrency } from '../components/CurrencyToggle'
 import { formatNumber, formatCost } from '../utils/format'
 
 interface Overview {
@@ -109,9 +108,6 @@ export default function Dashboard() {
   const [topModels, setTopModels] = useState<TopModelRow[]>([])
   const [now, setNow] = useState(Math.floor(Date.now() / 1000))
   const [rangeMode, setRangeMode] = useState<'today' | '24h'>('today')
-  const [currency, setCurrency] = useCurrency()
-  const currencyRef = useRef(currency)
-  currencyRef.current = currency
   const rangeRef = useRef(rangeMode)
   rangeRef.current = rangeMode
 
@@ -120,14 +116,13 @@ export default function Dashboard() {
     const endSec = Math.floor(Date.now() / 1000)
     const from = rangeRef.current === 'today' ? dayjs().startOf('day').unix() : endSec - 24 * 3600
     const to = rangeRef.current === 'today' ? dayjs().endOf('day').unix() : endSec
-    const cur = `&currency=${currencyRef.current}`
     try {
       const [o, ts, h, top, vk] = await Promise.all([
-        api('GET', `/api/stats/overview?from=${from}&to=${to}${cur}`),
-        api('GET', `/api/stats/timeseries?from=${from}&to=${to}&bucket=1h${cur}`),
+        api('GET', `/api/stats/overview?from=${from}&to=${to}`),
+        api('GET', `/api/stats/timeseries?from=${from}&to=${to}&bucket=1h`),
         api('GET', '/api/health'),
-        api('GET', `/api/stats/breakdown?dim=model&from=${from}&to=${to}${cur}`),
-        api('GET', `/api/stats/vk?from=${from}&to=${to}${cur}`),
+        api('GET', `/api/stats/breakdown?dim=model&from=${from}&to=${to}`),
+        api('GET', `/api/stats/vk?from=${from}&to=${to}`),
       ])
       setOv(o)
       setSeries(ts.points ?? [])
@@ -147,7 +142,7 @@ export default function Dashboard() {
     const t = setInterval(load, 10000)
     return () => clearInterval(t)
   }, [])
-  useEffect(() => { load() }, [currency, rangeMode])
+  useEffect(() => { load() }, [rangeMode])
 
   // 固定整点桶（后端按 epoch 小时分桶，这里对齐同样的 key）：today=今日 0 点起，
   // 24h=最近 24 个整点。缺失小时补 0（柱图保留空柱，不省略 x 轴）。
@@ -190,7 +185,6 @@ export default function Dashboard() {
             { label: '最近 24 小时', value: '24h' },
           ]}
         />
-        <CurrencyToggle value={currency} onChange={setCurrency} />
       </div>
       <Row gutter={[16, 16]}>
         <Col flex="1 1 0">
@@ -215,7 +209,7 @@ export default function Dashboard() {
             <Statistic
               title="费用"
               value={ov?.cost ?? 0}
-              formatter={(v) => formatCost(+v, currency)}
+              formatter={(v) => formatCost(+v)}
               valueStyle={{ color: '#171717' }}
             />
           </div>
@@ -310,7 +304,7 @@ export default function Dashboard() {
             <Table.Column title="输入 Tokens" dataIndex="prompt_tokens" width={110} sorter={(a, b) => a.prompt_tokens - b.prompt_tokens} render={(v) => formatNumber(+v)} />
             <Table.Column title="输出 Tokens" dataIndex="completion_tokens" width={110} sorter={(a, b) => a.completion_tokens - b.completion_tokens} render={(v) => formatNumber(+v)} />
             <Table.Column title="生成速度" width={110} sorter={(a, b) => a.avg_tps - b.avg_tps} render={(_, r) => r.avg_tps > 0 ? `${r.avg_tps.toFixed(1)} tok/s` : '-'} />
-            <Table.Column title="费用" dataIndex="cost" width={100} sorter={(a, b) => a.cost - b.cost} render={(v) => formatCost(+v, currency)} />
+            <Table.Column title="费用" dataIndex="cost" width={100} sorter={(a, b) => a.cost - b.cost} render={(v) => formatCost(+v)} />
           </Table>
         )}
       </Card>

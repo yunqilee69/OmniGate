@@ -30,7 +30,6 @@ type Runtime struct {
 	AffinityEnabled         bool
 	AffinityHeaders         []string
 	AffinityTTL             time.Duration
-	USDCNY                  float64
 	DebugStreamLog          bool
 	// HeaderProfilePresets 客户端模拟请求头模板库（JSON 数组文本，命名组供提供商表单一键插入）。
 	HeaderProfilePresets string
@@ -75,17 +74,6 @@ func boolVal(v any) error {
 		return errors.New("must be true or false")
 	}
 	return nil
-}
-
-// floatRange 数值配置校验；n != n 为 IEEE 754 判 NaN 惯用法。
-func floatRange(lo, hi float64) func(any) error {
-	return func(v any) error {
-		n, ok := v.(float64)
-		if !ok || n != n || n < lo || n > hi {
-			return fmt.Errorf("must be a number in [%g, %g]", lo, hi)
-		}
-		return nil
-	}
 }
 
 func strArr(v any) error {
@@ -195,7 +183,6 @@ var settingSpecs = []settingSpec{
 	{key: "affinity.enabled", def: `false`, validate: boolVal},
 	{key: "affinity.headers", def: `["X-Session-ID"]`, validate: headerArr},
 	{key: "affinity.ttl_s", def: `3600`, validate: intRange(10, 86400)},
-	{key: "pricing.usd_cny", def: `7.25`, validate: floatRange(0.01, 10000)},
 	{key: "header_profile_presets", def: `[]`, validate: headerProfilePresets},
 	{key: "debug.stream_log", def: `false`, validate: boolVal},
 	{key: "audio.max_upload_mb", def: `25`, validate: intRange(1, 200)},
@@ -350,12 +337,6 @@ func (m *RuntimeManager) rebuild() error {
 	rt.AffinityEnabled = getBool("affinity.enabled")
 	_ = json.Unmarshal([]byte(raw["affinity.headers"]), &rt.AffinityHeaders)
 	rt.AffinityTTL = time.Duration(getInt("affinity.ttl_s")) * time.Second
-	// 汇率非法时兜底 7.25，保证 CNY 模型计费不致除零
-	var rate float64
-	if err := json.Unmarshal([]byte(raw["pricing.usd_cny"]), &rate); err != nil || rate <= 0 {
-		rate = 7.25
-	}
-	rt.USDCNY = rate
 	rt.DebugStreamLog = getBool("debug.stream_log")
 	rt.MaxAudioUploadMB = getInt("audio.max_upload_mb")
 	if rt.MaxAudioUploadMB <= 0 {

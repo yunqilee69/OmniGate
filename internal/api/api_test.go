@@ -1113,8 +1113,8 @@ func TestStatsTimeseriesIncludesMetricsAndFiltersProvider(t *testing.T) {
 	}
 }
 
-// TestModelPriceCurrency 模型价格：缓存价回显与非法值、币种回显与非法值、更新生效。
-func TestModelPriceCurrency(t *testing.T) {
+// TestModelPriceFields 模型价格：缓存价回显与非法值、计费模式更新生效。
+func TestModelPriceFields(t *testing.T) {
 	h, _ := newTestServer(t)
 	rec := do(t, h, "POST", "/api/providers", map[string]any{"name": "cc-prov", "base_url": "https://x"}, "test-token")
 	provID := idOf(t, decodeObj(t, rec))
@@ -1123,12 +1123,9 @@ func TestModelPriceCurrency(t *testing.T) {
 
 	rec = do(t, h, "POST", "/api/models", map[string]any{
 		"provider_id": provID, "name": "m-cc", "input_price": 10, "cached_price": 5, "output_price": 20,
-		"price_currency": "CNY", "key_ids": []int64{keyID},
+		"key_ids": []int64{keyID},
 	}, "test-token")
 	m := decodeObj(t, rec)
-	if m["price_currency"] != "CNY" {
-		t.Fatalf("price_currency should echo CNY, got %v", m["price_currency"])
-	}
 	if m["cached_price"] != float64(5) {
 		t.Fatalf("cached_price should echo 5, got %v", m["cached_price"])
 	}
@@ -1139,11 +1136,6 @@ func TestModelPriceCurrency(t *testing.T) {
 		"provider_id": provID, "name": "m-neg", "cached_price": -1, "key_ids": []int64{keyID},
 	}, "test-token"); rec.Code != http.StatusBadRequest {
 		t.Fatalf("negative cached_price should 400, got %d", rec.Code)
-	}
-	if rec = do(t, h, "POST", "/api/models", map[string]any{
-		"provider_id": provID, "name": "m-eur", "key_ids": []int64{keyID}, "price_currency": "EUR",
-	}, "test-token"); rec.Code != http.StatusBadRequest {
-		t.Fatalf("invalid currency should 400, got %d", rec.Code)
 	}
 	if rec = do(t, h, "POST", "/api/models", map[string]any{
 		"provider_id": provID, "name": "m-bad-mode", "key_ids": []int64{keyID}, "billing_mode": "hourly",
@@ -1158,18 +1150,18 @@ func TestModelPriceCurrency(t *testing.T) {
 
 	modelID := idOf(t, m)
 	rec = do(t, h, "PUT", fmt.Sprintf("/api/models/%d", modelID), map[string]any{
-		"price_currency": "USD", "cached_price": 3,
+		"cached_price": 3,
 	}, "test-token")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("update price fields failed: %d", rec.Code)
 	}
-	if m = decodeObj(t, rec); m["price_currency"] != "USD" || m["cached_price"] != float64(3) {
-		t.Fatalf("updated price fields wrong: currency=%v cached=%v", m["price_currency"], m["cached_price"])
+	if m = decodeObj(t, rec); m["cached_price"] != float64(3) {
+		t.Fatalf("updated cached_price wrong: %v", m["cached_price"])
 	}
 
 	rec = do(t, h, "POST", "/api/models", map[string]any{
 		"provider_id": provID, "name": "m-call", "billing_mode": "per_call", "per_call_price": 0.02,
-		"price_currency": "USD", "key_ids": []int64{keyID},
+		"key_ids": []int64{keyID},
 	}, "test-token")
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create per_call model failed: %d — %s", rec.Code, rec.Body.String())
@@ -1189,32 +1181,11 @@ func TestModelPriceCurrency(t *testing.T) {
 	}
 }
 
-// TestPricingSetting 汇率配置：默认值可见、合法值热更新、非法值拒绝。
-func TestPricingSetting(t *testing.T) {
-	h, _ := newTestServer(t)
-	settings := decodeObj(t, do(t, h, "GET", "/api/settings", nil, "test-token"))
-	if _, ok := settings["pricing.usd_cny"]; !ok {
-		t.Fatal("settings should expose pricing.usd_cny")
-	}
-	if rec := do(t, h, "PUT", "/api/settings", map[string]any{"pricing.usd_cny": 7}, "test-token"); rec.Code != http.StatusOK {
-		t.Fatalf("set rate should pass: %d", rec.Code)
-	}
-	settings = decodeObj(t, do(t, h, "GET", "/api/settings", nil, "test-token"))
-	if settings["pricing.usd_cny"] != float64(7) {
-		t.Fatalf("rate should be 7, got %v", settings["pricing.usd_cny"])
-	}
-	for _, bad := range []any{0, -1, "x"} {
-		if rec := do(t, h, "PUT", "/api/settings", map[string]any{"pricing.usd_cny": bad}, "test-token"); rec.Code != http.StatusBadRequest {
-			t.Fatalf("invalid rate %v should 400, got %d", bad, rec.Code)
-		}
-	}
-}
-
-// TestStatsCurrencyParam currency=CNY 时统计费用按快照汇率放大（rollup 与 raw 双路径一致）。
-func TestStatsCurrencyParam(t *testing.T) {
+// TestStatsCostUSD 统计费用按入库 USD 输出。
+func TestStatsCostUSD(t *testing.T) {
 	h, st, _ := newTestServerWithStore(t)
 	now := time.Now().Unix()
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		entry := store.RequestLog{
 			RequestID: fmt.Sprintf("cur-%d", i), Route: "glm", Model: "m1", Provider: "p1",
 			Status: "success", Cost: 1.0, CreatedAt: now - 100,
@@ -1224,25 +1195,20 @@ func TestStatsCurrencyParam(t *testing.T) {
 		}
 		store.UpsertDaily(st.DB, &entry)
 	}
-	do(t, h, "PUT", "/api/settings", map[string]any{"pricing.usd_cny": 7}, "test-token")
 
-	ov := decodeObj(t, do(t, h, "GET", "/api/stats/overview?currency=CNY", nil, "test-token"))
-	if ov["cost"] != float64(14) {
-		t.Fatalf("CNY overview cost want 14, got %v", ov["cost"])
-	}
-	ov = decodeObj(t, do(t, h, "GET", "/api/stats/overview", nil, "test-token"))
+	ov := decodeObj(t, do(t, h, "GET", "/api/stats/overview", nil, "test-token"))
 	if ov["cost"] != float64(2) {
 		t.Fatalf("USD overview cost want 2, got %v", ov["cost"])
 	}
 
-	items := decodeArr(t, do(t, h, "GET", "/api/stats/breakdown?dim=model&currency=CNY", nil, "test-token"))
-	if len(items) != 1 || items[0].(map[string]any)["cost"] != float64(14) {
-		t.Fatalf("CNY breakdown cost wrong: %v", items)
+	items := decodeArr(t, do(t, h, "GET", "/api/stats/breakdown?dim=model", nil, "test-token"))
+	if len(items) != 1 || items[0].(map[string]any)["cost"] != float64(2) {
+		t.Fatalf("breakdown cost wrong: %v", items)
 	}
-	ts := decodeObj(t, do(t, h, "GET", "/api/stats/timeseries?currency=CNY", nil, "test-token"))
+	ts := decodeObj(t, do(t, h, "GET", "/api/stats/timeseries", nil, "test-token"))
 	pts := ts["points"].([]any)
-	if len(pts) != 1 || pts[0].(map[string]any)["cost"] != float64(14) {
-		t.Fatalf("CNY timeseries cost wrong: %v", pts)
+	if len(pts) != 1 || pts[0].(map[string]any)["cost"] != float64(2) {
+		t.Fatalf("timeseries cost wrong: %v", pts)
 	}
 }
 

@@ -125,7 +125,7 @@ CREATE TABLE model (
   output_price   REAL NOT NULL DEFAULT 0,         -- 每 1M completion token 价格（billing_mode=token）
   per_call_price REAL NOT NULL DEFAULT 0,         -- 每次调用价格（billing_mode=per_call）
   billing_mode   TEXT NOT NULL DEFAULT 'token',   -- token | per_call
-  price_currency TEXT NOT NULL DEFAULT 'USD',     -- 价格币种：USD | CNY；计费统一折算为 USD 入库（汇率见 pricing.usd_cny）
+  price_currency TEXT NOT NULL DEFAULT 'USD',     -- 价格币种：仅 USD
   -- 熔断状态机（模型级，跨路由共享）
   status         TEXT NOT NULL DEFAULT 'active',  -- active | cooldown | disabled
   fail_count     INTEGER NOT NULL DEFAULT 0,      -- 连续失败次数
@@ -480,7 +480,7 @@ POST             /api/models/{id}/disable
 POST             /api/models/{id}/test-keys  # 逐密钥并发探测：返回绑定全部 key 的成功/耗时/错误/当前状态
 # 密钥启停无独立端点：PUT /api/keys/{id} 可改 name/key_value/status（回传脱敏值则不修改 key_value）
 
-# 统计查询（三个接口均支持 &currency=USD|CNY，CNY 时费用按 pricing.usd_cny 汇率换算输出）
+# 统计查询（费用统一为 USD）
 GET  /api/stats/overview?from=&to=            # 总次数/成功率/token/费用/平均TTFT/平均耗时/p95（优先走每日预聚合）
 GET  /api/stats/timeseries?dim=&from=&to=&bucket=1h   # 时间桶聚合；points 含 avg_ttft_ms/avg_total_ms/avg_tps
 GET  /api/stats/breakdown?dim=&from=&to=     # 按维度分组聚合（含错误率、token、费用、延迟分位）；dim: route|model|provider|key|status|error_code
@@ -518,7 +518,7 @@ POST /api/maintenance/clear-stats             # body {"confirm":true}；清空�
 | 费用 | cost（按 model 价格表计算，未配价格则为 0） |
 | 重试 | retries |
 
-**计费模式**：`model.billing_mode` 为 `token`（缺省/历史行）或 `per_call`。按量：`cost = 未命中输入 × input_price + 命中输入 × cached_price + cache_creation × input_price×1.25 + 输出 × output_price`（单价均为每 1M token）。按次：成功调用记 `per_call_price`，失败/客户端错误为 0，忽略 token 用量。CNY 定价再按 `pricing.usd_cny` 折算为 USD 入库。估算 usage（上游未回 token）cost=0，且不结算虚拟密钥预算。VK 用量用 `UPDATE ... WHERE total_budget_usd = 0 OR used_usd + cost <= total_budget_usd` 原子入账，配置更新 Omit `used_usd`；崩溃遗留的 `pending` 行在 `store.Open` 改成 `error(interrupted)`，不入日聚合、不结算 VK。
+**计费模式**：`model.billing_mode` 为 `token`（缺省/历史行）或 `per_call`。按量：`cost = 未命中输入 × input_price + 命中输入 × cached_price + cache_creation × input_price×1.25 + 输出 × output_price`（单价均为每 1M token，USD）。按次：成功调用记 `per_call_price`，失败/客户端错误为 0，忽略 token 用量。估算 usage（上游未回 token）cost=0，且不结算虚拟密钥预算。VK 用量用 `UPDATE ... WHERE total_budget_usd = 0 OR used_usd + cost <= total_budget_usd` 原子入账，配置更新 Omit `used_usd`；崩溃遗留的 `pending` 行在 `store.Open` 改成 `error(interrupted)`，不入日聚合、不结算 VK。展示最多 4 位小数，超出直接截断。
 
 **缓存命中计费**（仅 `billing_mode=token`）：`cached_tokens` 单价取 `model.cached_price`，未配置（0 或负值）回退 `input_price`。落库口径统一为 inclusive：`prompt_tokens` 含 cache_read 与 cache_creation，计费时先扣除再按各自单价。Anthropic `cache_creation_input_tokens` 默认按输入价 × 1.25（5m cache write 官方倍率）。
 
@@ -569,7 +569,6 @@ POST /api/maintenance/clear-stats             # body {"confirm":true}；清空�
 | `affinity.enabled` | `false` | 会话亲和开关（同会话粘住上次成功模型，最大化上游缓存命中） |
 | `affinity.header` | `X-Session-ID` | 会话 ID 请求头（未传时按消息前缀哈希自动识别会话） |
 | `affinity.ttl_s` | `3600` | 亲和记忆时长（秒） |
-| `pricing.usd_cny` | `7.25` | 美元兑人民币汇率；CNY 定价模型折算为 USD 计费入库，统计接口按它换算展示 |
 | `audio.max_upload_mb` | `25` | STT 上传上限（MB），范围 1–200 |
 
 **启动引导**：首次启动自动建表、为运行层写入全部默认值、生成默认 config.yaml 模板。

@@ -11,7 +11,7 @@ import (
 	"github.com/cloudomni/omnigate/internal/store"
 )
 
-// seedCostModel 建一个单模型单 key 的路由；价格、币种与协议由调用方给出
+// seedCostModel 建一个单模型单 key 的路由；价格与协议由调用方给出
 // （Name/ProviderID 由本函数填）。路由 endpoint 跟随模型协议，messages 模型挂 messages 端点。
 func seedCostModel(t *testing.T, st *store.Store, url, routeName string, m store.Model) {
 	t.Helper()
@@ -43,10 +43,10 @@ func seedCostModel(t *testing.T, st *store.Store, url, routeName string, m store
 	}
 }
 
-// seedCostTarget 建一个单模型单 key 路由，价格与币种由参数指定。
-func seedCostTarget(t *testing.T, st *store.Store, url, routeName string, in, out float64, currency string) {
+// seedCostTarget 建一个单模型单 key 路由，价格由参数指定。
+func seedCostTarget(t *testing.T, st *store.Store, url, routeName string, in, out float64) {
 	t.Helper()
-	seedCostModel(t, st, url, routeName, store.Model{InputPrice: in, OutputPrice: out, PriceCurrency: currency})
+	seedCostModel(t, st, url, routeName, store.Model{InputPrice: in, OutputPrice: out})
 }
 
 func usageUpstream(prompt, completion int) *httptest.Server {
@@ -79,42 +79,13 @@ func approxEq(a, b float64) bool {
 	return a >= lo && a <= hi
 }
 
-// CNY 定价模型按快照汇率折算为 USD 入库：输入 7.25/输出 14.5 CNY、100/50 token
-// → 原始 0.00145 CNY → 默认汇率 7.25 下 USD 成本恰为 0.0002。
-func TestCostCNYConversion(t *testing.T) {
-	st, rtm, vkToken := newStackWithRTMAndVK(t)
-	h := hWithRTM(st, rtm)
-	up := usageUpstream(100, 50)
-	defer up.Close()
-	seedCostTarget(t, st, up.URL, "cc", 7.25, 14.5, "CNY")
-
-	postChat(t, h, "cc", vkToken)
-	ls := logs(t, st)
-	if len(ls) != 1 {
-		t.Fatalf("expect 1 log, got %d", len(ls))
-	}
-	if !approxEq(ls[0].Cost, 0.0002) {
-		t.Fatalf("CNY cost should convert to 0.0002 USD, got %v", ls[0].Cost)
-	}
-
-	// 汇率热更新后，下一笔按新汇率折算（0.00145 / 2 = 0.000725）
-	if err := rtm.Update(map[string]json.RawMessage{"pricing.usd_cny": json.RawMessage("2")}); err != nil {
-		t.Fatalf("update rate: %v", err)
-	}
-	postChat(t, h, "cc", vkToken)
-	ls = logs(t, st)
-	if !approxEq(ls[len(ls)-1].Cost, 0.000725) {
-		t.Fatalf("cost should follow updated rate, got %v", ls[len(ls)-1].Cost)
-	}
-}
-
-// USD 定价（含历史模型缺省值）不折算。
+// USD 定价按标价计费。
 func TestCostUSDUntouched(t *testing.T) {
 	st, rtm, vkToken := newStackWithRTMAndVK(t)
 	h := hWithRTM(st, rtm)
 	up := usageUpstream(12, 6)
 	defer up.Close()
-	seedCostTarget(t, st, up.URL, "cu", 10, 20, "USD")
+	seedCostTarget(t, st, up.URL, "cu", 10, 20)
 
 	postChat(t, h, "cu", vkToken)
 	ls := logs(t, st)
@@ -122,8 +93,7 @@ func TestCostUSDUntouched(t *testing.T) {
 		t.Fatalf("USD cost should stay raw, got %v", ls[0].Cost)
 	}
 
-	// 缺省币种（历史行）等价 USD
-	seedCostTarget(t, st, up.URL, "cd", 10, 20, "")
+	seedCostTarget(t, st, up.URL, "cd", 10, 20)
 	postChat(t, h, "cd", vkToken)
 	ls = logs(t, st)
 	if !approxEq(ls[len(ls)-1].Cost, (12*10+6*20)/1e6) {
@@ -302,23 +272,6 @@ func TestCostPerCall(t *testing.T) {
 	}
 	if !approxEq(ls[0].Cost, 0.02) {
 		t.Fatalf("per-call cost should be 0.02, got %v", ls[0].Cost)
-	}
-}
-
-// 按次 + CNY：成功调用按汇率折成 USD 入库。
-func TestCostPerCallCNY(t *testing.T) {
-	st, rtm, vkToken := newStackWithRTMAndVK(t)
-	h := hWithRTM(st, rtm)
-	up := usageUpstream(10, 10)
-	defer up.Close()
-	seedCostModel(t, st, up.URL, "pccny", store.Model{
-		BillingMode: "per_call", PerCallPrice: 7.25, PriceCurrency: "CNY",
-	})
-
-	postChat(t, h, "pccny", vkToken)
-	ls := logs(t, st)
-	if !approxEq(ls[0].Cost, 1) {
-		t.Fatalf("CNY per-call 7.25 should convert to 1 USD, got %v", ls[0].Cost)
 	}
 }
 

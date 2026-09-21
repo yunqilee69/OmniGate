@@ -5,6 +5,7 @@ import { useNavigate, useParams, Link } from 'react-router-dom'
 import dayjs from 'dayjs'
 import { api } from '../api'
 import StatusTag from '../components/StatusTag'
+import { formatCost } from '../utils/format'
 
 interface LogRow {
   id: number
@@ -129,7 +130,7 @@ export default function LogDetail() {
           <Descriptions.Item label="首字响应">{log.ttft_ms} ms</Descriptions.Item>
           <Descriptions.Item label="总耗时">{log.total_ms} ms</Descriptions.Item>
           <Descriptions.Item label="生成速度">{log.tps > 0 ? `${log.tps.toFixed(1)} tok/s` : '-'}</Descriptions.Item>
-          <Descriptions.Item label="费用">{log.cost.toFixed(6)}</Descriptions.Item>
+          <Descriptions.Item label="费用">{formatCost(log.cost)}</Descriptions.Item>
           <Descriptions.Item label="重试转移">{log.retries}</Descriptions.Item>
           <Descriptions.Item label="时间" span={3}>{dayjs(log.created_at * 1000).format('YYYY-MM-DD HH:mm:ss')}</Descriptions.Item>
         </Descriptions>

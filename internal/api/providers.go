@@ -273,7 +273,6 @@ type exportModelData struct {
 	OutputPrice   float64            `json:"output_price"`
 	PerCallPrice  float64            `json:"per_call_price"`
 	BillingMode   string             `json:"billing_mode"`
-	PriceCurrency string             `json:"price_currency"`
 	KeyNames      []string           `json:"key_names"` // 旧字段：仅名称，导入时权重按 1
 	KeyBindings   []exportKeyBinding `json:"key_bindings,omitempty"`
 }
@@ -338,7 +337,6 @@ func (s *Server) exportProviders(w http.ResponseWriter, _ *http.Request) {
 				OutputPrice:   m.OutputPrice,
 				PerCallPrice:  m.PerCallPrice,
 				BillingMode:   m.BillingMode,
-				PriceCurrency: m.PriceCurrency,
 				KeyNames:      keyNames,
 				KeyBindings:   keyBindings,
 			})
@@ -429,7 +427,7 @@ func (s *Server) importProviders(w http.ResponseWriter, r *http.Request) {
 				OutputPrice:   md.OutputPrice,
 				PerCallPrice:  md.PerCallPrice,
 				BillingMode:   md.BillingMode,
-				PriceCurrency: md.PriceCurrency,
+				PriceCurrency: "USD",
 				Status:        "active",
 			}
 			if err := tx.Create(&model).Error; err != nil {

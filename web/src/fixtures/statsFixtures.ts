@@ -60,7 +60,6 @@ export interface FixtureRequest {
   from: number
   to: number
   bucket: BucketSize
-  currency: 'USD' | 'CNY'
   dim: StatsDimension
   route?: string
   model?: string
@@ -108,7 +107,7 @@ const pointFor = (bucket: number, index: number, request: FixtureRequest): Times
     prompt_tokens: promptTokens,
     completion_tokens: completionTokens,
     total_tokens: promptTokens + completionTokens,
-    cost: (promptTokens * 0.0000018 + completionTokens * 0.0000062) * (request.currency === 'CNY' ? 7.2 : 1),
+    cost: promptTokens * 0.0000018 + completionTokens * 0.0000062,
     fallback_count: fallbackCount,
     avg_ttft_ms: 290 + (index % 7) * 18 + (hourly ? 12 : 0),
     avg_total_ms: 1320 + (index % 6) * 105 + (hourly ? 60 : 0),
