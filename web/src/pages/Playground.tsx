@@ -7,7 +7,7 @@ import { AudioOutlined, ClearOutlined, DeleteOutlined, DownloadOutlined, ReloadO
 import { Link } from 'react-router-dom'
 import { Bubble } from '@ant-design/x'
 import XMarkdown from '@ant-design/x-markdown'
-import { api } from '../api'
+import { api, getToken } from '../api'
 import { isRecord } from '../utils/guards'
 import StatusTag from '../components/StatusTag'
 interface Route {
@@ -117,6 +117,7 @@ type Msg =
       usage?: Usage
       latency_ms?: number
       aborted?: boolean
+      error?: string
     }
   | { role: 'tool'; tool_call_id: string; name: string; content: string; is_error?: boolean; latency_ms?: number }
 
@@ -269,6 +270,7 @@ function draftMsgs(v: unknown): Msg[] {
       if (usage) msg.usage = usage
       if (typeof m.latency_ms === 'number') msg.latency_ms = m.latency_ms
       if (m.aborted === true) msg.aborted = true
+      if (typeof m.error === 'string' && m.error) msg.error = m.error
       msgs.push(msg)
     } else if (m.role === 'tool' && typeof m.tool_call_id === 'string') {
       const msg: Extract<Msg, { role: 'tool' }> = {
@@ -677,13 +679,64 @@ function prettyJson(raw: string): string {
 }
 
 function toApiMessages(msgs: Msg[]): OpenAIMessage[] {
-  return msgs.map((m) => {
-    if (m.role === 'user') return { role: 'user' as const, content: m.content }
-    if (m.role === 'tool') return { role: 'tool' as const, tool_call_id: m.tool_call_id, content: m.content }
+  return msgs.flatMap((m): OpenAIMessage[] => {
+    if (m.role === 'user') return [{ role: 'user' as const, content: m.content }]
+    if (m.role === 'tool') return [{ role: 'tool' as const, tool_call_id: m.tool_call_id, content: m.content }]
+    // 纯错误气泡不回传给模型，避免下一轮把网关诊断当对话内容。
+    if (m.error && !m.content && !m.tool_calls?.length) return []
     return m.tool_calls?.length
-      ? { role: 'assistant' as const, content: m.content || '', tool_calls: m.tool_calls }
-      : { role: 'assistant' as const, content: m.content || '' }
+      ? [{ role: 'assistant' as const, content: m.content || '', tool_calls: m.tool_calls }]
+      : [{ role: 'assistant' as const, content: m.content || '' }]
   })
+}
+
+function httpErrorMessage(body: unknown, res: Response): string {
+  if (isRecord(body) && isRecord(body.error)) {
+    const msg = typeof body.error.message === 'string' ? body.error.message.trim() : ''
+    const code = typeof body.error.code === 'string' ? body.error.code.trim() : ''
+    if (code && msg) return `${code}: ${msg}`
+    if (msg) return msg
+    if (code) return code
+  }
+  return `${res.status} ${res.statusText}`.trim()
+}
+
+
+async function fetchLogError(requestId: string): Promise<{ code: string; body: string } | null> {
+  if (!requestId) return null
+  try {
+    const token = getToken()
+    const res = await fetch(`/api/logs/${encodeURIComponent(requestId)}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    })
+    if (!res.ok) return null
+    const d: unknown = await res.json()
+    if (!isRecord(d) || !isRecord(d.log)) return null
+    return {
+      code: typeof d.log.error_code === 'string' ? d.log.error_code.trim() : '',
+      body: typeof d.log.error_body === 'string' ? d.log.error_body.trim() : '',
+    }
+  } catch {
+    return null
+  }
+}
+
+async function resolveChatError(res: Response, fallback: string): Promise<string> {
+  const requestId = (res.headers.get('X-Request-Id') ?? '').trim()
+  const log = await fetchLogError(requestId)
+  // 上游 error_body 比 HTTP 摘要更完整；没有正文时保留响应体，避免只剩 error_code。
+  if (log?.body) return log.code ? `${log.code}\n${log.body}` : log.body
+  if (fallback) return fallback
+  return log?.code ?? ''
+}
+
+function attachAssistantError(convo: Msg[], err: string): void {
+  const last = convo[convo.length - 1]
+  if (last?.role === 'assistant') {
+    last.error = err
+    return
+  }
+  convo.push({ role: 'assistant', content: '', error: err })
 }
 
 // 提取上游 JSON-RPC/OpenAI 错误消息；无结构化消息时回退到状态码。
@@ -1394,8 +1447,17 @@ export default function PlaygroundPage() {
           body: JSON.stringify(body),
           signal: ctrl.signal,
         })
-        if (!res.ok) await throwHttpError(res)
-        if (!res.body) throw new Error('上游未返回响应流')
+        if (!res.ok) {
+          const errBody: unknown = await res.json().catch(() => null)
+          attachAssistantError(convo, await resolveChatError(res, httpErrorMessage(errBody, res)))
+          setMsgs([...convo])
+          break
+        }
+        if (!res.body) {
+          attachAssistantError(convo, await resolveChatError(res, '上游未返回响应流'))
+          setMsgs([...convo])
+          break
+        }
 
         // 占位 assistant 消息：随 chunk 到达实时更新（50ms 节流渲染）
         const acc = newStreamAcc()
@@ -1448,7 +1510,8 @@ export default function PlaygroundPage() {
         if (last?.role === 'assistant') last.aborted = true
         setMsgs([...convo])
       } else {
-        message.error(errText(e))
+        attachAssistantError(convo, errText(e))
+        setMsgs([...convo])
       }
     } finally {
       setSending(false)
@@ -2107,8 +2170,8 @@ export default function PlaygroundPage() {
                 ),
               }
             })
-            const showContent = m.content || m.aborted
-            const streaming = sending && i === msgs.length - 1
+            const streaming = sending && i === msgs.length - 1 && !m.error
+            const showContent = Boolean(m.content) || Boolean(m.aborted) || streaming
             return (
               <div key={i} style={{ display: 'flex', justifyContent: 'flex-start' }}>
                 <div style={{ maxWidth: '85%', minWidth: 0 }}>
@@ -2129,7 +2192,7 @@ export default function PlaygroundPage() {
                       }]}
                     />
                   )}
-                  {showContent !== undefined && showContent !== '' && (
+                  {showContent && (
                     <Bubble
                       variant="outlined"
                       loading={streaming && !m.content && !m.reasoning}
@@ -2144,6 +2207,19 @@ export default function PlaygroundPage() {
                       )}
                       style={{ opacity: m.aborted ? 0.55 : undefined }}
                     />
+                  )}
+                  {m.error && (
+                    <pre style={{
+                      whiteSpace: 'pre-wrap',
+                      wordBreak: 'break-word',
+                      background: '#fff5f5',
+                      border: '1px solid #fbd5d5',
+                      padding: '8px 12px',
+                      borderRadius: 8,
+                      fontSize: 12,
+                      color: '#cf1322',
+                      margin: showContent ? '8px 0 0' : 0,
+                    }}>{m.error}</pre>
                   )}
                   {toolPanels.length > 0 && (
                     <Collapse
