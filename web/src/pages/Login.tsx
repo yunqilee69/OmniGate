@@ -64,7 +64,7 @@ export default function Login() {
         style={{ marginTop: 12 }}
       />
       <div style={{ color: '#8f8f8f', fontSize: 12, marginTop: 8 }}>
-        API 调用:Authorization: Basic base64(账号:密码),或 api_key 填编码串/原文/config 中的 api_key
+        账号密码来自启动层配置 ~/.omnigate/config.yaml 的 admin.username / admin.password（也可用环境变量 ADMIN_USERNAME / ADMIN_PASSWORD）。改完需重启。
       </div>
     </>
   )
