@@ -71,6 +71,8 @@ func (s *Server) Router() http.Handler {
 		ar.Get("/health", s.getHealth)
 		ar.Get("/settings", s.getSettings)
 		ar.Put("/settings", s.putSettings)
+		ar.Get("/settings/autostart", s.getAutostart)
+		ar.Put("/settings/autostart", s.putAutostart)
 
 		ar.Get("/stats/overview", s.getStatsOverview)
 		ar.Get("/stats/breakdown", s.getStatsBreakdown)

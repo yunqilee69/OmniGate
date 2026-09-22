@@ -13,7 +13,8 @@ import (
 
 // Store 包装 GORM DB 句柄。
 type Store struct {
-	DB *gorm.DB
+	DB   *gorm.DB
+	Path string // Open 时记录的数据库文件路径，供管理 API 查询当前实例身份
 }
 
 // Open 打开（必要时创建）SQLite 数据库并执行迁移。
@@ -72,7 +73,7 @@ func Open(path string) (*Store, error) {
 	if err := migrateBillingModes(db); err != nil {
 		return nil, fmt.Errorf("migrate billing modes: %w", err)
 	}
-	st := &Store{DB: db}
+	st := &Store{DB: db, Path: path}
 	st.reclaimPending()
 	return st, nil
 }

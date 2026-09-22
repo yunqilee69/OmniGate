@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/cloudomni/omnigate/internal/api"
+	"github.com/cloudomni/omnigate/internal/autostart"
 	"github.com/cloudomni/omnigate/internal/config"
 	"github.com/cloudomni/omnigate/internal/proxy"
 	"github.com/cloudomni/omnigate/internal/store"
@@ -124,6 +125,9 @@ func main() {
 		case "status":
 			statusCommand()
 			return
+		case "autostart":
+			autostartMain()
+			return
 		case "help", "-h", "--help":
 			printHelp()
 			return
@@ -147,6 +151,7 @@ func printHelp() {
 	fmt.Println("  start        启动服务（默认后台模式）")
 	fmt.Println("  stop         停止运行中的服务")
 	fmt.Println("  status       查看服务状态")
+	fmt.Println("  autostart    安装/卸载/查看开机自启 (install | uninstall | status)")
 	fmt.Println("  help         显示帮助信息")
 	fmt.Println()
 	fmt.Println("start 命令标志:")
@@ -160,6 +165,7 @@ func printHelp() {
 	fmt.Println()
 	fmt.Println("stop/status 命令标志:")
 	fmt.Println("  --db <path>         目标实例的数据库路径 (PID 文件与其同目录)")
+	fmt.Println("autostart 标志: --db --config --log --host --port (选择目标实例)")
 	fmt.Println()
 	fmt.Println("示例:")
 	fmt.Println("  omnigate              # 后台启动服务")
@@ -290,6 +296,8 @@ func statusCommand() {
 		fmt.Printf("  监听地址: %s\n", listen)
 		fmt.Printf("  管理台: %s\n", manageURL(listen))
 		fmt.Printf("  数据目录: %s\n", appHomeDir())
+		_, desc := autostart.Installed(expandHome(*dbPath))
+		fmt.Printf("  开机自启: %s\n", desc)
 		fmt.Println("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
 	} else {
 		fmt.Println("状态: 未运行 (PID文件存在但进程不存在)")
@@ -443,8 +451,8 @@ func startCommand() {
 		logPath = expandHome(boot.Log.Path)
 	}
 
-	// 子进程写入自己的PID（db 路径已解析完毕，PID 文件与数据库同目录）
-	if isChild {
+	// 子进程或前台模式写入自己的PID（db 路径已解析完毕，PID 文件与数据库同目录）
+	if isChild || foreground {
 		if err := writePidFile(os.Getpid(), dbPath); err != nil {
 			slog.Warn("write pid file failed", "err", err)
 		}

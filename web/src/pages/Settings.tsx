@@ -35,6 +35,7 @@ type Section =
   | 'capture'
   | 'affinity'
   | 'audio'
+  | 'autostart'
   | 'danger'
 
 const sectionLabels: Record<Section, string> = {
@@ -44,6 +45,7 @@ const sectionLabels: Record<Section, string> = {
   capture: '日志与捕获',
   affinity: '会话亲和',
   audio: '上传限制',
+  autostart: '开机自启',
   danger: '危险操作',
 }
 
@@ -70,7 +72,8 @@ export default function Settings() {
   const [form] = Form.useForm()
   const [activeSection, setActiveSection] = useState<Section>('breaker')
   const captureOn = Form.useWatch('capture.enabled', form)
-
+  const [autostart, setAutostart] = useState<{enabled: boolean; running: boolean; manager: string; detail: string} | null>(null)
+  const [autostartBusy, setAutostartBusy] = useState(false)
   const load = async () => {
     try {
       const [s, m, p, rt] = await Promise.all([
@@ -85,6 +88,13 @@ export default function Settings() {
       setRoutes(rt)
       form.setFieldsValue(s)
     } catch (e) {
+      message.error(e instanceof Error ? e.message : String(e))
+      return
+    }
+    try {
+      setAutostart(await api('GET', '/api/settings/autostart'))
+    } catch (e) {
+      setAutostart(null)
       message.error(e instanceof Error ? e.message : String(e))
     }
   }
@@ -144,6 +154,20 @@ export default function Settings() {
     })
   }
 
+  const toggleAutostart = async () => {
+    if (autostartBusy) return
+    setAutostartBusy(true)
+    try {
+      const u = await api('PUT', '/api/settings/autostart', { enabled: !(autostart?.enabled ?? false) })
+      setAutostart(u)
+      message.success(u.enabled ? '已开启开机自启' : '已关闭开机自启')
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : String(e))
+    } finally {
+      setAutostartBusy(false)
+    }
+  }
+
   if (!settings) return null
 
   return (
@@ -166,7 +190,7 @@ export default function Settings() {
           }}>
             <div className="eyebrow">配置分组</div>
           </div>
-          {(['breaker', 'retry', 'stream', 'capture', 'affinity', 'audio'] as Section[]).map(sec => (
+          {(['breaker', 'retry', 'stream', 'capture', 'affinity', 'audio', 'autostart'] as Section[]).map(sec => (
             <div
               key={sec}
               onClick={() => setActiveSection(sec)}
@@ -229,7 +253,7 @@ export default function Settings() {
           title={
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
               <span>{sectionLabels[activeSection]}</span>
-              {activeSection !== 'danger' && (
+              {activeSection !== 'danger' && activeSection !== 'autostart' && (
                 <Button type="primary" onClick={save}>保存配置</Button>
               )}
             </div>
@@ -353,6 +377,20 @@ export default function Settings() {
                 </Form.Item>
               </>
             )}
+
+            {activeSection === 'autostart' && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+                <div style={{ fontSize: 15, fontWeight: 500, color: '#171717' }}>开机自动启动</div>
+                <div style={{ color: '#8f8f8f', fontSize: 13, lineHeight: '20px' }}>
+                  登录后自动启动 OmniGate（Linux 可配合 enable-linger 未登录即启；Windows 下次登录生效）。
+                  当前状态：{autostart?.detail ?? '加载中'}
+                </div>
+                <Switch checked={autostart?.enabled ?? false} loading={autostartBusy}
+                  checkedChildren="已开启" unCheckedChildren="已关闭"
+                  onChange={toggleAutostart} />
+              </div>
+            )}
+
 
             {/* 危险操作 */}
             {activeSection === 'danger' && (

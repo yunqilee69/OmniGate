@@ -1,0 +1,43 @@
+//go:build linux
+
+package autostart
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestSystemdEscape(t *testing.T) {
+	tests := []struct {
+		in, want string
+	}{
+		{"/usr/bin/omnigate", "/usr/bin/omnigate"},
+		{"/tmp/my dir/omnigate", `"/tmp/my dir/omnigate"`},
+		{`say "hi"`, `"say \"hi\""`},
+		{`C:\path`, `"C:\\path"`},
+		{"a\tb", `"a	b"`},
+	}
+	for _, tt := range tests {
+		if got := systemdEscape(tt.in); got != tt.want {
+			t.Errorf("systemdEscape(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestSystemdUnitContent(t *testing.T) {
+	c := Command{
+		Name: "omnigate",
+		Argv: []string{"/usr/local/bin/omnigate", "start", "--foreground", "--db", "/tmp/my dir/x.db"},
+	}
+	got := systemdUnitContent(c)
+	for _, want := range []string{
+		"Restart=on-failure",
+		"WantedBy=default.target",
+		"Type=simple",
+		`ExecStart=/usr/local/bin/omnigate start --foreground --db "/tmp/my dir/x.db"`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("unit missing %q\n%s", want, got)
+		}
+	}
+}
