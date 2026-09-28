@@ -43,7 +43,7 @@
 | **Notify** | `internal/notify/` | 软配额告警 + 站内通知中心：Webhook/IM 报文适配（飞书/钉钉/企业微信/Slack）、周期扫描（配额档位 + 模型健康）、站内通知渲染 |
 | **Update** | `internal/update/` | 版本自检与自更新：查询 GitHub 最新 Release（API + 302 双通道）、semver 比较、下载归档校验 sha256 后原地替换可执行文件（npm 安装则走 npm 全局升级）、后台模式重启助手 |
 | **API** | `internal/api/` | 管理 REST（实体 CRUD、统计聚合、健康检查、版本与更新）、鉴权中间件 |
-| **Portal** | `internal/api/portal.go` + `web/src/portal/` | 虚拟密钥只读门户：密钥自身信息、可调用模型/路由（含价格）、按密钥限定的用量统计与请求日志 |
+| **Portal** | `internal/api/portal.go` + `web/src/portal/` | 虚拟密钥只读门户：密钥自身信息、模型广场（可调用的路由与模型，含加权价格与用量）、MCP 页（可调用的 MCP 路由与工具清单）、按密钥限定的用量统计与请求日志 |
 
 ### 数据流
 
@@ -77,7 +77,7 @@ internal/
 web/                   # React 18 + Ant Design 5 + ECharts 前端
   ├── src/
   │   ├── pages/       # 管理台：Dashboard、Stats、Routes、Models、Keys、Logs、Settings
-  │   ├── portal/      # 只读门户：PortalApp 外壳 + Login/Dashboard/Models/KeyInfo/Logs
+  │   ├── portal/      # 只读门户：PortalApp 外壳 + Login/Dashboard/Models/Mcp/Logs + PlazaCard
   │   ├── components/  # StatusTag、Chart、ModelTestModal、NotifyChannelsPanel、NotificationBell、UpdateChecker
   │   └── utils/       # format.ts（数字、费用、计数）、storage.ts（localStorage 容错封装）
   └── vite.config.ts   # 构建到 internal/webui/dist/，代理 /api、/v1 到 :27777
@@ -128,7 +128,7 @@ cd web && npm ci && npm run build
 - `Ctrl+C` 杀死整个进程树
 - 使用本地 `./data/omnigate.db` 和 `./config.yaml`
 - **dev 实例完全独立**：数据库在仓库内 `data/`（已 gitignore），`--host`/`--port` 固定 dev 端口，PID 文件随数据库落在 `data/omnigate.pid`，不读 `~/.omnigate/` 下的任何状态
-- 操作 dev 实例：`./omnigate stop --db ./data/omnigate.db`、`./omnigate status --db ./data/omnigate.db`
+- 操作 dev 实例：`./omnigate stop --db ./data/omnigate.db`、`./omnigate restart --db ./data/omnigate.db`、`./omnigate status --db ./data/omnigate.db`
 
 ### 测试
 
@@ -168,6 +168,7 @@ go vet ./...
 ./omnigate start
 ./omnigate status
 ./omnigate stop
+./omnigate restart          # 先停止再用相同参数启动（旧 PID 交给 start --wait-pid 等端口释放）
 
 # 检查并更新到最新版本（--check 只看不装；更新后需重启服务）
 ./omnigate update
@@ -280,6 +281,12 @@ go vet ./...
 - `web/src/main.tsx` – 按 `location.pathname` 分流：`/portal*` 渲染门户，其余渲染管理台（同一份构建产物）
 - `web/src/portal/portalApi.ts` – 门户专用 fetch 包装（密钥存 `localStorage['portal_key']`，401/403 回登录页）
 - `web/src/portal/PortalApp.tsx` – 门户外壳：门禁探测、顶部导航、`/login` 独立渲染
+- `web/src/portal/PortalModels.tsx` – 模型广场：路由与模型（卡片上分别标「路由」「模型」）统一成卡片（可点开详情）+ 提供商/端点筛选 + 搜索
+- `web/src/portal/PortalMcp.tsx` – MCP 页：把广场数据里 `endpoint=mcp` 的路由单独列出（工具清单 + 详情/一键测试）
+- `web/src/portal/PlazaCard.tsx` – 广场与 MCP 页共用的卡片组件（含提供商头像）
+- `web/src/portal/plaza.ts` – 广场视图模型：路由多目标按权重加权平均价格、流量占比、用量聚合、MCP 工具口径文案（只在这里推导）
+- `web/src/portal/PortalModelDetail.tsx` – 详情弹窗：提供商占比（MCP 路由没有，不画）、我的用量、curl 示例 + 一键测试（真实调 `/v1`）
+- `web/src/helpers/requestSamples.tsx` – curl/Python 示例与示例请求体生成，管理台路由页与门户共用同一份
 
 ### 构建与发布
 
@@ -513,14 +520,18 @@ go test -race ./...
 
 ### 密钥门户（只读）
 
-管理员在管理台新建虚拟密钥后把密钥交给使用者，使用者访问 `/portal` 用它登录，只能查看：该密钥的用量仪表盘、可调用的模型与路由（含价格）、密钥自身信息、该密钥自己的请求日志。全站无任何写入口。前端与管理台共用同一份构建产物，`web/src/main.tsx` 按 `location.pathname` 分流（`/portal*` → `PortalApp`，其余 → 管理台）。
+管理员在管理台新建虚拟密钥后把密钥交给使用者，使用者访问 `/portal` 用它登录，只能查看：该密钥的仪表盘、**模型广场**（可调用的路由与模型，卡片 + 提供商/端点筛选 + 搜索，详情弹窗里有 curl 与一键测试）、**MCP**（该密钥可调用的 MCP 路由与工具清单，卡片与详情弹窗复用广场那一套）、该密钥自己的请求日志。全站无任何写入口。前端与管理台共用同一份构建产物，`web/src/main.tsx` 按 `location.pathname` 分流（`/portal*` → `PortalApp`，其余 → 管理台）。
 
-四条容易踩的设计约束：
+八条容易踩的设计约束：
 
 - **门户只挂 `VKAuthMiddleware`，不挂限流与配额中间件**。用密钥原文直接作 Bearer（`localStorage['portal_key']`），不新增会话存储；`/v1` 上的 `VKRateLimitMiddleware`/`VKBudgetMiddleware` 刻意不加，否则被限流或超额时用户连自己的用量和配额都看不到——门户恰恰要在那时能打开。同理，`TestPortalNotBlockedByBudgetOrRateLimit` 锁定该性质，而超额密钥在 `/v1` 上仍是 402。
-- **按密钥的统计必须走原始 `request_log` 表**。预聚合表 `request_log_daily` 没有 `vk_id` 列，所以 `statsFilter.vkID>0` 时 `writeStatsOverview`/`writeStatsBreakdown` 强制跳过 rollup；`vkID` 只由服务端从鉴权上下文注入，绝不从查询串解析（否则可拿别人的 `vk_id` 查用量）。`TestPortalStatsIgnoresQueryVKID` 同时锁这两条：它在聚合表里放一个明显偏大的数，先验证管理面同区间确实读到它（证明 rollup 通道可用），再验证门户既不受查询串里的 `vk_id` 影响、也没走聚合表。
+- **模型广场的加权价格只在 `web/src/portal/plaza.ts` 里算，接口只给原始权重**。`/portal/api/models` 的 `targets[].weight` 是配置的流量分布，卡片价格 = 各目标价格按 weight 归一化后的加权平均（权重全 0 退化等权，不能算成 0）；计费模式不一致时只在占流量主导的模式内加权，并置 `mixed` 让界面说明。卡片与详情弹窗共用同一份推导，避免两处口径不一。
+- **一键测试是真实调用，不是探针**。前端拿门户密钥直接 POST `/v1`（与用户复制 curl 手跑同一条链路），因此会被限流/配额拦截、会计入用量——测试按钮旁的说明与 curl 里的 `max_tokens` 都是为这件事存在的（`messages` 端点必须带 max_tokens，chat 端点由示例生成器补小值压住输出长度，防止点一下就被扣掉一整段长回答）。非 chat 端点走各自的请求体（向量 `input`、重排 `query/documents`、MCP 是 JSON-RPC `tools/list`），把对话体的 `messages` 套到它们身上真实上游必 400。
+- **按密钥的统计必须走原始 `request_log` 表**。预聚合表 `request_log_daily` 没有 `vk_id` 列，所以 `statsFilter.vkID>0` 时 `writeStatsOverview`/`writeStatsBreakdown` 强制跳过 rollup；`vkID` 只由服务端从鉴权上下文注入，绝不从查询串解析（否则可拿别人的 `vk_id` 查用量）。`TestPortalStatsIgnoresQueryVKID` 同时锁这两条：它在聚合表里放一个明显偏大的数，先验证管理面同区间确实读到它（证明 rollup 通道可用），再验证门户既不受查询串里的 `vk_id` 影响、也没走聚合表。模型广场卡片上的 `usage`（近 30 天该密钥的调用数/失败数/平均延迟/TPS）同属按密钥取数，`provider/model` 各自成组；`TestPortalModelsUsageScopedToVK` 锁定「漏掉 `vk_id` 条件」与「多目标混成一个数」两种退化。
 - **门户日志与模型列表刻意收窄投影**。日志不返回上游密钥身份（`key_id`/`key_name`/`key_value_masked`）与 `vk_name`，但保留 `error_body`（调用方在失败响应里本来就看得到上游报错）；`breakdown` 维度白名单排除了 `key`（会暴露上游密钥身份）。模型列表按 `allowed_routes` 真实生效口径过滤：受限密钥不列 `provider/model` 直达 id，因为直达在路由解析里是合成 `Route.ID=0`，受限必被 403，列出来就是骗人。
-- **密钥值一律脱敏，白名单损坏要显式提示**。`toVKResponse(includeFullKey=false)` 走 `maskVKValue`：短密钥不能沿用「截断 12 位 + 省略号」，值本身不足长度时会原样输出，脱敏等于失效（不足 13 位全遮）。`allowed_routes` 解析失败时响应置 `allowed_routes_invalid`——此时 `allowed_routes` 为空但**不是**不限路由（`/v1` 上 `CheckVKRouteAccess` 解析失败会拒绝该密钥的全部逻辑路由），显示成「全部路由」正好说反；管理台列表与门户密钥页据此都渲染「配置异常」。
+- **密钥值一律脱敏，白名单损坏要显式提示**。`toVKResponse(includeFullKey=false)` 走 `maskVKValue`：短密钥不能沿用「截断 12 位 + 省略号」，值本身不足长度时会原样输出，脱敏等于失效（不足 13 位全遮）。`allowed_routes` 解析失败时响应置 `allowed_routes_invalid`——此时 `allowed_routes` 为空但**不是**不限路由（`/v1` 上 `CheckVKRouteAccess` 解析失败会拒绝该密钥的全部逻辑路由），显示成「全部路由」正好说反；管理台列表与门户仪表盘据此都渲染「配置异常」。
+- **MCP 入口复用广场那一套，只是按端点过滤**。`/portal/mcp` 从同一个 `/portal/api/models` 里筛 `endpoint=mcp`，卡片与详情弹窗与广场共用（`PlazaCard.tsx`）；MCP 路由没有物理模型目标，所以详情里刻意不画「提供商占比」——那块会得出「0 个目标模型 / 该路由未配置目标模型」，把正常的 MCP 路由说成配错了。
+- **MCP 的工具清单在「没配白名单」时要靠后端同步快照补齐**。`route_mcp_target.exposed_tools` 为空表示暴露全部，存储里没有名单，门户得拿 `mcp_backend.tools_json` 回填（`TestPortalModelsExpandsExposedAllMcpTools`），否则卡片显示「0 个工具（全部）」而实际 `tools/list` 能问出一堆。工具名本身不是内部信息（调用方一问就有），后端地址与密钥仍然不外发；「暴露全部」与「白名单」在文案上要分开讲，二者对调用方是不同的承诺。
 
 ---
 

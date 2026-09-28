@@ -1,5 +1,22 @@
 import { useEffect, useRef, useState } from 'react'
-import { Card, Col, Empty, Progress, Row, Segmented, Space, Statistic, Table, Tag, message } from 'antd'
+import {
+  Button,
+  Card,
+  Col,
+  Descriptions,
+  Empty,
+  Progress,
+  Row,
+  Segmented,
+  Space,
+  Statistic,
+  Table,
+  Tag,
+  Tooltip,
+  Typography,
+  message,
+} from 'antd'
+import { ReloadOutlined } from '@ant-design/icons'
 import dayjs from 'dayjs'
 import Chart from '../components/Chart'
 import { requestTrendOption, costTokenOption, distributionOption } from '../helpers/statsChartOptions'
@@ -16,11 +33,125 @@ const chartBucket = (m: RangeMode) => (m === '7d' ? '1d' : '1h')
 
 const ALERT_COLORS = ['#0070f3', '#fa8c16', '#ee0000']
 
+const fmtTime = (ts: number) =>
+  ts > 0
+    ? new Date(ts * 1000).toLocaleString('zh-CN', {
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+      })
+    : '从未使用'
+
+// 密钥概览：余额与 RPM 用带数字的进度条直观呈现，其余密钥属性收在右侧只读描述里。
+// rpmNow 是最近 60 秒的调用数（由仪表盘轮询带来），用于对照 RPM 上限。
+function KeyOverview({ rpmNow }: { rpmNow: number }) {
+  const { me, reload } = useMe()
+  if (!me) return null
+
+  const limited = me.total_budget > 0
+  const pct = limited ? Math.min(100, Number(((me.used_usd / me.total_budget) * 100).toFixed(1))) : 0
+  const rpmLimited = me.rpm_limit > 0
+  const rpmPct = rpmLimited ? Math.min(100, Math.round((rpmNow / me.rpm_limit) * 100)) : 0
+
+  return (
+    <Card
+      title="密钥信息"
+      extra={
+        <Button size="small" icon={<ReloadOutlined />} onClick={reload}>
+          刷新
+        </Button>
+      }
+      style={{ marginBottom: 16 }}
+    >
+      <Row gutter={[32, 16]}>
+        <Col xs={24} lg={9}>
+          <Space direction="vertical" size={16} style={{ width: '100%' }}>
+            <div>
+              <Space size={8} style={{ marginBottom: 2 }}>
+                <span style={{ fontSize: 13, color: '#666' }}>余额</span>
+                {limited && me.alert_level === 2 && <Tag color="red" style={{ marginInlineEnd: 0 }}>已超限</Tag>}
+                {limited && me.alert_level === 1 && <Tag color="orange" style={{ marginInlineEnd: 0 }}>预警</Tag>}
+              </Space>
+              {limited ? (
+                <>
+                  <Progress
+                    percent={pct}
+                    strokeColor={ALERT_COLORS[me.alert_level] ?? ALERT_COLORS[0]}
+                    format={() => `${formatCost(me.used_usd)} / ${formatCost(me.total_budget)}（${pct}%）`}
+                  />
+                  <div style={{ fontSize: 11, color: '#999', marginTop: -8 }}>预警阈值 ≥{me.effective_warn_pct ?? 80}%</div>
+                </>
+              ) : (
+                <div style={{ fontSize: 13, lineHeight: '22px' }}>
+                  <span style={{ color: '#999' }}>无限制</span>
+                  <span style={{ marginLeft: 12 }}>已用 {formatCost(me.used_usd)}</span>
+                </div>
+              )}
+            </div>
+            {rpmLimited && (
+              <div>
+                <span style={{ fontSize: 13, color: '#666' }}>本分钟调用（上限 {me.rpm_limit} 次）</span>
+                <Progress
+                  percent={rpmPct}
+                  strokeColor={rpmNow >= me.rpm_limit ? ALERT_COLORS[2] : ALERT_COLORS[0]}
+                  format={() => `${rpmNow} / ${me.rpm_limit} 次`}
+                />
+              </div>
+            )}
+            <div style={{ fontSize: 13, color: '#666' }}>
+              累计调用 <span style={{ color: '#171717', fontWeight: 600 }}>{formatNumber(me.total_requests)}</span> 次
+            </div>
+          </Space>
+        </Col>
+        <Col xs={24} lg={15}>
+          <Descriptions column={2} size="small" colon={false} labelStyle={{ color: '#999', width: 88 }}>
+            <Descriptions.Item label="名称">{me.name}</Descriptions.Item>
+            <Descriptions.Item label="状态">
+              <Tag color={me.status === 'active' ? 'green' : 'default'} style={{ marginInlineEnd: 0 }}>
+                {me.status === 'active' ? '启用' : '已禁用'}
+              </Tag>
+            </Descriptions.Item>
+            <Descriptions.Item label="密钥">
+              <Typography.Text code copyable style={{ fontSize: 12 }}>
+                {me.key_value}
+              </Typography.Text>
+            </Descriptions.Item>
+            <Descriptions.Item label="RPM">
+              {me.rpm_limit > 0 ? `${me.rpm_limit} 次/分钟` : <span style={{ color: '#999' }}>无限制</span>}
+            </Descriptions.Item>
+            <Descriptions.Item label="允许的路由" span={2}>
+              {me.allowed_routes_invalid ? (
+                <Tooltip title="密钥的路由白名单存储值无法解析，实际调用会被拒绝。请联系管理员重新设置。">
+                  <Tag color="error">配置异常</Tag>
+                </Tooltip>
+              ) : me.allowed_routes && me.allowed_routes.length > 0 ? (
+                <Space size={[0, 4]} wrap>
+                  {me.allowed_routes.map((n) => (
+                    <Tag key={n}>{n}</Tag>
+                  ))}
+                </Space>
+              ) : (
+                <span style={{ color: '#999' }}>全部路由</span>
+              )}
+            </Descriptions.Item>
+            <Descriptions.Item label="创建时间">{fmtTime(me.created_at)}</Descriptions.Item>
+            <Descriptions.Item label="最近使用">{fmtTime(me.last_used_at)}</Descriptions.Item>
+          </Descriptions>
+        </Col>
+      </Row>
+    </Card>
+  )
+}
+
 export default function PortalDashboard() {
-  const { me } = useMe()
+  const { me, reload: reloadMe } = useMe()
   const [ov, setOv] = useState<Overview | null>(null)
   const [points, setPoints] = useState<TimeseriesPoint[]>([])
   const [models, setModels] = useState<Item[]>([])
+  // 最近 60 秒调用数，对照 RPM 上限画进度条；密钥未设 RPM 时不展示。
+  const [rpmNow, setRpmNow] = useState(0)
   const [mode, setMode] = useState<RangeMode>('today')
   const modeRef = useRef(mode)
   modeRef.current = mode
@@ -39,34 +170,42 @@ export default function PortalDashboard() {
       to = dayjs().endOf('day').unix()
     }
     const bucket = queryBucket(modeRef.current)
+    const rpmLimited = (me?.rpm_limit ?? 0) > 0
     try {
-      const [o, ts, bd] = await Promise.all([
+      const [o, ts, bd, rpmOv] = await Promise.all([
         portalApi<Overview>('GET', `/portal/api/stats/overview?from=${from}&to=${to}`),
         portalApi<{ points: TimeseriesPoint[] }>('GET', `/portal/api/stats/timeseries?from=${from}&to=${to}&bucket=${bucket}`),
         portalApi<Item[]>('GET', `/portal/api/stats/breakdown?dim=model&from=${from}&to=${to}`),
+        // 未设 RPM 上限（含管理台事后取消）时不打这一枪，键名保持稳定便于下面统一取值
+        rpmLimited
+          ? portalApi<Overview>('GET', `/portal/api/stats/overview?from=${endSec - 60}&to=${endSec}`)
+          : Promise.resolve(null),
       ])
       setOv(o)
       setPoints(ts.points ?? [])
       setModels(bd ?? [])
+      setRpmNow(rpmOv?.total ?? 0)
     } catch (e: any) {
       message.error(e.message)
     }
   }
   useEffect(() => { load() }, [mode])
   useEffect(() => {
-    const t = setInterval(load, 15000)
+    const t = setInterval(() => {
+      load()
+      // 仪表盘轮询时顺带刷新密钥信息（余额/最近使用随用随变）
+      reloadMe()
+    }, 15000)
     return () => clearInterval(t)
   }, [])
 
   const rangeLabel = mode === 'today' ? '今日' : mode === '24h' ? '最近 24 小时' : '最近 7 天'
-  const budget = me?.total_budget ?? 0
-  const used = me?.used_usd ?? 0
-  const level = me?.alert_level ?? 0
-  const pct = budget > 0 ? Math.min(100, Number(((used / budget) * 100).toFixed(1))) : 0
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
+      <KeyOverview rpmNow={rpmNow} />
+
+      <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 16 }}>
         <Segmented
           value={mode}
           onChange={(v) => setMode(v as RangeMode)}
@@ -76,22 +215,6 @@ export default function PortalDashboard() {
             { label: '最近 7 天', value: '7d' },
           ]}
         />
-        {budget > 0 && (
-          <Space size={8} style={{ minWidth: 320 }}>
-            {level === 2 && <Tag color="red" style={{ marginInlineEnd: 0 }}>已超限</Tag>}
-            {level === 1 && <Tag color="orange" style={{ marginInlineEnd: 0 }}>预警</Tag>}
-            <span style={{ fontSize: 12, color: '#666' }}>
-              配额 {formatCost(used)} / {formatCost(budget)}
-            </span>
-            <Progress
-              percent={pct}
-              size="small"
-              strokeColor={ALERT_COLORS[level] ?? ALERT_COLORS[0]}
-              showInfo={false}
-              style={{ width: 160, marginBottom: 0 }}
-            />
-          </Space>
-        )}
       </div>
 
       <Row gutter={[16, 16]}>

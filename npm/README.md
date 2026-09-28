@@ -41,6 +41,7 @@ OMNIGATE_USE_CDN=1 npm install -g @cloudomni/omnigate
 omnigate                   # 后台启动服务（默认）
 omnigate start             # 后台启动服务
 omnigate stop              # 停止服务
+omnigate restart           # 重启服务（先停止，再用相同参数启动）
 omnigate status            # 查看服务状态
 omnigate help              # 显示帮助信息
 ```
@@ -74,6 +75,10 @@ omnigate status
 # 停止服务
 omnigate stop
 # ✓ 服务已停止
+
+# 重启服务（先停止再用相同参数启动，适用于改完配置需要生效）
+omnigate restart
+# ✓ 服务已在后台启动 (PID: 12346)
 ```
 
 核心能力(详见[主项目 README](https://github.com/yunqilee69/OmniGate)):

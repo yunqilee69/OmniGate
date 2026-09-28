@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -65,6 +66,16 @@ func (s *Server) portalMe(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.vkHandler.toVKResponse(fresh, false))
 }
 
+// portalUsage 模型在该密钥下的真实用量聚合（近 30 天原始 request_log），供模型广场
+// 展示时延、速度与热度。AVG 不筛 status：失败请求的时延同样是「这个模型现在多慢」
+// 的真实信号；仅排除 pending（尚未落定的行）。
+type portalUsage struct {
+	Total        int64   `json:"total"`
+	Errors       int64   `json:"errors"`
+	AvgLatencyMs float64 `json:"avg_latency_ms"`
+	AvgTps       float64 `json:"avg_tps"`
+}
+
 // portalTargetResp 路由背后的物理模型（含价格）。
 type portalTargetResp struct {
 	ModelName     string  `json:"model_name"`
@@ -77,6 +88,8 @@ type portalTargetResp struct {
 	OutputPrice   float64 `json:"output_price"`
 	PerCallPrice  float64 `json:"per_call_price"`
 	PriceCurrency string  `json:"price_currency"`
+	// Usage 当前密钥对该目标模型的真实用量（该密钥近 30 天）；从未调用过为 null。
+	Usage *portalUsage `json:"usage,omitempty"`
 }
 
 // portalRouteResp 可调用的逻辑路由。
@@ -87,24 +100,26 @@ type portalRouteResp struct {
 	Remark            string             `json:"remark"`
 	FallbackModelName string             `json:"fallback_model_name,omitempty"`
 	Targets           []portalTargetResp `json:"targets"`
-	// McpTools 仅 endpoint=mcp 的路由有值：对外暴露的工具名；ExposedAll 表示未配置白名单
-	// （暴露该后端全部工具）。不含后端地址等内部信息。
+	// McpTools 仅 endpoint=mcp 的路由有值：该密钥能调用的工具名（各目标白名单的并集；
+	// 目标未配白名单时用后端已同步的工具名补齐）。ExposedAll 表示路由未限制白名单。
+	// 不含后端地址、密钥等内部信息。
 	McpTools   []string `json:"mcp_tools,omitempty"`
 	ExposedAll bool     `json:"exposed_all,omitempty"`
 }
 
 // portalDirectResp provider/model 直达模型（仅不限路由的密钥可用）。
 type portalDirectResp struct {
-	ID            string  `json:"id"` // provider/model，直接作为请求的 model 字段
-	ProviderName  string  `json:"provider_name"`
-	ModelName     string  `json:"model_name"`
-	Type          string  `json:"type"`
-	BillingMode   string  `json:"billing_mode"`
-	InputPrice    float64 `json:"input_price"`
-	CachedPrice   float64 `json:"cached_price"`
-	OutputPrice   float64 `json:"output_price"`
-	PerCallPrice  float64 `json:"per_call_price"`
-	PriceCurrency string  `json:"price_currency"`
+	ID            string       `json:"id"` // provider/model，直接作为请求的 model 字段
+	ProviderName  string       `json:"provider_name"`
+	ModelName     string       `json:"model_name"`
+	Type          string       `json:"type"`
+	BillingMode   string       `json:"billing_mode"`
+	InputPrice    float64      `json:"input_price"`
+	CachedPrice   float64      `json:"cached_price"`
+	OutputPrice   float64      `json:"output_price"`
+	PerCallPrice  float64      `json:"per_call_price"`
+	PriceCurrency string       `json:"price_currency"`
+	Usage         *portalUsage `json:"usage,omitempty"`
 }
 
 // portalModels 该密钥实际可调用的模型与路由（只读）。字段刻意收窄：
@@ -130,6 +145,11 @@ func (s *Server) portalModels(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "db_error", err.Error())
 		return
 	}
+	var mcpBackends []store.MCPBackend
+	if err := s.store.DB.Find(&mcpBackends).Error; err != nil {
+		writeErr(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
 	var providers []store.Provider
 	if err := s.store.DB.Find(&providers).Error; err != nil {
 		writeErr(w, http.StatusInternalServerError, "db_error", err.Error())
@@ -142,6 +162,44 @@ func (s *Server) portalModels(w http.ResponseWriter, r *http.Request) {
 	modelByID := make(map[int64]store.Model, len(models))
 	for _, m := range models {
 		modelByID[m.ID] = m
+	}
+	// 后端已同步的工具名：路由未配白名单（暴露全部）时名单是空的，界面拿不到「能调哪些工具」，
+	// 只能用这份快照补。工具名不是内部信息——调用方 tools/list 一问就有，后端地址与密钥仍然不外发。
+	syncedTools := make(map[int64][]string, len(mcpBackends))
+	for _, b := range mcpBackends {
+		for _, t := range decodeMCPTools(b.ToolsJSON) {
+			syncedTools[b.ID] = append(syncedTools[b.ID], t.Name)
+		}
+	}
+
+	// 该密钥近 30 天、按 provider/model 聚合的真实用量，供模型广场展示时延/速度/热度。
+	// key 用 (provider, model) 而非物理模型 id：request_log 里记的就是这两个名字。
+	// 失败请求计入 Errors 但不计入 TPS（估算/失败行没有可信的生成速度）。
+	usageByPM := make(map[string]*portalUsage)
+	var usageRows []struct {
+		Provider string
+		Model    string
+		Total    int64
+		Errors   int64
+		AvgMs    float64
+		AvgTps   float64
+	}
+	if err := s.store.DB.Table("request_log r").
+		Select(`r.provider, r.model,
+			COUNT(*) AS total,
+			SUM(CASE WHEN r.status <> 'success' THEN 1 ELSE 0 END) AS errors,
+			AVG(r.total_ms) AS avg_ms,
+			AVG(CASE WHEN r.tps > 0 THEN r.tps ELSE NULL END) AS avg_tps`).
+		Where("r.vk_id = ? AND r.status <> 'pending' AND r.created_at >= ?", vk.ID, time.Now().AddDate(0, 0, -30).Unix()).
+		Group("r.provider, r.model").
+		Scan(&usageRows).Error; err != nil {
+		writeErr(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	for _, row := range usageRows {
+		usageByPM[row.Provider+"/"+row.Model] = &portalUsage{
+			Total: row.Total, Errors: row.Errors, AvgLatencyMs: row.AvgMs, AvgTps: row.AvgTps,
+		}
 	}
 
 	result := make([]portalRouteResp, 0, len(routes))
@@ -171,14 +229,20 @@ func (s *Server) portalModels(w http.ResponseWriter, r *http.Request) {
 				OutputPrice:   m.OutputPrice,
 				PerCallPrice:  m.PerCallPrice,
 				PriceCurrency: m.PriceCurrency,
+				Usage:         usageByPM[providerName[m.ProviderID]+"/"+m.Name],
 			})
 		}
 		for _, mt := range rt.McpTargets {
 			all, names := store.ParseExposedTools(mt.ExposedToolsJSON)
 			if all {
 				out.ExposedAll = true
+				names = syncedTools[mt.MCPBackendID]
 			}
-			out.McpTools = append(out.McpTools, names...)
+			for _, n := range names {
+				if !slices.Contains(out.McpTools, n) {
+					out.McpTools = append(out.McpTools, n)
+				}
+			}
 		}
 		if out.Targets == nil {
 			out.Targets = []portalTargetResp{}
@@ -201,6 +265,7 @@ func (s *Server) portalModels(w http.ResponseWriter, r *http.Request) {
 				OutputPrice:   m.OutputPrice,
 				PerCallPrice:  m.PerCallPrice,
 				PriceCurrency: m.PriceCurrency,
+				Usage:         usageByPM[providerName[m.ProviderID]+"/"+m.Name],
 			})
 		}
 	}

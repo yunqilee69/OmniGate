@@ -3,6 +3,7 @@ package api
 import (
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -160,6 +161,123 @@ func TestPortalModelsRespectsAllowlist(t *testing.T) {
 	}
 }
 
+// seedPortalLogPM 在指定 provider/model 下落一条请求日志，供用量聚合用例构造多目标数据。
+func seedPortalLogPM(t *testing.T, st *store.Store, vkID int64, provider, model, reqID, status string, totalMs int64, tps float64) {
+	t.Helper()
+	row := store.RequestLog{
+		CreatedAt: time.Now().Unix(), Status: status, Endpoint: "completions",
+		Route: "rt1", Provider: provider, Model: model, VKID: vkID,
+		RequestID: reqID, PromptTokens: 10, CompletionTokens: 20, Cost: 0.01, TotalMs: totalMs, Tps: tps,
+	}
+	if err := st.DB.Create(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// seedPortalTarget 追加一个提供商 + 模型并挂到已有路由上。
+func seedPortalTarget(t *testing.T, st *store.Store, routeID int64, provider, model string, weight int) {
+	t.Helper()
+	p := store.Provider{Name: provider, BaseURL: "https://up.example", Protocol: "openai"}
+	if err := st.DB.Create(&p).Error; err != nil {
+		t.Fatal(err)
+	}
+	m := store.Model{
+		ProviderID: p.ID, Name: model, Type: "chat", Protocol: "completions",
+		BillingMode: "token", InputPrice: 1, OutputPrice: 2, PriceCurrency: "USD",
+	}
+	if err := st.DB.Create(&m).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DB.Create(&store.RouteTarget{RouteID: routeID, ModelID: m.ID, Weight: weight}).Error; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestPortalModelsUsageScopedToVK 锁模型广场卡片上的「我的用量」取数：
+//
+//  1. 必须只统计当前密钥自己的请求——按 provider/model 聚合时若漏掉 vk_id 条件，卡片会
+//     显示别人的调用量与时延；
+//  2. 同一路由下不同目标模型各自成组，不能混成一个数（否则提供商占比旁边挂的是全局延迟）；
+//  3. 从未调用过的模型不带 usage，前端据此显示「暂无调用」而不是 0ms 的假数据。
+func TestPortalModelsUsageScopedToVK(t *testing.T) {
+	h, st, _ := newTestServerWithStore(t)
+	routeID := seedPortalFixture(t, st) // prov1/m1，权重 3
+	seedPortalTarget(t, st, routeID, "prov2", "m2", 1)
+	seedPortalTarget(t, st, routeID, "prov3", "m3", 1) // 全程无调用
+
+	vkA := &store.VirtualKey{Name: "A", Status: "active", AllowedRoutes: "[]"}
+	if err := st.CreateVirtualKey(vkA); err != nil {
+		t.Fatal(err)
+	}
+	vkB := &store.VirtualKey{Name: "B", Status: "active", AllowedRoutes: "[]", KeyValue: "vk-bbbb"}
+	if err := st.CreateVirtualKey(vkB); err != nil {
+		t.Fatal(err)
+	}
+
+	seedPortalLogPM(t, st, vkA.ID, "prov1", "m1", "a1", "success", 100, 10)
+	seedPortalLogPM(t, st, vkA.ID, "prov1", "m1", "a2", "error", 300, 0)
+	seedPortalLogPM(t, st, vkA.ID, "prov2", "m2", "a3", "success", 500, 30)
+	seedPortalLogPM(t, st, vkB.ID, "prov1", "m1", "b1", "success", 9000, 99)
+
+	obj := decodeObj(t, doV1(t, h, "GET", "/portal/api/models", nil, vkA.KeyValue))
+	routes, _ := obj["routes"].([]any)
+	if len(routes) != 1 {
+		t.Fatalf("routes = %v", obj["routes"])
+	}
+	targets, _ := routes[0].(map[string]any)["targets"].([]any)
+	byKey := map[string]map[string]any{}
+	for _, raw := range targets {
+		m := raw.(map[string]any)
+		byKey[m["provider_name"].(string)+"/"+m["model_name"].(string)] = m
+	}
+	if len(byKey) != 3 {
+		t.Fatalf("targets = %v, want 3", routes[0].(map[string]any)["targets"])
+	}
+
+	u, _ := byKey["prov1/m1"]["usage"].(map[string]any)
+	if u == nil {
+		t.Fatalf("prov1/m1 缺 usage：%v", byKey["prov1/m1"])
+	}
+	if got, _ := u["total"].(float64); got != 2 {
+		t.Errorf("prov1/m1 total = %v, want 2（只算本密钥、不含别人那条）", u["total"])
+	}
+	if got, _ := u["errors"].(float64); got != 1 {
+		t.Errorf("prov1/m1 errors = %v, want 1", u["errors"])
+	}
+	if got, _ := u["avg_latency_ms"].(float64); got != 200 {
+		t.Errorf("prov1/m1 avg_latency_ms = %v, want 200", u["avg_latency_ms"])
+	}
+	if got, _ := u["avg_tps"].(float64); got != 10 {
+		t.Errorf("prov1/m1 avg_tps = %v, want 10（tps<=0 的行不参与平均）", u["avg_tps"])
+	}
+	if u2, _ := byKey["prov2/m2"]["usage"].(map[string]any); u2 == nil {
+		t.Error("prov2/m2 缺 usage（两个目标必须各自成组）")
+	} else if got, _ := u2["total"].(float64); got != 1 {
+		t.Errorf("prov2/m2 total = %v, want 1", u2["total"])
+	}
+	if _, ok := byKey["prov3/m3"]["usage"]; ok {
+		t.Errorf("从未调用的 prov3/m3 不该带 usage：%v", byKey["prov3/m3"]["usage"])
+	}
+
+	// 直达模型同样带用量（口径与路由目标一致）。
+	direct, _ := obj["direct"].([]any)
+	seen := map[string]bool{}
+	for _, raw := range direct {
+		m := raw.(map[string]any)
+		seen[m["id"].(string)] = true
+		if m["id"] == "prov1/m1" {
+			if _, ok := m["usage"]; !ok {
+				t.Error("直达 prov1/m1 缺 usage")
+			}
+		}
+	}
+	for _, want := range []string{"prov1/m1", "prov2/m2", "prov3/m3"} {
+		if !seen[want] {
+			t.Errorf("direct 缺 %s：%v", want, direct)
+		}
+	}
+}
+
 func TestPortalStatsScopedToVK(t *testing.T) {
 	h, st, vkAToken := newTestServerWithStore(t)
 
@@ -314,5 +432,55 @@ func TestPortalNotBlockedByBudgetOrRateLimit(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("call %d: got %d, want 200 (%s)", i, rec.Code, rec.Body.String())
 		}
+	}
+}
+
+// TestPortalModelsExpandsExposedAllMcpTools 锁门户给 MCP 路由报的工具口径：
+//
+//  1. 目标未配白名单（暴露全部）时存储里名单是空的，门户要回填后端已同步的工具名——否则
+//     卡片与详情会显示「0 个工具（全部）」这种自相矛盾的结果，而实际 tools/list 能问出一堆；
+//  2. 多目标取并集且去重（同一工具挂在两个后端上只报一次）；
+//  3. 补名单不能顺带把上游连接信息带出来（门户的收窄投影对 MCP 同样成立）。
+func TestPortalModelsExpandsExposedAllMcpTools(t *testing.T) {
+	h, st, vkToken := newTestServerWithStore(t)
+	b1 := seedMCPBackendWithTools(t, st, "fs", []string{"read_file", "write_file"})
+	b2 := seedMCPBackendWithTools(t, st, "web", []string{"search", "read_file"})
+
+	rt := store.Route{Name: "tools", Endpoint: "mcp", Remark: "内部工具"}
+	if err := st.DB.Create(&rt).Error; err != nil {
+		t.Fatal(err)
+	}
+	// 目标一暴露全部（存储空串），目标二只放行 search。
+	if err := st.DB.Create(&store.RouteMcpTarget{RouteID: rt.ID, MCPBackendID: b1.ID}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DB.Create(&store.RouteMcpTarget{
+		RouteID: rt.ID, MCPBackendID: b2.ID, ExposedToolsJSON: `["search"]`,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	rec := doV1(t, h, "GET", "/portal/api/models", nil, vkToken)
+	obj := decodeObj(t, rec)
+	routes, _ := obj["routes"].([]any)
+	if len(routes) != 1 {
+		t.Fatalf("routes = %v, want 1", obj["routes"])
+	}
+	row := routes[0].(map[string]any)
+	if row["exposed_all"] != true {
+		t.Errorf("exposed_all = %v, want true", row["exposed_all"])
+	}
+	rawTools, _ := row["mcp_tools"].([]any)
+	got := make([]string, 0, len(rawTools))
+	for _, n := range rawTools {
+		got = append(got, n.(string))
+	}
+	slices.Sort(got)
+	want := []string{"read_file", "search", "write_file"}
+	if !slices.Equal(got, want) {
+		t.Errorf("mcp_tools = %v, want %v", got, want)
+	}
+	if raw := rec.Body.String(); strings.Contains(raw, b1.TargetURL) || strings.Contains(raw, b2.TargetURL) {
+		t.Errorf("portal response leaked upstream url: %s", raw)
 	}
 }

@@ -9,7 +9,7 @@ export default function PortalLogin() {
   const [loading, setLoading] = useState(false)
 
   useEffect(() => {
-    document.title = '登录 · OmniGate 密钥门户'
+    document.title = '登录 · OmniGate'
   }, [])
 
   const submit = async () => {
@@ -37,9 +37,10 @@ export default function PortalLogin() {
       <Card style={{ width: 400 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 24 }}>
           <div style={{ width: 10, height: 10, borderRadius: 2, background: '#171717' }} />
-          <span className="page-title" style={{ fontSize: 18 }}>OmniGate 密钥门户</span>
+          <span className="page-title" style={{ fontSize: 18 }}>OmniGate</span>
         </div>
-        <Input
+        {/* 密钥即凭证，不能明文上屏；同时给个可见性切换，方便核对粘贴进去的值 */}
+        <Input.Password
           placeholder="虚拟密钥（vk-...）"
           value={key}
           onChange={(e) => setKey(e.target.value)}

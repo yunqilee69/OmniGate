@@ -33,11 +33,20 @@ export interface PortalPrice {
   price_currency: string
 }
 
+/** 该密钥近 30 天、按 provider/model 聚合的真实用量（从未调用过为 null）。 */
+export interface PortalUsage {
+  total: number
+  errors: number
+  avg_latency_ms: number
+  avg_tps: number
+}
+
 export interface PortalTarget extends PortalPrice {
   model_name: string
   provider_name: string
   weight: number
   type: string
+  usage?: PortalUsage
 }
 
 export interface PortalRoute {
@@ -57,6 +66,7 @@ export interface PortalDirect extends PortalPrice {
   provider_name: string
   model_name: string
   type: string
+  usage?: PortalUsage
 }
 
 export interface PortalModels {
