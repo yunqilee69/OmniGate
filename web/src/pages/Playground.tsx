@@ -241,7 +241,7 @@ function draftUsage(v: unknown): Usage | undefined {
   return usage
 }
 
-// 草稿逐字段校验：草稿可能来自旧版本或被手工改动，任何损坏都退化为可渲染的最小值，
+// 草稿逐字段校验：草稿可能被手工改动或损坏，任何异常都退化为可渲染的最小值，
 // 避免脏数据在渲染期抛错把整个页面打崩。
 function draftToolCalls(v: unknown): ToolCall[] | undefined {
   const calls: ToolCall[] = []

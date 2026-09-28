@@ -96,9 +96,6 @@ func (s *Selector) snapshotFromRoute(route store.Route) (*Snapshot, bool, error)
 	}
 	providerIDs := make([]int64, 0, len(models))
 	for _, m := range models {
-		if m.Type == "" {
-			m.Type = "chat" // 迁移前的旧行没有 type 列值，按 chat 处理
-		}
 		snap.Models[m.ID] = m
 		providerIDs = append(providerIDs, m.ProviderID)
 	}
@@ -149,9 +146,6 @@ func (s *Selector) loadSnapshotByProviderModel(name string) (*Snapshot, bool, er
 	}
 	if err != nil {
 		return nil, false, err
-	}
-	if m.Type == "" {
-		m.Type = "chat"
 	}
 	endpoint := m.Protocol
 	if endpoint == "" {
@@ -294,15 +288,8 @@ func (s *Selector) pickKey(snap *Snapshot, modelID int64, keys []store.ApiKey) s
 	return keys[weightedPick(weights)]
 }
 
-func modelTypeOf(m store.Model) string {
-	if m.Type == "" {
-		return "chat"
-	}
-	return m.Type
-}
-
 func (s *Selector) modelEligible(snap *Snapshot, m store.Model, wantType string) bool {
-	if modelTypeOf(m) != wantType {
+	if m.Type != wantType {
 		return false
 	}
 	// 协议过滤：原生直通端点（messages/responses）只挑同协议模型；
@@ -358,7 +345,7 @@ func (s *Selector) pickModel(snap *Snapshot, tried map[Combo]bool, now time.Time
 }
 
 // Pick 在排除 tried 中模型×密钥组合的候选集内做两级选择（模型加权 → 模型内密钥），并只挑
-// chat 类型后端（embeddings/rerank/image 模型绝不承接 chat 请求；空 type 视为 chat 兼容旧数据）。
+// chat 类型后端（embeddings/rerank/image 模型绝不承接 chat 请求）。
 // 原生直通端点（路由 endpoint 为 messages/responses）在此叠加协议过滤：直通无转换，只挑同协议模型。
 // preferModel 为会话亲和的首选模型（0 表示无）：可用时直接锁定，不可用时无感落入加权路径。
 func (s *Selector) Pick(snap *Snapshot, tried map[Combo]bool, now time.Time, preferModel int64) (Attempt, bool) {
@@ -493,9 +480,6 @@ func (s *Selector) LoadSnapshotByModel(modelID int64) (*Snapshot, bool, error) {
 	}
 	if err != nil {
 		return nil, false, err
-	}
-	if m.Type == "" {
-		m.Type = "chat" // 迁移前的旧行没有 type 列值，按 chat 处理
 	}
 	var provider store.Provider
 	if err := s.db.DB.First(&provider, m.ProviderID).Error; err != nil {

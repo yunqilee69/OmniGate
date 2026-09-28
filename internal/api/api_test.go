@@ -210,7 +210,7 @@ func TestM1FullFlow(t *testing.T) {
 	rec = do(t, h, "POST", "/api/models", map[string]any{
 		"provider_id": provID, "name": "glm-4.6",
 		"input_price": 10, "output_price": 20,
-		"key_ids": append(append([]int64{}, premiumKeys...), extraKeys...),
+		"key_bindings": keyBinds(append(append([]int64{}, premiumKeys...), extraKeys...)...),
 	}, "test-token")
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create model: %d — %s", rec.Code, rec.Body.String())
@@ -218,7 +218,7 @@ func TestM1FullFlow(t *testing.T) {
 	modelID := idOf(t, decodeObj(t, rec))
 
 	rec = do(t, h, "POST", "/api/models", map[string]any{
-		"provider_id": provID, "name": "glm-4.5-flash", "key_ids": extraKeys,
+		"provider_id": provID, "name": "glm-4.5-flash", "key_bindings": keyBinds(extraKeys...),
 	}, "test-token")
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create model flash: %d", rec.Code)
@@ -234,7 +234,7 @@ func TestM1FullFlow(t *testing.T) {
 	}
 	otherKeys := []int64{idOf(t, decodeObj(t, rec))}
 	rec = do(t, h, "PUT", fmt.Sprintf("/api/models/%d", modelID), map[string]any{
-		"key_ids": otherKeys,
+		"key_bindings": keyBinds(otherKeys...),
 	}, "test-token")
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expect 400 binding cross-provider key, got %d", rec.Code)
@@ -480,7 +480,7 @@ func indexOf(s, sub string) int {
 func TestBreakdownKeyDimMaskedLabel(t *testing.T) {
 	h, st, _ := newTestServerWithStore(t)
 
-	prov := store.Provider{Name: "zhipu", BaseURL: "https://api.example.com", Protocol: "completions"}
+	prov := store.Provider{Name: "zhipu", BaseURL: "https://api.example.com"}
 	if err := st.DB.Create(&prov).Error; err != nil {
 		t.Fatalf("seed provider: %v", err)
 	}
@@ -564,15 +564,24 @@ func TestEmptyKeysNotNullArray(t *testing.T) {
 	}
 }
 
+// keyBinds 构造 key_bindings 请求体（不带 weight，用于验证后端把权重归一为 1）。
+func keyBinds(ids ...int64) []map[string]any {
+	out := make([]map[string]any, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, map[string]any{"key_id": id})
+	}
+	return out
+}
+
 // TestModelRequiresKeys 回归：模型必须绑定至少一个密钥
 func TestModelRequiresKeys(t *testing.T) {
 	h, _ := newTestServer(t)
 	do(t, h, "POST", "/api/providers", map[string]any{"name": "zhipu", "base_url": "https://x"}, "test-token")
 	rec := do(t, h, "POST", "/api/models", map[string]any{
-		"provider_id": 1, "name": "no-key", "key_ids": []int64{},
+		"provider_id": 1, "name": "no-key", "key_bindings": []map[string]any{},
 	}, "test-token")
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "至少绑定一个密钥") {
-		t.Fatalf("empty key_ids must be rejected: %d — %s", rec.Code, rec.Body.String())
+		t.Fatalf("empty key_bindings must be rejected: %d — %s", rec.Code, rec.Body.String())
 	}
 }
 
@@ -583,20 +592,20 @@ func TestModelKeyBindingsWeight(t *testing.T) {
 	k2 := idOf(t, decodeObj(t, do(t, h, "POST", "/api/keys", map[string]any{"provider_id": 1, "key_value": "sk-bbbb2222", "name": "k2"}, "test-token")))
 
 	rec := do(t, h, "POST", "/api/models", map[string]any{
-		"provider_id": 1, "name": "glm-legacy", "key_ids": []int64{k1, k2},
+		"provider_id": 1, "name": "glm-default-weight", "key_bindings": keyBinds(k1, k2),
 	}, "test-token")
 	if rec.Code != http.StatusCreated {
-		t.Fatalf("legacy key_ids create: %d — %s", rec.Code, rec.Body.String())
+		t.Fatalf("create with omitted weights: %d — %s", rec.Code, rec.Body.String())
 	}
 	m := decodeObj(t, rec)
 	bindings := m["key_bindings"].([]any)
 	if len(bindings) != 2 {
-		t.Fatalf("legacy create should return 2 bindings, got %v", m["key_bindings"])
+		t.Fatalf("create should return 2 bindings, got %v", m["key_bindings"])
 	}
 	for _, raw := range bindings {
 		b := raw.(map[string]any)
 		if b["weight"].(float64) != 1 {
-			t.Fatalf("legacy key_ids weight must default to 1: %v", b)
+			t.Fatalf("omitted weight must default to 1: %v", b)
 		}
 	}
 
@@ -714,37 +723,6 @@ func TestProviderImportExportKeyBindings(t *testing.T) {
 	if byName["premium"] != 5 || byName["basic"] != 1 {
 		t.Fatalf("imported weights lost: %v", byName)
 	}
-
-	legacy := map[string]any{
-		"version": "1.0",
-		"providers": []map[string]any{{
-			"provider": map[string]any{"name": "other", "base_url": "https://y"},
-			"keys":     []map[string]any{{"name": "only", "key_value": "sk-cccc3333"}},
-			"models": []map[string]any{{
-				"name": "legacy-model", "type": "chat", "protocol": "completions",
-				"key_names": []string{"only"},
-			}},
-		}},
-	}
-	rec = do(t, h, "POST", "/api/providers/import", legacy, "test-token")
-	if rec.Code != http.StatusOK {
-		t.Fatalf("legacy import: %d — %s", rec.Code, rec.Body.String())
-	}
-	listed = decodeArr(t, do(t, h, "GET", "/api/models", nil, "test-token"))
-	var legacyModel map[string]any
-	for _, raw := range listed {
-		m := raw.(map[string]any)
-		if m["name"] == "legacy-model" {
-			legacyModel = m
-		}
-	}
-	if legacyModel == nil {
-		t.Fatal("legacy model missing after import")
-	}
-	b := legacyModel["key_bindings"].([]any)[0].(map[string]any)
-	if b["weight"].(float64) != 1 {
-		t.Fatalf("legacy import weight must be 1: %v", b)
-	}
 }
 
 func TestModelTypeValidation(t *testing.T) {
@@ -753,39 +731,39 @@ func TestModelTypeValidation(t *testing.T) {
 	do(t, h, "POST", "/api/keys", map[string]any{"provider_id": 1, "key_value": "sk-zzzz1111", "name": "k1"}, "test-token")
 
 	rec := do(t, h, "POST", "/api/models", map[string]any{
-		"provider_id": 1, "name": "emb", "type": "embedding", "key_ids": []int64{1},
+		"provider_id": 1, "name": "emb", "type": "embedding", "key_bindings": keyBinds(1),
 	}, "test-token")
 	if rec.Code != http.StatusCreated || !strings.Contains(rec.Body.String(), `"type":"embedding"`) {
 		t.Fatalf("embedding model create: %d — %s", rec.Code, rec.Body.String())
 	}
 	rec = do(t, h, "POST", "/api/models", map[string]any{
-		"provider_id": 1, "name": "rr", "type": "rerank", "protocol": "messages", "key_ids": []int64{1},
+		"provider_id": 1, "name": "rr", "type": "rerank", "protocol": "messages", "key_bindings": keyBinds(1),
 	}, "test-token")
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "仅支持 completions 协议") {
 		t.Fatalf("rerank+messages must be rejected: %d — %s", rec.Code, rec.Body.String())
 	}
 	rec = do(t, h, "POST", "/api/models", map[string]any{
-		"provider_id": 1, "name": "bad", "type": "hologram", "key_ids": []int64{1},
+		"provider_id": 1, "name": "bad", "type": "hologram", "key_bindings": keyBinds(1),
 	}, "test-token")
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("invalid type must be rejected: %d", rec.Code)
 	}
 	// video 为合法类型（异步生成端点），且 protocol 仍锁 completions
 	rec = do(t, h, "POST", "/api/models", map[string]any{
-		"provider_id": 1, "name": "vid", "type": "video", "key_ids": []int64{1},
+		"provider_id": 1, "name": "vid", "type": "video", "key_bindings": keyBinds(1),
 	}, "test-token")
 	if rec.Code != http.StatusCreated || !strings.Contains(rec.Body.String(), `"type":"video"`) {
 		t.Fatalf("video model create: %d — %s", rec.Code, rec.Body.String())
 	}
 	rec = do(t, h, "POST", "/api/models", map[string]any{
-		"provider_id": 1, "name": "vid2", "type": "video", "protocol": "messages", "key_ids": []int64{1},
+		"provider_id": 1, "name": "vid2", "type": "video", "protocol": "messages", "key_bindings": keyBinds(1),
 	}, "test-token")
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "仅支持 completions 协议") {
 		t.Fatalf("video+messages must be rejected: %d — %s", rec.Code, rec.Body.String())
 	}
 	// 未传 type 默认 chat
 	rec = do(t, h, "POST", "/api/models", map[string]any{
-		"provider_id": 1, "name": "plain", "key_ids": []int64{1},
+		"provider_id": 1, "name": "plain", "key_bindings": keyBinds(1),
 	}, "test-token")
 	if rec.Code != http.StatusCreated || !strings.Contains(rec.Body.String(), `"type":"chat"`) {
 		t.Fatalf("default type chat: %d — %s", rec.Code, rec.Body.String())
@@ -801,13 +779,13 @@ func TestModelTypeValidation(t *testing.T) {
 	}
 	// image 模型：可创建，但 protocol 必须 completions
 	rec = do(t, h, "POST", "/api/models", map[string]any{
-		"provider_id": 1, "name": "img", "type": "image", "protocol": "messages", "key_ids": []int64{1},
+		"provider_id": 1, "name": "img", "type": "image", "protocol": "messages", "key_bindings": keyBinds(1),
 	}, "test-token")
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "仅支持 completions 协议") {
 		t.Fatalf("image+messages must be rejected: %d — %s", rec.Code, rec.Body.String())
 	}
 	rec = do(t, h, "POST", "/api/models", map[string]any{
-		"provider_id": 1, "name": "img", "type": "image", "key_ids": []int64{1},
+		"provider_id": 1, "name": "img", "type": "image", "key_bindings": keyBinds(1),
 	}, "test-token")
 	if rec.Code != http.StatusCreated || !strings.Contains(rec.Body.String(), `"type":"image"`) {
 		t.Fatalf("image model create: %d — %s", rec.Code, rec.Body.String())
@@ -1171,7 +1149,7 @@ func TestModelPriceFields(t *testing.T) {
 
 	rec = do(t, h, "POST", "/api/models", map[string]any{
 		"provider_id": provID, "name": "m-cc", "input_price": 10, "cached_price": 5, "output_price": 20,
-		"key_ids": []int64{keyID},
+		"key_bindings": keyBinds(keyID),
 	}, "test-token")
 	m := decodeObj(t, rec)
 	if m["cached_price"] != float64(5) {
@@ -1181,17 +1159,17 @@ func TestModelPriceFields(t *testing.T) {
 		t.Fatalf("billing_mode should default to token, got %v", m["billing_mode"])
 	}
 	if rec = do(t, h, "POST", "/api/models", map[string]any{
-		"provider_id": provID, "name": "m-neg", "cached_price": -1, "key_ids": []int64{keyID},
+		"provider_id": provID, "name": "m-neg", "cached_price": -1, "key_bindings": keyBinds(keyID),
 	}, "test-token"); rec.Code != http.StatusBadRequest {
 		t.Fatalf("negative cached_price should 400, got %d", rec.Code)
 	}
 	if rec = do(t, h, "POST", "/api/models", map[string]any{
-		"provider_id": provID, "name": "m-bad-mode", "key_ids": []int64{keyID}, "billing_mode": "hourly",
+		"provider_id": provID, "name": "m-bad-mode", "key_bindings": keyBinds(keyID), "billing_mode": "hourly",
 	}, "test-token"); rec.Code != http.StatusBadRequest {
 		t.Fatalf("invalid billing_mode should 400, got %d", rec.Code)
 	}
 	if rec = do(t, h, "POST", "/api/models", map[string]any{
-		"provider_id": provID, "name": "m-neg-call", "key_ids": []int64{keyID}, "per_call_price": -1,
+		"provider_id": provID, "name": "m-neg-call", "key_bindings": keyBinds(keyID), "per_call_price": -1,
 	}, "test-token"); rec.Code != http.StatusBadRequest {
 		t.Fatalf("negative per_call_price should 400, got %d", rec.Code)
 	}
@@ -1209,7 +1187,7 @@ func TestModelPriceFields(t *testing.T) {
 
 	rec = do(t, h, "POST", "/api/models", map[string]any{
 		"provider_id": provID, "name": "m-call", "billing_mode": "per_call", "per_call_price": 0.02,
-		"key_ids": []int64{keyID},
+		"key_bindings": keyBinds(keyID),
 	}, "test-token")
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create per_call model failed: %d — %s", rec.Code, rec.Body.String())
@@ -1325,7 +1303,7 @@ func TestModelTestKeysEndpoint(t *testing.T) {
 	rec = do(t, h, "POST", "/api/keys", map[string]any{"provider_id": provID, "key_value": "sk-bad2222", "name": "坏key"}, "test-token")
 	badID := idOf(t, decodeObj(t, rec))
 	rec = do(t, h, "POST", "/api/models", map[string]any{
-		"provider_id": provID, "name": "m-tk", "key_ids": []int64{goodID, badID},
+		"provider_id": provID, "name": "m-tk", "key_bindings": keyBinds(goodID, badID),
 	}, "test-token")
 	modelID := idOf(t, decodeObj(t, rec))
 
@@ -1406,7 +1384,7 @@ func TestModelTestKeysByNameEndpoint(t *testing.T) {
 	rec = do(t, h, "POST", "/api/keys", map[string]any{"provider_id": provID, "key_value": "sk-tn-good", "name": "k1"}, "test-token")
 	keyID := idOf(t, decodeObj(t, rec))
 	rec = do(t, h, "POST", "/api/models", map[string]any{
-		"provider_id": provID, "name": "dir/a/b", "key_ids": []int64{keyID},
+		"provider_id": provID, "name": "dir/a/b", "key_bindings": keyBinds(keyID),
 	}, "test-token")
 	if rec.Code != http.StatusOK && rec.Code != http.StatusCreated {
 		t.Fatalf("create model: %d %s", rec.Code, rec.Body.String())

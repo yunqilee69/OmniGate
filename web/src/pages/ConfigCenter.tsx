@@ -8,7 +8,6 @@ import {
   InfoCircleOutlined, ApiOutlined, DownloadOutlined, UploadOutlined, 
   DeleteOutlined, MoreOutlined 
 } from '@ant-design/icons'
-import dayjs from 'dayjs'
 import { api } from '../api'
 import { formatCost } from '../utils/format'
 import StatusTag from '../components/StatusTag'
@@ -19,7 +18,6 @@ interface Provider {
   id: number
   name: string
   base_url: string
-  protocol: string
   proxy_url: string
   timeout_ms: number
   remark: string
@@ -32,12 +30,6 @@ interface Key {
   key_value: string
   key_value_plain?: string
   name: string
-  status: 'active' | 'cooldown' | 'disabled'
-  cooldown_until: number
-  rate_limited_count: number
-  disable_reason: string
-  last_used_at: number
-  last_error: string
 }
 
 interface KeyBinding {
@@ -58,13 +50,7 @@ interface Model {
   output_price: number
   per_call_price: number
   billing_mode: string
-  status: string
-  fail_count: number
-  cooldown_until: number
-  disable_reason: string
-  last_error: string
-  key_ids: number[]
-  key_bindings?: KeyBinding[]
+  key_bindings: KeyBinding[]
   banned_keys: Record<number, string>
 }
 
@@ -115,7 +101,7 @@ const modelTypeTag = (t: string) => {
 }
 
 const modelStatusTag = (m: Model) => {
-  const ids = m.key_ids ?? []
+  const ids = (m.key_bindings ?? []).map((b) => b.key_id)
   const banned = m.banned_keys ?? {}
   if (ids.length === 0) return <StatusTag tone="mute">未绑定</StatusTag>
   const bannedCount = ids.filter((id) => banned[id]).length
@@ -125,7 +111,7 @@ const modelStatusTag = (m: Model) => {
 }
 
 const modelAllBanned = (m: Model) => {
-  const ids = m.key_ids ?? []
+  const ids = (m.key_bindings ?? []).map((b) => b.key_id)
   const banned = m.banned_keys ?? {}
   return ids.length > 0 && ids.every((id) => banned[id])
 }
@@ -788,9 +774,7 @@ function ModelsTab({ provider, keys, models, onSaved }: {
     setEditing(m ?? null)
     setAvailableModels([]) // 清空可用模型列表，避免干扰
     if (m) {
-      const bindings = (m.key_bindings && m.key_bindings.length > 0)
-        ? m.key_bindings.map((b) => ({ key_id: b.key_id, weight: b.weight > 0 ? b.weight : 1 }))
-        : (m.key_ids ?? []).map((id) => ({ key_id: id, weight: 1 }))
+      const bindings = (m.key_bindings ?? []).map((b) => ({ key_id: b.key_id, weight: b.weight > 0 ? b.weight : 1 }))
       form.setFieldsValue({
         name: m.name, type: m.type || 'chat', protocol: m.protocol,
         api_path: m.api_path, body_override: m.body_override,
@@ -811,7 +795,7 @@ function ModelsTab({ provider, keys, models, onSaved }: {
     const keyBindings = ((values.key_bindings ?? []) as { key_id?: number; weight?: number }[])
       .filter((b) => typeof b.key_id === 'number')
       .map((b) => ({ key_id: b.key_id as number, weight: b.weight && b.weight > 0 ? b.weight : 1 }))
-    const payload = { ...values, key_bindings: keyBindings, key_ids: keyBindings.map((b) => b.key_id) }
+    const payload = { ...values, key_bindings: keyBindings }
     try {
       if (editing) {
         await api('PUT', `/api/models/${editing.id}`, payload)
@@ -849,9 +833,7 @@ function ModelsTab({ provider, keys, models, onSaved }: {
         )} />
         <Table.Column title="绑定密钥" render={(_, m: Model) => {
           const banned = m.banned_keys ?? {}
-          const bindings = (m.key_bindings && m.key_bindings.length > 0)
-            ? m.key_bindings
-            : (m.key_ids ?? []).map((id) => ({ key_id: id, weight: 1 }))
+          const bindings = m.key_bindings ?? []
           return bindings.map((b) => {
             const k = keys.find((x) => x.id === b.key_id)
             const name = k ? (k.name || k.key_value) : `#${b.key_id}`
@@ -1184,9 +1166,6 @@ function KeysTab({ provider, keys, onSaved }: { provider: Provider; keys: Key[];
             </Space>
           )
         }} />
-        <Table.Column title="最近使用" dataIndex="last_used_at" width={150}
-          render={(value) => (value ? dayjs(value * 1000).format('MM-DD HH:mm:ss') : '-')} />
-        <Table.Column title="最近错误" dataIndex="last_error" ellipsis render={(value) => value || '-'} />
         <Table.Column title="操作" width={240} render={(_, key: Key) => (
           <Space>
             <Button size="small" onClick={() => { editForm.setFieldsValue({ name: key.name, key_value: key.key_value }); setEditingKey(key) }}>编辑</Button>

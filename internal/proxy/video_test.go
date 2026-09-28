@@ -24,7 +24,7 @@ func seedVideoModel(t *testing.T, st *store.Store, baseURL string) (route string
 	if err := st.DB.Create(&m).Error; err != nil {
 		t.Fatal(err)
 	}
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-v-1", Name: "k1", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-v-1", Name: "k1"}
 	if err := st.DB.Create(&k).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -233,7 +233,7 @@ func TestVideoSubmitRejectsNonVideoBackends(t *testing.T) {
 	st.DB.Create(&p)
 	m := store.Model{ProviderID: p.ID, Name: "glm-4.6", Type: "chat"}
 	st.DB.Create(&m)
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-c", Name: "c", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-c", Name: "c"}
 	st.DB.Create(&k)
 	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k.ID})
 	rt := store.Route{Name: "vid", Endpoint: "video"}

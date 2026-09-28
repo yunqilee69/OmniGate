@@ -92,7 +92,7 @@ func (s *Server) createKeys(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "conflict", "key value already exists in this provider")
 		return
 	}
-	k := store.ApiKey{ProviderID: req.ProviderID, KeyValue: value, Name: name, Status: "active"}
+	k := store.ApiKey{ProviderID: req.ProviderID, KeyValue: value, Name: name}
 	if err := s.store.DB.Create(&k).Error; err != nil {
 		writeErr(w, http.StatusInternalServerError, "db_error", err.Error())
 		return

@@ -122,7 +122,7 @@ func NewCommand(p Params) (Command, error) {
 }
 
 // CurrentCommand 当前运行实例的自启命令，只带可执行文件与数据库路径。
-// 供不掌握完整启动参数的调用方使用（测试、旧调用点）；main 走 NewCommand 带上全部参数。
+// 供不掌握完整启动参数的调用方使用（API 未注入构造器时的兜底、测试）；main 走 NewCommand 带上全部参数。
 func CurrentCommand(dbPath string) (Command, error) {
 	return NewCommand(Params{DBPath: dbPath})
 }

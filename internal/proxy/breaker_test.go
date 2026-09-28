@@ -36,8 +36,8 @@ func seedTwoKeys(t *testing.T, st *store.Store, url string) {
 	st.DB.Create(&p)
 	m := store.Model{ProviderID: p.ID, Name: "m0"}
 	st.DB.Create(&m)
-	kGood := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-good", Status: "active"}
-	kBad := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-bad", Status: "active"}
+	kGood := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-good"}
+	kBad := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-bad"}
 	st.DB.Create(&kGood)
 	st.DB.Create(&kBad)
 	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: kGood.ID})
@@ -68,9 +68,6 @@ func TestKeyComboBannedOn401ThroughProxy(t *testing.T) {
 	}
 	var bad store.ApiKey
 	st.DB.Where("key_value = ?", "sk-bad").First(&bad)
-	if bad.Status != "active" {
-		t.Fatalf("401 must NOT disable key globally: %+v", bad)
-	}
 	var m store.Model
 	st.DB.First(&m)
 	ban := comboBan(t, st, m.ID, bad.ID)
@@ -79,9 +76,6 @@ func TestKeyComboBannedOn401ThroughProxy(t *testing.T) {
 	}
 	var good store.ApiKey
 	st.DB.Where("key_value = ?", "sk-good").First(&good)
-	if good.Status != "active" {
-		t.Fatalf("good key state wrong: %+v", good)
-	}
 	var goodBan int64
 	st.DB.Model(&store.ModelKeyBan{}).Where("model_id = ? AND key_id = ?", m.ID, good.ID).Count(&goodBan)
 	if goodBan != 0 {
@@ -122,9 +116,6 @@ func TestKeyComboCooldownOn429ThroughProxy(t *testing.T) {
 	}
 	var bad store.ApiKey
 	st.DB.Where("key_value = ?", "sk-bad").First(&bad)
-	if bad.Status != "active" {
-		t.Fatalf("429 must not mutate key row: %+v", bad)
-	}
 	var m store.Model
 	st.DB.First(&m)
 	ban := comboBan(t, st, m.ID, bad.ID)
@@ -153,7 +144,7 @@ func TestComboBreakerEscalationThroughProxy(t *testing.T) {
 	st.DB.Create(&pBad)
 	mBad := store.Model{ProviderID: pBad.ID, Name: "badm"}
 	st.DB.Create(&mBad)
-	kBad := store.ApiKey{ProviderID: pBad.ID, KeyValue: "sk-x", Status: "active"}
+	kBad := store.ApiKey{ProviderID: pBad.ID, KeyValue: "sk-x"}
 	st.DB.Create(&kBad)
 	st.DB.Create(&store.ModelKey{ModelID: mBad.ID, KeyID: kBad.ID})
 	rt := store.Route{Name: "glm-pool"}
@@ -221,7 +212,7 @@ func TestHalfOpenProbeSuccessFlow(t *testing.T) {
 	st.DB.Create(&p)
 	m := store.Model{ProviderID: p.ID, Name: "m0"}
 	st.DB.Create(&m)
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-h", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-h"}
 	st.DB.Create(&k)
 	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k.ID})
 	rt := store.Route{Name: "glm-pool"}
@@ -262,7 +253,7 @@ func TestClientErrorNoBreakerRecord(t *testing.T) {
 	st.DB.Create(&p)
 	m := store.Model{ProviderID: p.ID, Name: "m0"}
 	st.DB.Create(&m)
-	kN := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-n", Status: "active"}
+	kN := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-n"}
 	st.DB.Create(&kN)
 	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: kN.ID})
 	rt := store.Route{Name: "glm-pool"}

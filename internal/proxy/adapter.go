@@ -665,10 +665,8 @@ func AdapterFor(protocol string) ProtocolAdapter {
 		return newAnthropicAdapter()
 	case "responses":
 		return newResponsesAdapter()
-	case "completions":
-		return openaiAdapter{}
 	default:
-		// 兼容旧数据：未识别的协议回退到 completions
+		// completions 为默认协议；写入侧已校验，未知值一并按 OpenAI 处理兜底。
 		return openaiAdapter{}
 	}
 }

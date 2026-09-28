@@ -10,12 +10,12 @@ func TestShouldWriteCapture(t *testing.T) {
 	off := &config.Runtime{CaptureEnabled: false}
 	on := &config.Runtime{CaptureEnabled: true}
 	tests := []struct {
-		name       string
-		rt         *config.Runtime
-		status     string
-		errCode    string
-		forwarded  bool
-		want       bool
+		name      string
+		rt        *config.Runtime
+		status    string
+		errCode   string
+		forwarded bool
+		want      bool
 	}{
 		{"off success", off, "success", "", true, false},
 		{"off forwarded error", off, "error", "500", true, true},

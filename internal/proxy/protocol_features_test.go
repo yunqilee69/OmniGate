@@ -36,7 +36,7 @@ func TestApiPathOverride(t *testing.T) {
 		ApiPath:    upstream.URL + "/my/custom/endpoint", // 完整的自定义路径
 	}
 	st.DB.Create(&m)
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-custom", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-custom"}
 	st.DB.Create(&k)
 	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k.ID})
 	rt := store.Route{Name: "custom-route", Endpoint: "completions"}
@@ -89,7 +89,7 @@ func TestBodyOverrideModel(t *testing.T) {
 		BodyOverride: `{"temperature": 0.123, "max_tokens": 999, "custom_field": "custom_value"}`,
 	}
 	st.DB.Create(&m)
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-override", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-override"}
 	st.DB.Create(&k)
 	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k.ID})
 	rt := store.Route{Name: "override-route", Endpoint: "completions"}

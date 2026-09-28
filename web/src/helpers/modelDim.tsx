@@ -8,11 +8,10 @@ type ModelDimRow = Pick<Item, 'dim' | 'unresolved_route'>
  * 「未选中后端」行：provider/model 都是空串，说明请求在选出任何上游模型之前就失败了
  * （该路由当时没有可用后端，或服务重启中断了飞行中的请求），因此不归属任何提供商/模型。
  *
- * provider 与 model 都不可能含 '/'，所以 dim === '/' 恰好等价于二者皆空；后端另外按路由
- * 拆开分组并回传 unresolved_route（路由名），拿到就一并显示，老响应没有该字段也能识别。
+ * 后端按路由拆开分组并回传 unresolved_route（路由名），非空即为这类行。
  */
 export function isUnresolvedModel(item: ModelDimRow): boolean {
-  return Boolean(item.unresolved_route) || item.dim === '/'
+  return Boolean(item.unresolved_route)
 }
 
 /** 图表坐标轴、下拉选项等纯文本场景的标签。 */

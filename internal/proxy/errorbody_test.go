@@ -22,7 +22,7 @@ func TestErrorBodyRecordedOnUpstreamFailure(t *testing.T) {
 
 	p := store.Provider{Name: "eb-prov", BaseURL: up.URL, TimeoutMs: 3000}
 	st.DB.Create(&p)
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-eb", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-eb"}
 	st.DB.Create(&k)
 	m := store.Model{ProviderID: p.ID, Name: "m", Protocol: "completions"}
 	st.DB.Create(&m)

@@ -13,7 +13,7 @@ import (
 // 默认时间参数。字段可覆盖（测试用）。
 const (
 	defaultPollInterval = 30 * time.Second // 内部轮询步长
-	defaultInitialDelay = 20 * time.Second // 启动后首次扫描的延迟，避开与启动迁移/回填抢数据库
+	defaultInitialDelay = 20 * time.Second // 启动后首次扫描的延迟，避开与启动建表/回填抢数据库
 )
 
 // Checker 周期扫描两件事：虚拟密钥用量跨档、模型健康跃迁；命中时记一条站内通知

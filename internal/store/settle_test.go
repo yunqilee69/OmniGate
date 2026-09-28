@@ -138,14 +138,6 @@ func TestSettleRequestNoVKCreditOnEstimated(t *testing.T) {
 	}
 }
 
-// TestLegacyVKRateLimitsTableDropped 旧版 DB 落库限流表在 Open 时被删除。
-func TestLegacyVKRateLimitsTableDropped(t *testing.T) {
-	db := setupTestDB(t)
-	if db.DB.Migrator().HasTable("vk_rate_limits") {
-		t.Fatal("legacy vk_rate_limits table should be dropped on Open")
-	}
-}
-
 // TestSettleRequestVKBudgetCap 有额度时 used_usd + cost 不得超过总额，超额不入账。
 func TestSettleRequestVKBudgetCap(t *testing.T) {
 	db := setupTestDB(t)

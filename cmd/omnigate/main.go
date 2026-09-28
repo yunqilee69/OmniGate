@@ -895,8 +895,7 @@ func startCommand() {
 			"db", dbPath,
 			"config", cfgPath,
 			"log", logPath,
-			"admin_auth", auth.Mode(),
-			"v1_auth", auth.V1Protected())
+			"admin_auth", auth.Mode())
 	} else {
 		// 后台子进程静默启动
 		slog.Info("background mode: serving", "pid", os.Getpid())

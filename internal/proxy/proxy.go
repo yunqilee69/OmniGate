@@ -1043,7 +1043,7 @@ func (h *Handler) attemptRow(requestID, routeName string, attempt int, att route
 }
 
 // cost 计费基准为 USD。只有成功请求计费：失败/断流可能已解析到半截 usage
-//（Anthropic message_start 带 input_tokens），按量计也不能入账。
+// （Anthropic message_start 带 input_tokens），按量计也不能入账。
 // billing_mode=per_call 时忽略 token 用量，仅成功调用记 per_call_price。
 // billing_mode=token（缺省/历史行）按 token 计价：缓存命中 token 单价取 cached_price，
 // 未配置（<=0）回退输入价——OpenAI 系 prompt_tokens 本就把命中量包含在内，历史上即按输入价计费，回退保持兼容。

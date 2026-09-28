@@ -14,7 +14,7 @@ import (
 // seedPortalFixture 建一个提供商 + 模型 + 逻辑路由（带目标与价格），返回路由 ID。
 func seedPortalFixture(t *testing.T, st *store.Store) int64 {
 	t.Helper()
-	p := store.Provider{Name: "prov1", BaseURL: "https://up.example", Protocol: "openai"}
+	p := store.Provider{Name: "prov1", BaseURL: "https://up.example"}
 	if err := st.DB.Create(&p).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -177,7 +177,7 @@ func seedPortalLogPM(t *testing.T, st *store.Store, vkID int64, provider, model,
 // seedPortalTarget 追加一个提供商 + 模型并挂到已有路由上。
 func seedPortalTarget(t *testing.T, st *store.Store, routeID int64, provider, model string, weight int) {
 	t.Helper()
-	p := store.Provider{Name: provider, BaseURL: "https://up.example", Protocol: "openai"}
+	p := store.Provider{Name: provider, BaseURL: "https://up.example"}
 	if err := st.DB.Create(&p).Error; err != nil {
 		t.Fatal(err)
 	}

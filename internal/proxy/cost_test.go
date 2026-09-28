@@ -24,7 +24,7 @@ func seedCostModel(t *testing.T, st *store.Store, url, routeName string, m store
 	if err := st.DB.Create(&m).Error; err != nil {
 		t.Fatal(err)
 	}
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-cost-" + routeName, Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-cost-" + routeName}
 	if err := st.DB.Create(&k).Error; err != nil {
 		t.Fatal(err)
 	}

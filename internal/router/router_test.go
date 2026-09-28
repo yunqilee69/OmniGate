@@ -29,7 +29,7 @@ func seed(t *testing.T, st *store.Store) (route string) {
 		t.Helper()
 		ids := make([]int64, 0, n)
 		for i := 0; i < n; i++ {
-			k := store.ApiKey{ProviderID: p.ID, KeyValue: prefix + string(rune('a'+i)), Status: "active"}
+			k := store.ApiKey{ProviderID: p.ID, KeyValue: prefix + string(rune('a'+i))}
 			if err := st.DB.Create(&k).Error; err != nil {
 				t.Fatal(err)
 			}
@@ -40,8 +40,8 @@ func seed(t *testing.T, st *store.Store) (route string) {
 	premium := mkKeys("pk-", 3)
 	basic := mkKeys("bk-", 2)
 
-	m46 := store.Model{ProviderID: p.ID, Name: "glm-4.6", Status: "active"}
-	mFlash := store.Model{ProviderID: p.ID, Name: "glm-4.5-flash", Status: "active"}
+	m46 := store.Model{ProviderID: p.ID, Name: "glm-4.6"}
+	mFlash := store.Model{ProviderID: p.ID, Name: "glm-4.5-flash"}
 	st.DB.Create(&m46)
 	st.DB.Create(&mFlash)
 	for _, id := range premium {
@@ -263,12 +263,12 @@ func TestPickTransfersSharedKeyAcrossModels(t *testing.T) {
 	if err := st.DB.Create(&p).Error; err != nil {
 		t.Fatal(err)
 	}
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-shared", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-shared"}
 	if err := st.DB.Create(&k).Error; err != nil {
 		t.Fatal(err)
 	}
-	m1 := store.Model{ProviderID: p.ID, Name: "glm-5.3", Status: "active"}
-	m2 := store.Model{ProviderID: p.ID, Name: "deepseek-v4-flash", Status: "active"}
+	m1 := store.Model{ProviderID: p.ID, Name: "glm-5.3"}
+	m2 := store.Model{ProviderID: p.ID, Name: "deepseek-v4-flash"}
 	if err := st.DB.Create(&m1).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -316,11 +316,11 @@ func TestLoadSnapshotProviderModel(t *testing.T) {
 	if err := st.DB.Create(&p).Error; err != nil {
 		t.Fatal(err)
 	}
-	m := store.Model{ProviderID: p.ID, Name: "anthropic/claude-3.5-sonnet", Status: "active", Protocol: "completions"}
+	m := store.Model{ProviderID: p.ID, Name: "anthropic/claude-3.5-sonnet", Protocol: "completions"}
 	if err := st.DB.Create(&m).Error; err != nil {
 		t.Fatal(err)
 	}
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-or", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-or"}
 	if err := st.DB.Create(&k).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -360,15 +360,15 @@ func TestLoadSnapshotPrefersExactRouteOverProviderModel(t *testing.T) {
 	if err := st.DB.Create(&p).Error; err != nil {
 		t.Fatal(err)
 	}
-	phys := store.Model{ProviderID: p.ID, Name: "glm-4.6", Status: "active"}
-	alias := store.Model{ProviderID: p.ID, Name: "glm-flash", Status: "active"}
+	phys := store.Model{ProviderID: p.ID, Name: "glm-4.6"}
+	alias := store.Model{ProviderID: p.ID, Name: "glm-flash"}
 	if err := st.DB.Create(&phys).Error; err != nil {
 		t.Fatal(err)
 	}
 	if err := st.DB.Create(&alias).Error; err != nil {
 		t.Fatal(err)
 	}
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-z", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-z"}
 	if err := st.DB.Create(&k).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -416,11 +416,11 @@ func TestLoadSnapshotProviderModelNativeEndpoint(t *testing.T) {
 	if err := st.DB.Create(&p).Error; err != nil {
 		t.Fatal(err)
 	}
-	m := store.Model{ProviderID: p.ID, Name: "claude-sonnet-4", Status: "active", Protocol: "messages", Type: "chat"}
+	m := store.Model{ProviderID: p.ID, Name: "claude-sonnet-4", Protocol: "messages", Type: "chat"}
 	if err := st.DB.Create(&m).Error; err != nil {
 		t.Fatal(err)
 	}
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-ant", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-ant"}
 	if err := st.DB.Create(&k).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -442,11 +442,11 @@ func TestWeightedKeysWithinModel(t *testing.T) {
 	if err := st.DB.Create(&p).Error; err != nil {
 		t.Fatal(err)
 	}
-	k7 := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-7", Status: "active"}
-	k3 := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-3", Status: "active"}
+	k7 := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-7"}
+	k3 := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-3"}
 	st.DB.Create(&k7)
 	st.DB.Create(&k3)
-	m := store.Model{ProviderID: p.ID, Name: "glm-4.6", Status: "active"}
+	m := store.Model{ProviderID: p.ID, Name: "glm-4.6"}
 	st.DB.Create(&m)
 	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k7.ID, Weight: 7})
 	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k3.ID, Weight: 3})
@@ -483,11 +483,11 @@ func TestWeightedKeysSkipBanned(t *testing.T) {
 	if err := st.DB.Create(&p).Error; err != nil {
 		t.Fatal(err)
 	}
-	kHot := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-hot", Status: "active"}
-	kCold := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-cold", Status: "active"}
+	kHot := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-hot"}
+	kCold := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-cold"}
 	st.DB.Create(&kHot)
 	st.DB.Create(&kCold)
-	m := store.Model{ProviderID: p.ID, Name: "glm-4.6", Status: "active"}
+	m := store.Model{ProviderID: p.ID, Name: "glm-4.6"}
 	st.DB.Create(&m)
 	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: kHot.ID, Weight: 99})
 	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: kCold.ID, Weight: 1})

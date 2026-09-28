@@ -14,7 +14,6 @@ import (
 type providerCreateReq struct {
 	Name          string `json:"name"`
 	BaseURL       string `json:"base_url"`
-	Protocol      string `json:"protocol"`
 	ProxyURL      string `json:"proxy_url"`
 	TimeoutMs     int    `json:"timeout_ms"`
 	Remark        string `json:"remark"`
@@ -58,13 +57,6 @@ func (s *Server) createProvider(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad_request", "name and base_url are required")
 		return
 	}
-	if req.Protocol == "" {
-		req.Protocol = "completions"
-	}
-	if req.Protocol != "completions" && req.Protocol != "messages" {
-		writeErr(w, http.StatusBadRequest, "bad_request", "protocol must be completions or messages")
-		return
-	}
 	if req.TimeoutMs <= 0 {
 		req.TimeoutMs = 120000
 	}
@@ -73,7 +65,7 @@ func (s *Server) createProvider(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := store.Provider{
-		Name: req.Name, BaseURL: req.BaseURL, Protocol: req.Protocol,
+		Name: req.Name, BaseURL: req.BaseURL,
 		ProxyURL: req.ProxyURL, TimeoutMs: req.TimeoutMs, Remark: req.Remark,
 		HeaderProfile: req.HeaderProfile,
 	}
@@ -91,7 +83,6 @@ func (s *Server) createProvider(w http.ResponseWriter, r *http.Request) {
 type providerUpdateReq struct {
 	Name          *string `json:"name"`
 	BaseURL       *string `json:"base_url"`
-	Protocol      *string `json:"protocol"`
 	ProxyURL      *string `json:"proxy_url"`
 	TimeoutMs     *int    `json:"timeout_ms"`
 	Remark        *string `json:"remark"`
@@ -134,13 +125,6 @@ func (s *Server) updateProvider(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		updates["base_url"] = v
-	}
-	if req.Protocol != nil {
-		if *req.Protocol != "completions" && *req.Protocol != "messages" {
-			writeErr(w, http.StatusBadRequest, "bad_request", "protocol must be completions or messages")
-			return
-		}
-		updates["protocol"] = *req.Protocol
 	}
 	if req.ProxyURL != nil {
 		updates["proxy_url"] = strings.TrimSpace(*req.ProxyURL)
@@ -265,16 +249,15 @@ type exportKeyBinding struct {
 }
 
 type exportModelData struct {
-	Name          string             `json:"name"`
-	Type          string             `json:"type"`
-	Protocol      string             `json:"protocol"`
-	InputPrice    float64            `json:"input_price"`
-	CachedPrice   float64            `json:"cached_price"`
-	OutputPrice   float64            `json:"output_price"`
-	PerCallPrice  float64            `json:"per_call_price"`
-	BillingMode   string             `json:"billing_mode"`
-	KeyNames      []string           `json:"key_names"` // 旧字段：仅名称，导入时权重按 1
-	KeyBindings   []exportKeyBinding `json:"key_bindings,omitempty"`
+	Name         string             `json:"name"`
+	Type         string             `json:"type"`
+	Protocol     string             `json:"protocol"`
+	InputPrice   float64            `json:"input_price"`
+	CachedPrice  float64            `json:"cached_price"`
+	OutputPrice  float64            `json:"output_price"`
+	PerCallPrice float64            `json:"per_call_price"`
+	BillingMode  string             `json:"billing_mode"`
+	KeyBindings  []exportKeyBinding `json:"key_bindings"`
 }
 
 // exportProviders 导出所有提供商配置（包括密钥和模型）
@@ -315,11 +298,9 @@ func (s *Server) exportProviders(w http.ResponseWriter, _ *http.Request) {
 			var modelKeys []store.ModelKey
 			s.store.DB.Where("model_id = ?", m.ID).Find(&modelKeys)
 
-			keyNames := make([]string, 0, len(modelKeys))
 			keyBindings := make([]exportKeyBinding, 0, len(modelKeys))
 			for _, mk := range modelKeys {
 				if name, ok := keyIDToName[mk.KeyID]; ok {
-					keyNames = append(keyNames, name)
 					w := mk.Weight
 					if w <= 0 {
 						w = 1
@@ -329,16 +310,15 @@ func (s *Server) exportProviders(w http.ResponseWriter, _ *http.Request) {
 			}
 
 			exportModels = append(exportModels, exportModelData{
-				Name:          m.Name,
-				Type:          m.Type,
-				Protocol:      m.Protocol,
-				InputPrice:    m.InputPrice,
-				CachedPrice:   m.CachedPrice,
-				OutputPrice:   m.OutputPrice,
-				PerCallPrice:  m.PerCallPrice,
-				BillingMode:   m.BillingMode,
-				KeyNames:      keyNames,
-				KeyBindings:   keyBindings,
+				Name:         m.Name,
+				Type:         m.Type,
+				Protocol:     m.Protocol,
+				InputPrice:   m.InputPrice,
+				CachedPrice:  m.CachedPrice,
+				OutputPrice:  m.OutputPrice,
+				PerCallPrice: m.PerCallPrice,
+				BillingMode:  m.BillingMode,
+				KeyBindings:  keyBindings,
 			})
 		}
 
@@ -402,7 +382,6 @@ func (s *Server) importProviders(w http.ResponseWriter, r *http.Request) {
 				ProviderID: provider.ID,
 				KeyValue:   kd.KeyValue,
 				Name:       kd.Name,
-				Status:     "active",
 			}
 			if err := tx.Create(&key).Error; err != nil {
 				tx.Rollback()
@@ -428,7 +407,6 @@ func (s *Server) importProviders(w http.ResponseWriter, r *http.Request) {
 				PerCallPrice:  md.PerCallPrice,
 				BillingMode:   md.BillingMode,
 				PriceCurrency: "USD",
-				Status:        "active",
 			}
 			if err := tx.Create(&model).Error; err != nil {
 				tx.Rollback()
@@ -436,24 +414,18 @@ func (s *Server) importProviders(w http.ResponseWriter, r *http.Request) {
 				goto nextProvider
 			}
 
-			// 绑定密钥：优先 key_bindings（带权重），否则回退旧字段 key_names（权重 1）
+			// 绑定密钥：按名称查回本次导入建立的 key id
 			type namedBinding struct {
 				name   string
 				weight int
 			}
-			toBind := make([]namedBinding, 0)
-			if len(md.KeyBindings) > 0 {
-				for _, b := range md.KeyBindings {
-					w := b.Weight
-					if w <= 0 {
-						w = 1
-					}
-					toBind = append(toBind, namedBinding{name: b.Name, weight: w})
+			toBind := make([]namedBinding, 0, len(md.KeyBindings))
+			for _, b := range md.KeyBindings {
+				w := b.Weight
+				if w <= 0 {
+					w = 1
 				}
-			} else {
-				for _, name := range md.KeyNames {
-					toBind = append(toBind, namedBinding{name: name, weight: 1})
-				}
+				toBind = append(toBind, namedBinding{name: b.Name, weight: w})
 			}
 			seen := map[string]bool{}
 			for _, b := range toBind {

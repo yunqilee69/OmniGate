@@ -18,7 +18,7 @@ func seedProtocolModel(t *testing.T, st *store.Store, url, name, protocol string
 	st.DB.Create(&p)
 	m := store.Model{ProviderID: p.ID, Name: name, Protocol: protocol}
 	st.DB.Create(&m)
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-p", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-p"}
 	st.DB.Create(&k)
 	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k.ID})
 	rt := store.Route{Name: name + "-route"}
@@ -197,7 +197,7 @@ func TestAnthropicNativeMessagesEndpointNoVersionDuplication(t *testing.T) {
 	st.DB.Create(&p)
 	m := store.Model{ProviderID: p.ID, Name: "claude", Protocol: "messages", Type: "chat"}
 	st.DB.Create(&m)
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-m", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-m"}
 	st.DB.Create(&k)
 	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k.ID})
 	rt := store.Route{Name: "claude-route", Endpoint: "messages"}

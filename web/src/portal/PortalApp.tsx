@@ -163,8 +163,6 @@ export default function PortalApp() {
               <Route path="/dashboard" element={<PortalDashboard />} />
               <Route path="/models" element={<PortalModels />} />
               <Route path="/mcp" element={<PortalMcp />} />
-              {/* 密钥信息已并入仪表盘，旧链接重定向过去，避免书签 404 */}
-              <Route path="/key" element={<Navigate to="/dashboard" replace />} />
               <Route path="/logs" element={<PortalLogs />} />
             </Routes>
           </Layout.Content>

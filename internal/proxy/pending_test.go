@@ -25,7 +25,7 @@ func TestRequestLogPendingDuringFlight(t *testing.T) {
 	st.DB.Create(&p)
 	m := store.Model{ProviderID: p.ID, Name: "m"}
 	st.DB.Create(&m)
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-1", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-1"}
 	st.DB.Create(&k)
 	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k.ID})
 	rt := store.Route{Name: "glm-pool"}

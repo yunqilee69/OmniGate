@@ -36,7 +36,7 @@ func TestNativeMessagesFiltersProtocol(t *testing.T) {
 	st.DB.Create(&pC)
 	mC := store.Model{ProviderID: pC.ID, Name: "gpt", Protocol: "completions", Type: "chat"}
 	st.DB.Create(&mC)
-	kC := store.ApiKey{ProviderID: pC.ID, KeyValue: "sk-c", Status: "active"}
+	kC := store.ApiKey{ProviderID: pC.ID, KeyValue: "sk-c"}
 	st.DB.Create(&kC)
 	st.DB.Create(&store.ModelKey{ModelID: mC.ID, KeyID: kC.ID})
 
@@ -44,7 +44,7 @@ func TestNativeMessagesFiltersProtocol(t *testing.T) {
 	st.DB.Create(&pM)
 	mM := store.Model{ProviderID: pM.ID, Name: "claude", Protocol: "messages", Type: "chat"}
 	st.DB.Create(&mM)
-	kM := store.ApiKey{ProviderID: pM.ID, KeyValue: "sk-m", Status: "active"}
+	kM := store.ApiKey{ProviderID: pM.ID, KeyValue: "sk-m"}
 	st.DB.Create(&kM)
 	st.DB.Create(&store.ModelKey{ModelID: mM.ID, KeyID: kM.ID})
 
@@ -98,7 +98,7 @@ func TestNativeResponsesFiltersProtocol(t *testing.T) {
 	st.DB.Create(&pC)
 	mC := store.Model{ProviderID: pC.ID, Name: "gpt", Protocol: "completions", Type: "chat"}
 	st.DB.Create(&mC)
-	kC := store.ApiKey{ProviderID: pC.ID, KeyValue: "sk-c", Status: "active"}
+	kC := store.ApiKey{ProviderID: pC.ID, KeyValue: "sk-c"}
 	st.DB.Create(&kC)
 	st.DB.Create(&store.ModelKey{ModelID: mC.ID, KeyID: kC.ID})
 
@@ -106,7 +106,7 @@ func TestNativeResponsesFiltersProtocol(t *testing.T) {
 	st.DB.Create(&pR)
 	mR := store.Model{ProviderID: pR.ID, Name: "o3", Protocol: "responses", Type: "chat"}
 	st.DB.Create(&mR)
-	kR := store.ApiKey{ProviderID: pR.ID, KeyValue: "sk-r", Status: "active"}
+	kR := store.ApiKey{ProviderID: pR.ID, KeyValue: "sk-r"}
 	st.DB.Create(&kR)
 	st.DB.Create(&store.ModelKey{ModelID: mR.ID, KeyID: kR.ID})
 
@@ -153,7 +153,7 @@ func TestNativeMessagesProviderModelRewritesBody(t *testing.T) {
 	st.DB.Create(&p)
 	m := store.Model{ProviderID: p.ID, Name: "claude-sonnet-4", Protocol: "messages", Type: "chat"}
 	st.DB.Create(&m)
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-ant", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-ant"}
 	st.DB.Create(&k)
 	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k.ID})
 
@@ -182,7 +182,7 @@ func TestNativeMessagesProviderModelEndpointMismatch(t *testing.T) {
 	st.DB.Create(&p)
 	m := store.Model{ProviderID: p.ID, Name: "glm-4.6", Protocol: "completions", Type: "chat"}
 	st.DB.Create(&m)
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-z", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-z"}
 	st.DB.Create(&k)
 	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k.ID})
 
@@ -222,7 +222,7 @@ func TestNativeMessagesStreamCapturesUsage(t *testing.T) {
 	st.DB.Create(&p)
 	m := store.Model{ProviderID: p.ID, Name: "claude", Protocol: "messages", Type: "chat", InputPrice: 10, CachedPrice: 2, OutputPrice: 20}
 	st.DB.Create(&m)
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-m", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-m"}
 	st.DB.Create(&k)
 	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k.ID})
 	rt := store.Route{Name: "claude-stream", Endpoint: "messages"}
@@ -270,7 +270,7 @@ func TestNativeMessagesStreamHangCloseNotSuccess(t *testing.T) {
 	st.DB.Create(&p)
 	m := store.Model{ProviderID: p.ID, Name: "claude", Protocol: "messages", Type: "chat", InputPrice: 10, OutputPrice: 20}
 	st.DB.Create(&m)
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-m", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-m"}
 	st.DB.Create(&k)
 	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k.ID})
 	rt := store.Route{Name: "claude-hang", Endpoint: "messages"}

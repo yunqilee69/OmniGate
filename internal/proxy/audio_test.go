@@ -32,7 +32,7 @@ func seedAudioRoute(t *testing.T, st *store.Store, baseURL, routeName, mtype, mn
 	if err := st.DB.Create(&m).Error; err != nil {
 		t.Fatal(err)
 	}
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-a-" + mname, Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-a-" + mname}
 	if err := st.DB.Create(&k).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -323,7 +323,7 @@ func TestAudioTypeFilter(t *testing.T) {
 	if err := st.DB.Create(&chat).Error; err != nil {
 		t.Fatal(err)
 	}
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-chat", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-chat"}
 	if err := st.DB.Create(&k).Error; err != nil {
 		t.Fatal(err)
 	}

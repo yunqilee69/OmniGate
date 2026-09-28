@@ -27,7 +27,7 @@ func seedTypedRoute(t *testing.T, st *store.Store, baseURL string) {
 		if err := st.DB.Create(&m).Error; err != nil {
 			t.Fatal(err)
 		}
-		k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-e-" + name, Status: "active"}
+		k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-e-" + name}
 		if err := st.DB.Create(&k).Error; err != nil {
 			t.Fatal(err)
 		}
@@ -247,7 +247,7 @@ func TestImagesBodyOverride(t *testing.T) {
 	if err := st.DB.Create(&m).Error; err != nil {
 		t.Fatal(err)
 	}
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-ovr", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-ovr"}
 	if err := st.DB.Create(&k).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -322,7 +322,7 @@ func TestTypedEndpointsFilterModelType(t *testing.T) {
 	st.DB.Create(&p)
 	mc := store.Model{ProviderID: p.ID, Name: "chat-only", Type: "chat"}
 	st.DB.Create(&mc)
-	kc := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-c", Status: "active"}
+	kc := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-c"}
 	st.DB.Create(&kc)
 	st.DB.Create(&store.ModelKey{ModelID: mc.ID, KeyID: kc.ID})
 	r2 := store.Route{Name: "chatonly"}
@@ -372,7 +372,7 @@ func TestEmbeddingsProviderModelDirect(t *testing.T) {
 	if err := st.DB.Create(&m).Error; err != nil {
 		t.Fatal(err)
 	}
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-e", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-e"}
 	if err := st.DB.Create(&k).Error; err != nil {
 		t.Fatal(err)
 	}

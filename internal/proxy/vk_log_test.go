@@ -22,7 +22,7 @@ func seedChatRoute(t *testing.T, st *store.Store, name, baseURL string) store.Ro
 	if err := st.DB.Create(&m).Error; err != nil {
 		t.Fatal(err)
 	}
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-" + name, Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-" + name}
 	if err := st.DB.Create(&k).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -160,8 +160,8 @@ func TestFailoverDailyCountsFinalOnly(t *testing.T) {
 
 	p := store.Provider{Name: "fa-prov", BaseURL: up.URL, TimeoutMs: 3000}
 	st.DB.Create(&p)
-	k1 := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-1", Status: "active"}
-	k2 := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-2", Status: "active"}
+	k1 := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-1"}
+	k2 := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-2"}
 	st.DB.Create(&k1)
 	st.DB.Create(&k2)
 	m := store.Model{ProviderID: p.ID, Name: "m", Protocol: "completions"}

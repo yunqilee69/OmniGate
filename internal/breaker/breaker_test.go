@@ -30,7 +30,7 @@ func seedCombo(t *testing.T, st *store.Store) (int64, int64) {
 	st.DB.Create(&p)
 	m := store.Model{ProviderID: p.ID, Name: "m0"}
 	st.DB.Create(&m)
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-0", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-0"}
 	st.DB.Create(&k)
 	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k.ID})
 	return m.ID, k.ID
@@ -171,7 +171,7 @@ func TestBanAllAndUnbanAll(t *testing.T) {
 	m := store.Model{ProviderID: p.ID, Name: "m0"}
 	st.DB.Create(&m)
 	for _, v := range []string{"sk-a", "sk-b", "sk-c"} {
-		k := store.ApiKey{ProviderID: p.ID, KeyValue: v, Status: "active"}
+		k := store.ApiKey{ProviderID: p.ID, KeyValue: v}
 		st.DB.Create(&k)
 		st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k.ID})
 	}

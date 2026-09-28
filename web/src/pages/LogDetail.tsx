@@ -235,7 +235,7 @@ function ContentPane({ headers, body, headLabel, bodyLabel, url }: {
       {url !== undefined ? (
         <>
           <div style={sectionLabelStyle}>请求地址</div>
-          <pre style={{ ...preStyle, whiteSpace: 'pre-wrap', wordBreak: 'break-all', maxHeight: 'none' }}>{url || '（未记录，旧日志或捕获关闭）'}</pre>
+          <pre style={{ ...preStyle, whiteSpace: 'pre-wrap', wordBreak: 'break-all', maxHeight: 'none' }}>{url || '（未记录，内容捕获未开启）'}</pre>
         </>
       ) : null}
       <div style={{ ...sectionLabelStyle, marginTop: url !== undefined ? 16 : 0 }}>{headLabel}</div>

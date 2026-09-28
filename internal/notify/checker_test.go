@@ -200,7 +200,7 @@ func (h *harness) unreadCount() int64 {
 // seedModel 建「提供商 + 模型 + N 个绑定密钥」，密钥默认可用（无禁用行）。
 func (h *harness) seedModel(name string, keyNames ...string) (*store.Model, []store.ApiKey) {
 	h.t.Helper()
-	p := &store.Provider{Name: "prov-" + name, BaseURL: "https://upstream.invalid", Protocol: "openai"}
+	p := &store.Provider{Name: "prov-" + name, BaseURL: "https://upstream.invalid"}
 	if err := h.st.DB.Create(p).Error; err != nil {
 		h.t.Fatal(err)
 	}
@@ -210,7 +210,7 @@ func (h *harness) seedModel(name string, keyNames ...string) (*store.Model, []st
 	}
 	var keys []store.ApiKey
 	for _, kn := range keyNames {
-		k := &store.ApiKey{ProviderID: p.ID, Name: kn, KeyValue: "sk-" + kn, Status: "active"}
+		k := &store.ApiKey{ProviderID: p.ID, Name: kn, KeyValue: "sk-" + kn}
 		if err := h.st.DB.Create(k).Error; err != nil {
 			h.t.Fatal(err)
 		}

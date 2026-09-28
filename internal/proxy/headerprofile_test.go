@@ -29,7 +29,7 @@ func seedProfileStack(t *testing.T, st *store.Store, url, headerProfile string) 
 	}
 	m := store.Model{ProviderID: p.ID, Name: "m0"}
 	st.DB.Create(&m)
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-to", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-to"}
 	st.DB.Create(&k)
 	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k.ID})
 	rt := store.Route{Name: "glm-pool"}

@@ -30,11 +30,6 @@ func (a AdminAuth) Mode() string {
 	return "open"
 }
 
-// V1Protected 代理面是否需要凭据：现已全部使用虚拟密钥鉴权，此方法已废弃。
-func (a AdminAuth) V1Protected() bool {
-	return true // 始终需要虚拟密钥
-}
-
 // credential 拼装待比对凭据："用户名:密码"（与 Basic 解码后的形态一致）。
 func (a AdminAuth) credential() string {
 	return a.Username + ":" + a.Password

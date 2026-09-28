@@ -20,7 +20,7 @@ func seedProbeTarget(t *testing.T, st *store.Store, url, protocol string) int64 
 	if err := st.DB.Create(&p).Error; err != nil {
 		t.Fatal(err)
 	}
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-probe", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-probe"}
 	st.DB.Create(&k)
 	m := store.Model{ProviderID: p.ID, Name: "m-" + protocol, Protocol: protocol}
 	st.DB.Create(&m)
@@ -144,11 +144,11 @@ func TestProbeModelKeys(t *testing.T) {
 	if err := st.DB.Create(&p).Error; err != nil {
 		t.Fatal(err)
 	}
-	kGood := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-good1111", Name: "好key", Status: "active"}
+	kGood := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-good1111", Name: "好key"}
 	if err := st.DB.Create(&kGood).Error; err != nil {
 		t.Fatal(err)
 	}
-	kBad := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-bad2222", Name: "坏key", Status: "active"}
+	kBad := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-bad2222", Name: "坏key"}
 	if err := st.DB.Create(&kBad).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -203,7 +203,7 @@ func TestProbeModelKeysIgnoresWeight(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, w := range []int{9, 1, 1} {
-		k := store.ApiKey{ProviderID: p.ID, KeyValue: fmt.Sprintf("sk-w%dxxxx", i), Name: fmt.Sprintf("k%d", i), Status: "active"}
+		k := store.ApiKey{ProviderID: p.ID, KeyValue: fmt.Sprintf("sk-w%dxxxx", i), Name: fmt.Sprintf("k%d", i)}
 		if err := st.DB.Create(&k).Error; err != nil {
 			t.Fatal(err)
 		}
@@ -228,7 +228,7 @@ func seedNamedProbeTarget(t *testing.T, st *store.Store, p store.Provider) int64
 	if err := st.DB.Create(&p).Error; err != nil {
 		t.Fatal(err)
 	}
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-probe", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-probe"}
 	if err := st.DB.Create(&k).Error; err != nil {
 		t.Fatal(err)
 	}

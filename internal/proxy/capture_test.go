@@ -23,7 +23,7 @@ func TestContentCaptureOffByDefault(t *testing.T) {
 	st.DB.Create(&p)
 	m := store.Model{ProviderID: p.ID, Name: "m"}
 	st.DB.Create(&m)
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-1", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-1"}
 	st.DB.Create(&k)
 	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k.ID})
 	rt := store.Route{Name: "glm-pool"}
@@ -57,7 +57,7 @@ func TestContentCaptureOnRecordsRequestAndResponse(t *testing.T) {
 	st.DB.Create(&p)
 	m := store.Model{ProviderID: p.ID, Name: "m"}
 	st.DB.Create(&m)
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-1", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-1"}
 	st.DB.Create(&k)
 	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k.ID})
 	rt := store.Route{Name: "glm-pool"}
@@ -119,7 +119,7 @@ func TestContentCaptureRecordsHeaders(t *testing.T) {
 	st.DB.Create(&p)
 	m := store.Model{ProviderID: p.ID, Name: "m"}
 	st.DB.Create(&m)
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-1", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-1"}
 	st.DB.Create(&k)
 	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k.ID})
 	rt := store.Route{Name: "glm-pool"}
@@ -190,7 +190,7 @@ func TestContentCaptureRouteWhitelist(t *testing.T) {
 	st.DB.Create(&p)
 	m := store.Model{ProviderID: p.ID, Name: "m"}
 	st.DB.Create(&m)
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-1", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-1"}
 	st.DB.Create(&k)
 	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k.ID})
 	rt := store.Route{Name: "glm-pool"}
@@ -230,7 +230,7 @@ func TestContentCaptureDirectProviderModelWhitelist(t *testing.T) {
 	st.DB.Create(&p)
 	m := store.Model{ProviderID: p.ID, Name: "deepseek-v4"}
 	st.DB.Create(&m)
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-1", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-1"}
 	st.DB.Create(&k)
 	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k.ID})
 
@@ -272,7 +272,7 @@ func TestContentCaptureOffRecordsForwardedFailure(t *testing.T) {
 	st.DB.Create(&p)
 	m := store.Model{ProviderID: p.ID, Name: "m"}
 	st.DB.Create(&m)
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-1", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-1"}
 	st.DB.Create(&k)
 	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k.ID})
 	rt := store.Route{Name: "glm-pool"}
@@ -314,7 +314,7 @@ func TestContentCaptureSkipsAllBackendsUnavailable(t *testing.T) {
 	st.DB.Create(&p)
 	m := store.Model{ProviderID: p.ID, Name: "m"}
 	st.DB.Create(&m)
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-1", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-1"}
 	st.DB.Create(&k)
 	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k.ID})
 	st.DB.Create(&store.ModelKeyBan{ModelID: m.ID, KeyID: k.ID, Status: "perm_banned", BanReason: "test"})
@@ -352,7 +352,7 @@ func TestContentCaptureOffRespectsWhitelistOnFailure(t *testing.T) {
 	st.DB.Create(&p)
 	m := store.Model{ProviderID: p.ID, Name: "m"}
 	st.DB.Create(&m)
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-1", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-1"}
 	st.DB.Create(&k)
 	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k.ID})
 	rt := store.Route{Name: "glm-pool"}
@@ -389,7 +389,7 @@ func TestContentCaptureOffRecordsClientError(t *testing.T) {
 	st.DB.Create(&p)
 	m := store.Model{ProviderID: p.ID, Name: "m"}
 	st.DB.Create(&m)
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-1", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-1"}
 	st.DB.Create(&k)
 	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k.ID})
 	rt := store.Route{Name: "glm-pool"}
@@ -408,4 +408,3 @@ func TestContentCaptureOffRecordsClientError(t *testing.T) {
 		t.Fatalf("response_body missing upstream 400: %s", cl.ResponseBody)
 	}
 }
-

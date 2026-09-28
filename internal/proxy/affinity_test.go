@@ -19,7 +19,7 @@ func seedTwoUpstreams(t *testing.T, st *store.Store, upA, upB *httptest.Server) 
 	st.DB.Create(&pA)
 	mA := store.Model{ProviderID: pA.ID, Name: "glm-4.6"}
 	st.DB.Create(&mA)
-	kA := store.ApiKey{ProviderID: pA.ID, KeyValue: "sk-x", Status: "active"}
+	kA := store.ApiKey{ProviderID: pA.ID, KeyValue: "sk-x"}
 	st.DB.Create(&kA)
 	st.DB.Create(&store.ModelKey{ModelID: mA.ID, KeyID: kA.ID})
 
@@ -27,7 +27,7 @@ func seedTwoUpstreams(t *testing.T, st *store.Store, upA, upB *httptest.Server) 
 	st.DB.Create(&pB)
 	mB := store.Model{ProviderID: pB.ID, Name: "glm-4.5-flash"}
 	st.DB.Create(&mB)
-	kB := store.ApiKey{ProviderID: pB.ID, KeyValue: "sk-y", Status: "active"}
+	kB := store.ApiKey{ProviderID: pB.ID, KeyValue: "sk-y"}
 	st.DB.Create(&kB)
 	st.DB.Create(&store.ModelKey{ModelID: mB.ID, KeyID: kB.ID})
 

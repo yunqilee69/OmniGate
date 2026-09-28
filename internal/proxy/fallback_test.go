@@ -25,7 +25,7 @@ func seedFallbackFixture(t *testing.T, st *store.Store, upURL string, fallbackEn
 	if err := st.DB.Create(&m0).Error; err != nil {
 		t.Fatal(err)
 	}
-	k0 := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-dead", Status: "active"}
+	k0 := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-dead"}
 	if err := st.DB.Create(&k0).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +42,7 @@ func seedFallbackFixture(t *testing.T, st *store.Store, upURL string, fallbackEn
 		if err := st.DB.Create(&m1).Error; err != nil {
 			t.Fatal(err)
 		}
-		k1 := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-alive", Status: "active"}
+		k1 := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-alive"}
 		if err := st.DB.Create(&k1).Error; err != nil {
 			t.Fatal(err)
 		}
@@ -170,7 +170,7 @@ func TestRouteFallbackAfterHops(t *testing.T) {
 	if err := st.DB.Create(&m0).Error; err != nil {
 		t.Fatal(err)
 	}
-	k0 := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-dead", Status: "active"}
+	k0 := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-dead"}
 	if err := st.DB.Create(&k0).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -181,7 +181,7 @@ func TestRouteFallbackAfterHops(t *testing.T) {
 	if err := st.DB.Create(&m1).Error; err != nil {
 		t.Fatal(err)
 	}
-	k1 := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-alive", Status: "active"}
+	k1 := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-alive"}
 	if err := st.DB.Create(&k1).Error; err != nil {
 		t.Fatal(err)
 	}

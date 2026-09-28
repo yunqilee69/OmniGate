@@ -46,7 +46,7 @@ func seedStreamRoute(t *testing.T, st *store.Store, completionTokens int) *httpt
 	st.DB.Create(&p)
 	m := store.Model{ProviderID: p.ID, Name: "tps-model"}
 	st.DB.Create(&m)
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-tps", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-tps"}
 	st.DB.Create(&k)
 	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k.ID})
 	rt := store.Route{Name: "glm-tps"}

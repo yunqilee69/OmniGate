@@ -30,8 +30,8 @@ func TestFailedAttemptRecorded(t *testing.T) {
 
 	p := store.Provider{Name: "fa-prov", BaseURL: up.URL, TimeoutMs: 3000}
 	st.DB.Create(&p)
-	k1 := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-1", Status: "active"}
-	k2 := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-2", Status: "active"}
+	k1 := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-1"}
+	k2 := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-2"}
 	st.DB.Create(&k1)
 	st.DB.Create(&k2)
 	m := store.Model{ProviderID: p.ID, Name: "m", Protocol: "completions"}
@@ -101,7 +101,7 @@ func TestSharedKeyFailoverAcrossModels(t *testing.T) {
 
 	p := store.Provider{Name: "ar", BaseURL: up.URL, TimeoutMs: 3000}
 	st.DB.Create(&p)
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-shared", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-shared"}
 	st.DB.Create(&k)
 	m1 := store.Model{ProviderID: p.ID, Name: "m1", Protocol: "completions"}
 	m2 := store.Model{ProviderID: p.ID, Name: "m2", Protocol: "completions"}

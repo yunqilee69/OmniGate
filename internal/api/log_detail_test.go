@@ -13,7 +13,7 @@ import (
 func TestLogDetailAttemptKeys(t *testing.T) {
 	h, st, _ := newTestServerWithStore(t)
 
-	prov := store.Provider{Name: "zhipu", BaseURL: "https://api.example.com", Protocol: "completions"}
+	prov := store.Provider{Name: "zhipu", BaseURL: "https://api.example.com"}
 	if err := st.DB.Create(&prov).Error; err != nil {
 		t.Fatalf("seed provider: %v", err)
 	}

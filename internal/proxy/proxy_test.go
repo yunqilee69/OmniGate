@@ -123,7 +123,7 @@ func TestNonStreamRoutingAndStats(t *testing.T) {
 	st.DB.Create(&pA)
 	mA := store.Model{ProviderID: pA.ID, Name: "glm-4.6", InputPrice: 10, OutputPrice: 20}
 	st.DB.Create(&mA)
-	kA := store.ApiKey{ProviderID: pA.ID, KeyValue: "sk-x", Status: "active"}
+	kA := store.ApiKey{ProviderID: pA.ID, KeyValue: "sk-x"}
 	st.DB.Create(&kA)
 	st.DB.Create(&store.ModelKey{ModelID: mA.ID, KeyID: kA.ID})
 
@@ -131,7 +131,7 @@ func TestNonStreamRoutingAndStats(t *testing.T) {
 	st.DB.Create(&pB)
 	mB := store.Model{ProviderID: pB.ID, Name: "glm-4.5-flash", InputPrice: 1, OutputPrice: 2}
 	st.DB.Create(&mB)
-	kB := store.ApiKey{ProviderID: pB.ID, KeyValue: "sk-y", Status: "active"}
+	kB := store.ApiKey{ProviderID: pB.ID, KeyValue: "sk-y"}
 	st.DB.Create(&kB)
 	st.DB.Create(&store.ModelKey{ModelID: mB.ID, KeyID: kB.ID})
 
@@ -223,7 +223,7 @@ func TestStreamPassthroughAndUsage(t *testing.T) {
 	st.DB.Create(&p)
 	m := store.Model{ProviderID: p.ID, Name: "m0", InputPrice: 10, OutputPrice: 20}
 	st.DB.Create(&m)
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-s", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-s"}
 	st.DB.Create(&k)
 	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k.ID})
 	rt := store.Route{Name: "glm-pool"}
@@ -273,7 +273,7 @@ func TestStreamEstimationWithoutUsage(t *testing.T) {
 	st.DB.Create(&p)
 	m := store.Model{ProviderID: p.ID, Name: "m0"}
 	st.DB.Create(&m)
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-e", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-e"}
 	st.DB.Create(&k)
 	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k.ID})
 	rt := store.Route{Name: "glm-pool"}
@@ -310,7 +310,7 @@ func TestStreamHangCloseNotSuccess(t *testing.T) {
 	st.DB.Create(&p)
 	m := store.Model{ProviderID: p.ID, Name: "m0", InputPrice: 10, OutputPrice: 20}
 	st.DB.Create(&m)
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-h", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-h"}
 	st.DB.Create(&k)
 	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k.ID})
 	rt := store.Route{Name: "glm-pool"}
@@ -350,7 +350,7 @@ func TestFailoverOn500(t *testing.T) {
 	st.DB.Create(&p)
 	mBad := store.Model{ProviderID: p.ID, Name: "bad"}
 	st.DB.Create(&mBad)
-	kBad := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-1", Status: "active"}
+	kBad := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-1"}
 	st.DB.Create(&kBad)
 	st.DB.Create(&store.ModelKey{ModelID: mBad.ID, KeyID: kBad.ID})
 
@@ -358,7 +358,7 @@ func TestFailoverOn500(t *testing.T) {
 	st.DB.Create(&pGood)
 	mGood := store.Model{ProviderID: pGood.ID, Name: "good"}
 	st.DB.Create(&mGood)
-	kGood := store.ApiKey{ProviderID: pGood.ID, KeyValue: "sk-2", Status: "active"}
+	kGood := store.ApiKey{ProviderID: pGood.ID, KeyValue: "sk-2"}
 	st.DB.Create(&kGood)
 	st.DB.Create(&store.ModelKey{ModelID: mGood.ID, KeyID: kGood.ID})
 
@@ -406,8 +406,8 @@ func TestModelHopLimitExhaustsKeys(t *testing.T) {
 	for i, name := range []string{"m1", "m2", "m3", "m4", "m5"} {
 		m := store.Model{ProviderID: p.ID, Name: name}
 		st.DB.Create(&m)
-		kA := store.ApiKey{ProviderID: p.ID, KeyValue: fmt.Sprintf("sk-%d-a", i+1), Status: "active"}
-		kB := store.ApiKey{ProviderID: p.ID, KeyValue: fmt.Sprintf("sk-%d-b", i+1), Status: "active"}
+		kA := store.ApiKey{ProviderID: p.ID, KeyValue: fmt.Sprintf("sk-%d-a", i+1)}
+		kB := store.ApiKey{ProviderID: p.ID, KeyValue: fmt.Sprintf("sk-%d-b", i+1)}
 		st.DB.Create(&kA)
 		st.DB.Create(&kB)
 		st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: kA.ID})
@@ -459,7 +459,7 @@ func TestAllAttemptsFail(t *testing.T) {
 	m := store.Model{ProviderID: p.ID, Name: "m0"}
 	st.DB.Create(&m)
 	for i := 0; i < 5; i++ {
-		k := store.ApiKey{ProviderID: p.ID, KeyValue: fmt.Sprintf("sk-f%d", i), Status: "active"}
+		k := store.ApiKey{ProviderID: p.ID, KeyValue: fmt.Sprintf("sk-f%d", i)}
 		st.DB.Create(&k)
 		st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k.ID})
 	}
@@ -503,7 +503,7 @@ func TestTimeoutTransfer(t *testing.T) {
 	st.DB.Create(&p)
 	mSlow := store.Model{ProviderID: p.ID, Name: "slow"}
 	st.DB.Create(&mSlow)
-	kSlow := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-t", Status: "active"}
+	kSlow := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-t"}
 	st.DB.Create(&kSlow)
 	st.DB.Create(&store.ModelKey{ModelID: mSlow.ID, KeyID: kSlow.ID})
 
@@ -511,7 +511,7 @@ func TestTimeoutTransfer(t *testing.T) {
 	st.DB.Create(&p2)
 	mFast := store.Model{ProviderID: p2.ID, Name: "fastm"}
 	st.DB.Create(&mFast)
-	kFast := store.ApiKey{ProviderID: p2.ID, KeyValue: "sk-t2", Status: "active"}
+	kFast := store.ApiKey{ProviderID: p2.ID, KeyValue: "sk-t2"}
 	st.DB.Create(&kFast)
 	st.DB.Create(&store.ModelKey{ModelID: mFast.ID, KeyID: kFast.ID})
 
@@ -540,7 +540,7 @@ func TestAllBackendsUnavailable(t *testing.T) {
 	st.DB.Create(&p)
 	m := store.Model{ProviderID: p.ID, Name: "m0"}
 	st.DB.Create(&m)
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-x", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-x"}
 	st.DB.Create(&k)
 	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k.ID})
 	st.DB.Create(&store.ModelKeyBan{ModelID: m.ID, KeyID: k.ID, Status: "perm_banned", BanReason: "连续3次超时"})
@@ -579,7 +579,7 @@ func TestClientErrorPassthrough(t *testing.T) {
 	st.DB.Create(&p)
 	m := store.Model{ProviderID: p.ID, Name: "m0"}
 	st.DB.Create(&m)
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-c", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-c"}
 	st.DB.Create(&k)
 	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k.ID})
 	rt := store.Route{Name: "glm-pool"}
@@ -626,7 +626,7 @@ func TestProviderModelDirect(t *testing.T) {
 	if err := st.DB.Create(&m).Error; err != nil {
 		t.Fatal(err)
 	}
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-or", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-or"}
 	if err := st.DB.Create(&k).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -667,7 +667,7 @@ func TestProviderModelDirectAllBackendsLogsTarget(t *testing.T) {
 	if err := st.DB.Create(&m).Error; err != nil {
 		t.Fatal(err)
 	}
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-x", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-x"}
 	if err := st.DB.Create(&k).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -725,7 +725,7 @@ func TestProviderModelDirectDeniedByVKAllowlist(t *testing.T) {
 	st.DB.Create(&p)
 	m := store.Model{ProviderID: p.ID, Name: "glm-4.6"}
 	st.DB.Create(&m)
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-z", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-z"}
 	st.DB.Create(&k)
 	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k.ID})
 
@@ -753,7 +753,7 @@ func setupSingleUpstream(t *testing.T, st *store.Store, url string, timeoutMs in
 	st.DB.Create(&p)
 	m := store.Model{ProviderID: p.ID, Name: "m0"}
 	st.DB.Create(&m)
-	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-to", Status: "active"}
+	k := store.ApiKey{ProviderID: p.ID, KeyValue: "sk-to"}
 	st.DB.Create(&k)
 	st.DB.Create(&store.ModelKey{ModelID: m.ID, KeyID: k.ID})
 	rt := store.Route{Name: "glm-pool"}

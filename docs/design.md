@@ -74,13 +74,15 @@
 
 ```
 Provider(提供商) 1──N ApiKey(密钥)
-Provider 1──N Model(真实模型，熔断状态挂在这一层)
-Model M──N ApiKey             ← model_key 关联表（须同提供商）
+Provider 1──N Model(真实模型)
+Model M──N ApiKey             ← model_key 关联表（带权重，须同提供商）
+Model M──N ApiKey             ← model_key_ban 组合禁用记录（细粒度熔断）
 Route(逻辑modelId) 1──N RouteTarget ──N──1 Model（带 weight）
 ```
 
-> **熔断状态在 Model（物理模型）而非 RouteTarget 上**：模型挂了是对所有路由的物理事实，
-> 与 one-api/new-api 把健康状态放渠道层同理。同一模型在多条路由中共享熔断状态。
+> **熔断粒度是「模型 × 密钥」组合（`model_key_ban`）**：某个上游密钥对某个模型失效不等于整个
+> 模型对所有密钥失效。模型的可用性是派生结论（绑定密钥是否全部被禁用，`store.ModelHealth`），
+> 因此没有单一写入点，也不与路由（RouteTarget）绑定。
 
 ### 3.2 建表 DDL（SQLite）
 
@@ -90,48 +92,38 @@ CREATE TABLE provider (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
   name        TEXT NOT NULL UNIQUE,
   base_url    TEXT NOT NULL,                      -- 如 https://open.bigmodel.cn/api/paas/v4
-  protocol    TEXT NOT NULL DEFAULT 'openai',     -- 预留：openai | anthropic
+  proxy_url   TEXT NOT NULL DEFAULT '',
   timeout_ms  INTEGER NOT NULL DEFAULT 120000,    -- 单次尝试的"首字节超时"
   remark      TEXT NOT NULL DEFAULT '',
+  header_profile TEXT NOT NULL DEFAULT '',        -- 客户端模拟请求头 JSON 对象
   created_at  INTEGER NOT NULL,
   updated_at  INTEGER NOT NULL
 );
 
 -- 密钥
 CREATE TABLE api_key (
-  id             INTEGER PRIMARY KEY AUTOINCREMENT,
-  provider_id    INTEGER NOT NULL REFERENCES provider(id) ON DELETE CASCADE,
-  key_value      TEXT NOT NULL,                   -- 明文存储（本地工具），UI 脱敏展示 + 显式明文查看按钮
-  name           TEXT NOT NULL DEFAULT '',         -- 名称（新增必填、同提供商内唯一）：日志/统计/模型绑定处的回显标识
-  status         TEXT NOT NULL DEFAULT 'active',  -- active | cooldown | disabled
-  cooldown_until INTEGER NOT NULL DEFAULT 0,      -- 429 短冷却截止时间戳
-  rate_limited_count INTEGER NOT NULL DEFAULT 0,  -- 429 限流次数（统计用）
-  disable_reason TEXT NOT NULL DEFAULT '',        -- 401/403 禁用原因
-  last_used_at   INTEGER NOT NULL DEFAULT 0,
-  last_error     TEXT NOT NULL DEFAULT '',
-  created_at     INTEGER NOT NULL,
-  updated_at     INTEGER NOT NULL
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  provider_id INTEGER NOT NULL REFERENCES provider(id) ON DELETE CASCADE,
+  key_value   TEXT NOT NULL,                      -- 明文存储（本地工具），UI 脱敏展示 + 显式明文查看按钮
+  name        TEXT NOT NULL DEFAULT '',            -- 名称（新增必填、同提供商内唯一）：日志/统计/模型绑定处的回显标识
+  created_at  INTEGER NOT NULL,
+  updated_at  INTEGER NOT NULL
 );
 
--- 真实模型（熔断状态机在这一层；type 决定端点家族，protocol 决定上游调用格式）
+-- 真实模型（type 决定端点家族，protocol 决定上游调用格式；禁用粒度在 model_key_ban）
 CREATE TABLE model (
   id             INTEGER PRIMARY KEY AUTOINCREMENT,
   provider_id    INTEGER NOT NULL REFERENCES provider(id) ON DELETE CASCADE,
   name           TEXT NOT NULL,                   -- 真实模型名，如 glm-4.6
   type           TEXT NOT NULL DEFAULT 'chat',    -- chat | embedding | rerank | image | tts | stt | video；非 chat 仅支持 completions 协议
-  protocol       TEXT NOT NULL DEFAULT 'openai',  -- openai(chat/completions) | responses(/responses) | anthropic(/v1/messages)
+  protocol       TEXT NOT NULL DEFAULT 'completions', -- completions(/chat/completions) | responses(/responses) | messages(/v1/messages)
   input_price    REAL NOT NULL DEFAULT 0,         -- 每 1M prompt token 价格（billing_mode=token）
   cached_price   REAL NOT NULL DEFAULT 0,         -- 每 1M 命中缓存输入 token 价格；<=0 回退输入价
   output_price   REAL NOT NULL DEFAULT 0,         -- 每 1M completion token 价格（billing_mode=token）
   per_call_price REAL NOT NULL DEFAULT 0,         -- 每次调用价格（billing_mode=per_call）
   billing_mode   TEXT NOT NULL DEFAULT 'token',   -- token | per_call
   price_currency TEXT NOT NULL DEFAULT 'USD',     -- 价格币种：仅 USD
-  -- 熔断状态机（模型级，跨路由共享）
-  status         TEXT NOT NULL DEFAULT 'active',  -- active | cooldown | disabled
-  fail_count     INTEGER NOT NULL DEFAULT 0,      -- 连续失败次数
-  cooldown_until INTEGER NOT NULL DEFAULT 0,      -- 冷却截止时间戳
-  disable_reason TEXT NOT NULL DEFAULT '',
-  last_error     TEXT NOT NULL DEFAULT '',
+  notified_status TEXT NOT NULL DEFAULT '',       -- 通知去重：'' 或 'disabled'
   created_at     INTEGER NOT NULL,
   updated_at     INTEGER NOT NULL,
   UNIQUE(provider_id, name)
@@ -373,7 +365,7 @@ HTTP 503
 - 兜底模型必须与路由端点协议/类型匹配（创建/更新时校验，口径同目标模型）；mcp 路由不支持兜底
 - 兜底为单次尝试、不重试：`PickFallback` 按该模型密钥权重选一把未禁用组合（等权轮询），失败就地终结
 - 命中时记 `request_log.is_fallback=1`（统计口径：fallback_count / fallback_rate 不变）
-- 历史全局配置 `fallback.enabled` / `fallback.<endpoint>_model_id` 已删除，启动时清库不做迁移
+- 兜底下沉到路由级（`routes.fallback_model_id`），不存在全局 fallback 配置项
 
 ---
 
@@ -553,7 +545,7 @@ POST /api/maintenance/clear-stats             # body {"confirm":true}；清空�
 **核心取舍：当前档位不落库。** 告警档位是 `(used_usd, total_budget_usd, 生效阈值)` 的纯函数（`store.AlertLevelOf`），管理台每次读接口实时推导，不读任何缓存列。落库的只有「已通知到哪一档」：
 
 ```sql
--- virtual_key 追加三列（migrateVKAlertState 显式 ALTER 补齐，避免 SQLite 整表重建）
+-- virtual_key 的告警三列（避免动热路径上的其他列）
 ALTER TABLE virtual_key ADD COLUMN warn_threshold_pct INTEGER NOT NULL DEFAULT 0; -- 0=继承全局
 ALTER TABLE virtual_key ADD COLUMN notified_level    INTEGER NOT NULL DEFAULT 0; -- 已通知过的最高档位
 ALTER TABLE virtual_key ADD COLUMN notified_at       INTEGER NOT NULL DEFAULT 0; -- 最近通知时间
@@ -624,7 +616,7 @@ CREATE INDEX idx_notification_type ON notification(type);
 CREATE INDEX idx_notification_subject ON notification(subject);
 CREATE INDEX idx_notification_created_at ON notification(created_at);
 
--- model 追加一列（migrateModelNotifiedStatus 显式 ALTER 补齐）
+-- model 的通知去重列
 ALTER TABLE model ADD COLUMN notified_status TEXT NOT NULL DEFAULT ''; -- '' 或 'disabled'
 ```
 
@@ -677,7 +669,7 @@ ALTER TABLE model ADD COLUMN notified_status TEXT NOT NULL DEFAULT ''; -- '' 或
 | `capture.retention_days` | `3` | 内容日志保留期 |
 | `log.retention_days` | `0`（永久） | 请求日志保留期，0=不清理；>0 时每小时自动清理 |
 | `affinity.enabled` | `false` | 会话亲和开关（同会话粘住上次成功模型，最大化上游缓存命中） |
-| `affinity.header` | `X-Session-ID` | 会话 ID 请求头（未传时按消息前缀哈希自动识别会话） |
+| `affinity.headers` | `["X-Session-ID"]` | 会话 ID 请求头候选列表（按顺序取第一个有值的；未传时按消息前缀哈希自动识别会话） |
 | `affinity.ttl_s` | `3600` | 亲和记忆时长（秒） |
 | `audio.max_upload_mb` | `25` | STT 上传上限（MB），范围 1–200 |
 | `quota.alert_enabled` | `true` | 配额类事件总开关（站内通知 + 外发渠道）；关掉后配额类连站内也不记 |

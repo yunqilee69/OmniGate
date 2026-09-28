@@ -8,12 +8,11 @@ import (
 	"strings"
 )
 
-// Provider 大模型提供商。
+// Provider 大模型提供商。上游协议由各 Model 自己声明（model.protocol），提供商级别不再持有。
 type Provider struct {
 	ID        int64  `json:"id" gorm:"primaryKey;autoIncrement"`
 	Name      string `json:"name" gorm:"size:191;not null;uniqueIndex"`
 	BaseURL   string `json:"base_url" gorm:"column:base_url;size:512;not null"`
-	Protocol  string `json:"protocol" gorm:"size:32;not null;default:openai"`
 	ProxyURL  string `json:"proxy_url" gorm:"column:proxy_url;size:512;not null;default:''"`
 	TimeoutMs int    `json:"timeout_ms" gorm:"not null;default:120000"`
 	Remark    string `json:"remark" gorm:"size:1024;not null;default:''"`
@@ -91,18 +90,12 @@ func ParseHeaderProfile(raw string) (map[string]string, error) {
 // ApiKey 密钥：直接归属某提供商，由模型通过 ModelKey 多对多绑定。KeyValue 带 json:"-"，
 // 任何意外的 json 序列化都不会泄露密钥值。
 type ApiKey struct {
-	ID             int64  `json:"id" gorm:"primaryKey;autoIncrement"`
-	ProviderID     int64  `json:"provider_id" gorm:"not null;index"`
-	KeyValue       string `json:"-" gorm:"column:key_value;size:512;not null"`
-	Name           string `json:"name" gorm:"size:191;not null;default:''"`
-	Status         string `json:"status" gorm:"size:32;not null;default:active"` // 保留字段；密钥级状态机已退役，恒 active
-	CooldownUntil  int64  `json:"cooldown_until" gorm:"not null;default:0"`
-	RateLimitCount int    `json:"rate_limited_count" gorm:"column:rate_limited_count;not null;default:0"`
-	DisableReason  string `json:"disable_reason" gorm:"size:512;not null;default:''"`
-	LastUsedAt     int64  `json:"last_used_at" gorm:"not null;default:0"`
-	LastError      string `json:"last_error" gorm:"size:512;not null;default:''"`
-	CreatedAt      int64  `json:"created_at" gorm:"autoCreateTime"`
-	UpdatedAt      int64  `json:"updated_at" gorm:"autoUpdateTime"`
+	ID         int64  `json:"id" gorm:"primaryKey;autoIncrement"`
+	ProviderID int64  `json:"provider_id" gorm:"not null;index"`
+	KeyValue   string `json:"-" gorm:"column:key_value;size:512;not null"`
+	Name       string `json:"name" gorm:"size:191;not null;default:''"`
+	CreatedAt  int64  `json:"created_at" gorm:"autoCreateTime"`
+	UpdatedAt  int64  `json:"updated_at" gorm:"autoUpdateTime"`
 }
 
 // Model 真实模型。禁用/熔断状态机已退役，粒度下沉为模型×密钥组合（ModelKeyBan）。
@@ -123,12 +116,6 @@ type Model struct {
 	PerCallPrice  float64 `json:"per_call_price" gorm:"not null;default:0"`             // 每次调用价格（billing_mode=per_call）
 	BillingMode   string  `json:"billing_mode" gorm:"size:16;not null;default:'token'"` // token=按量 | per_call=按次
 	PriceCurrency string  `json:"price_currency" gorm:"size:8;not null;default:'USD'"`  // 价格币种：仅 USD
-	// （保留字段，熔断状态机已退役，不再被写入/读取——禁用粒度见 ModelKeyBan）
-	Status        string `json:"status" gorm:"size:32;not null;default:active"`
-	FailCount     int    `json:"fail_count" gorm:"not null;default:0"`
-	CooldownUntil int64  `json:"cooldown_until" gorm:"not null;default:0"`
-	DisableReason string `json:"disable_reason" gorm:"size:512;not null;default:''"`
-	LastError     string `json:"last_error" gorm:"size:512;not null;default:''"`
 	// NotifiedStatus 已就哪个健康态通知过：'' = 未处于已通知的异常态，'disabled' = 已就
 	// 「全部密钥被禁用」通知过。派生健康态由 store.ModelHealth 实时算出，本列只抑制重复通知；
 	// 通知行可被用户删除，所以状态必须放这里而不是通知表。
@@ -201,7 +188,7 @@ type MCPBackend struct {
 
 // RouteMcpTarget 路由 ↔ MCPBackend 多对多关联。
 // ExposedToolsJSON 为该后端在本路由上对外暴露的工具名 JSON 数组：
-// 空字符串 = 暴露该后端全部工具（兼容旧数据）；"[]" = 一个都不暴露；["a","b"] = 白名单。
+// 空字符串 = 暴露该后端全部工具；"[]" = 一个都不暴露；["a","b"] = 白名单。
 type RouteMcpTarget struct {
 	ID               int64  `json:"id" gorm:"primaryKey;autoIncrement"`
 	RouteID          int64  `json:"route_id" gorm:"not null;index:idx_rmt_route;uniqueIndex:idx_rmt_route_mcp"`
