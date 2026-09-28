@@ -1,0 +1,336 @@
+package api
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/cloudomni/omnigate/internal/store"
+)
+
+// 门户（终端用户只读面）：用虚拟密钥原文鉴权（VKAuthMiddleware 挂在 /portal/api 上），
+// 每个处理器只读、且严格限定在鉴权得到的密钥自身范围内。没有任何写入口。
+//
+// 与代理面 /v1 的关键差别：这里不挂限流与配额中间件——被限流或超额时用户仍应能查看
+// 自己的用量与配额，否则门户在最需要它的时候打不开。
+
+// allowedRouteScope 解析密钥的路由白名单，口径与 store.CheckVKRouteAccess 完全一致：
+// 空串 / "[]" / 解析后空数组 = 不限（restricted=false），此时逻辑路由与 provider/model
+// 直达都可用；受限时只允许集合内的逻辑路由。直达访问在路由解析里是合成 Route.ID=0
+// （internal/router/router.go），0 不在白名单里，所以受限密钥调直达必被拒——门户据此
+// 不再列出直达模型，避免显示实际调不通的条目。
+func allowedRouteScope(vk *store.VirtualKey) (allowed map[int64]bool, restricted bool, err error) {
+	if vk.AllowedRoutes == "" || vk.AllowedRoutes == "[]" {
+		return nil, false, nil
+	}
+	var ids []int64
+	if err := json.Unmarshal([]byte(vk.AllowedRoutes), &ids); err != nil {
+		return nil, false, fmt.Errorf("invalid allowed_routes: %w", err)
+	}
+	if len(ids) == 0 {
+		return nil, false, nil
+	}
+	allowed = make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		allowed[id] = true
+	}
+	return allowed, true, nil
+}
+
+// portalVK 取出鉴权中间件注入的密钥。缺失属编程错误（门户路由必挂 VKAuthMiddleware）。
+func portalVK(w http.ResponseWriter, r *http.Request) (*store.VirtualKey, bool) {
+	vk, ok := GetVKFromContext(r.Context())
+	if !ok {
+		writeErr(w, http.StatusInternalServerError, "internal_error", "virtual key not found in context")
+		return nil, false
+	}
+	return vk, true
+}
+
+// portalMe 当前密钥的自身信息（只读）。回读数据库而非用鉴权时的快照，用量才是最新的。
+func (s *Server) portalMe(w http.ResponseWriter, r *http.Request) {
+	vk, ok := portalVK(w, r)
+	if !ok {
+		return
+	}
+	fresh, err := s.store.GetVirtualKey(vk.ID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "not_found", "virtual key not found")
+		return
+	}
+	// includeFullKey=false：密钥值脱敏。使用者本就持有原文，无需从门户再取一次。
+	writeJSON(w, http.StatusOK, s.vkHandler.toVKResponse(fresh, false))
+}
+
+// portalTargetResp 路由背后的物理模型（含价格）。
+type portalTargetResp struct {
+	ModelName     string  `json:"model_name"`
+	ProviderName  string  `json:"provider_name"`
+	Weight        int     `json:"weight"`
+	Type          string  `json:"type"`
+	BillingMode   string  `json:"billing_mode"`
+	InputPrice    float64 `json:"input_price"`
+	CachedPrice   float64 `json:"cached_price"`
+	OutputPrice   float64 `json:"output_price"`
+	PerCallPrice  float64 `json:"per_call_price"`
+	PriceCurrency string  `json:"price_currency"`
+}
+
+// portalRouteResp 可调用的逻辑路由。
+type portalRouteResp struct {
+	ID                int64              `json:"id"`
+	Name              string             `json:"name"`
+	Endpoint          string             `json:"endpoint"`
+	Remark            string             `json:"remark"`
+	FallbackModelName string             `json:"fallback_model_name,omitempty"`
+	Targets           []portalTargetResp `json:"targets"`
+	// McpTools 仅 endpoint=mcp 的路由有值：对外暴露的工具名；ExposedAll 表示未配置白名单
+	// （暴露该后端全部工具）。不含后端地址等内部信息。
+	McpTools   []string `json:"mcp_tools,omitempty"`
+	ExposedAll bool     `json:"exposed_all,omitempty"`
+}
+
+// portalDirectResp provider/model 直达模型（仅不限路由的密钥可用）。
+type portalDirectResp struct {
+	ID            string  `json:"id"` // provider/model，直接作为请求的 model 字段
+	ProviderName  string  `json:"provider_name"`
+	ModelName     string  `json:"model_name"`
+	Type          string  `json:"type"`
+	BillingMode   string  `json:"billing_mode"`
+	InputPrice    float64 `json:"input_price"`
+	CachedPrice   float64 `json:"cached_price"`
+	OutputPrice   float64 `json:"output_price"`
+	PerCallPrice  float64 `json:"per_call_price"`
+	PriceCurrency string  `json:"price_currency"`
+}
+
+// portalModels 该密钥实际可调用的模型与路由（只读）。字段刻意收窄：
+// 不返回 body_override / api_path / 上游密钥等内部配置。
+func (s *Server) portalModels(w http.ResponseWriter, r *http.Request) {
+	vk, ok := portalVK(w, r)
+	if !ok {
+		return
+	}
+	scope, restricted, err := allowedRouteScope(vk)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+
+	var routes []store.Route
+	if err := s.store.DB.Preload("Targets").Preload("McpTargets").Order("id").Find(&routes).Error; err != nil {
+		writeErr(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	var models []store.Model
+	if err := s.store.DB.Find(&models).Error; err != nil {
+		writeErr(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	var providers []store.Provider
+	if err := s.store.DB.Find(&providers).Error; err != nil {
+		writeErr(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	providerName := make(map[int64]string, len(providers))
+	for _, p := range providers {
+		providerName[p.ID] = p.Name
+	}
+	modelByID := make(map[int64]store.Model, len(models))
+	for _, m := range models {
+		modelByID[m.ID] = m
+	}
+
+	result := make([]portalRouteResp, 0, len(routes))
+	for _, rt := range routes {
+		if restricted && !scope[rt.ID] {
+			continue
+		}
+		out := portalRouteResp{ID: rt.ID, Name: rt.Name, Endpoint: rt.Endpoint, Remark: rt.Remark}
+		if rt.FallbackModelID > 0 {
+			if m, ok := modelByID[rt.FallbackModelID]; ok {
+				out.FallbackModelName = m.Name
+			}
+		}
+		for _, t := range rt.Targets {
+			m, ok := modelByID[t.ModelID]
+			if !ok {
+				continue
+			}
+			out.Targets = append(out.Targets, portalTargetResp{
+				ModelName:     m.Name,
+				ProviderName:  providerName[m.ProviderID],
+				Weight:        t.Weight,
+				Type:          m.Type,
+				BillingMode:   m.BillingMode,
+				InputPrice:    m.InputPrice,
+				CachedPrice:   m.CachedPrice,
+				OutputPrice:   m.OutputPrice,
+				PerCallPrice:  m.PerCallPrice,
+				PriceCurrency: m.PriceCurrency,
+			})
+		}
+		for _, mt := range rt.McpTargets {
+			all, names := store.ParseExposedTools(mt.ExposedToolsJSON)
+			if all {
+				out.ExposedAll = true
+			}
+			out.McpTools = append(out.McpTools, names...)
+		}
+		if out.Targets == nil {
+			out.Targets = []portalTargetResp{}
+		}
+		result = append(result, out)
+	}
+
+	// 直达模型只对不限路由的密钥可用（见 allowedRouteScope 注释），因此受限时不列出。
+	direct := make([]portalDirectResp, 0, len(models))
+	if !restricted {
+		for _, m := range models {
+			direct = append(direct, portalDirectResp{
+				ID:            providerName[m.ProviderID] + "/" + m.Name,
+				ProviderName:  providerName[m.ProviderID],
+				ModelName:     m.Name,
+				Type:          m.Type,
+				BillingMode:   m.BillingMode,
+				InputPrice:    m.InputPrice,
+				CachedPrice:   m.CachedPrice,
+				OutputPrice:   m.OutputPrice,
+				PerCallPrice:  m.PerCallPrice,
+				PriceCurrency: m.PriceCurrency,
+			})
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"routes":     result,
+		"direct":     direct,
+		"restricted": restricted,
+	})
+}
+
+// portalSafeDims 门户允许的分组维度。刻意不含 key（会暴露上游密钥身份）与 virtual_key
+// （门户只可能看到自己一个密钥，分组无意义）。
+var portalSafeDims = map[string]bool{"model": true, "route": true, "provider": true, "status": true}
+
+// portalStatsOverview 该密钥的用量总览。
+func (s *Server) portalStatsOverview(w http.ResponseWriter, r *http.Request) {
+	vk, ok := portalVK(w, r)
+	if !ok {
+		return
+	}
+	from, to := parseTimeRange(r)
+	s.writeStatsOverview(w, from, to, statsFilter{vkID: vk.ID})
+}
+
+// portalStatsTimeseries 该密钥的分桶趋势。
+func (s *Server) portalStatsTimeseries(w http.ResponseWriter, r *http.Request) {
+	vk, ok := portalVK(w, r)
+	if !ok {
+		return
+	}
+	bucket := int64(3600)
+	if v := r.URL.Query().Get("bucket"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			bucket = int64(d.Seconds())
+		}
+	}
+	from, to := parseTimeRange(r)
+	s.writeStatsTimeseries(w, bucket, from, to, statsFilter{vkID: vk.ID})
+}
+
+// portalStatsBreakdown 该密钥的维度分布。
+func (s *Server) portalStatsBreakdown(w http.ResponseWriter, r *http.Request) {
+	vk, ok := portalVK(w, r)
+	if !ok {
+		return
+	}
+	dim := r.URL.Query().Get("dim")
+	if !portalSafeDims[dim] {
+		writeErr(w, http.StatusBadRequest, "bad_request", "dim must be one of model|route|provider|status")
+		return
+	}
+	from, to := parseTimeRange(r)
+	s.writeStatsBreakdown(w, dim, from, to, statsFilter{vkID: vk.ID})
+}
+
+// portalLogItem 门户日志投影：只给该密钥自己请求的元数据与用量，不含上游密钥身份
+// （key_id / key_name / key_value_masked）与 vk_name。error_body 保留——调用方在失败
+// 响应里本来就能直接看到上游报错。
+type portalLogItem struct {
+	ID               int64   `json:"id"`
+	CreatedAt        int64   `json:"created_at"`
+	Status           string  `json:"status"`
+	Endpoint         string  `json:"endpoint"`
+	Route            string  `json:"route"`
+	Provider         string  `json:"provider"`
+	Model            string  `json:"model"`
+	RequestID        string  `json:"request_id"`
+	ErrorCode        string  `json:"error_code"`
+	IsStream         bool    `json:"is_stream"`
+	IsFallback       bool    `json:"is_fallback"`
+	Retries          int     `json:"retries"`
+	PromptTokens     int     `json:"prompt_tokens"`
+	CompletionTokens int     `json:"completion_tokens"`
+	CachedTokens     int     `json:"cached_tokens"`
+	TTFTMs           int64   `json:"ttft_ms"`
+	TotalMs          int64   `json:"total_ms"`
+	Tps              float64 `json:"tps"`
+	Cost             float64 `json:"cost"`
+	ErrorBody        string  `json:"error_body,omitempty"`
+}
+
+// portalLogs 该密钥自己的请求日志（只读）。vk_id 由鉴权上下文强制注入，不接受查询串覆盖。
+func (s *Server) portalLogs(w http.ResponseWriter, r *http.Request) {
+	vk, ok := portalVK(w, r)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	conds := []string{"r.vk_id = ?", "r.status <> 'pending'"}
+	args := []any{vk.ID}
+	if v := q.Get("status"); v != "" {
+		conds = append(conds, "r.status = ?")
+		args = append(args, v)
+	}
+	if v := q.Get("model"); v != "" {
+		conds = append(conds, "r.model = ?")
+		args = append(args, v)
+	}
+	from, to := parseTimeRange(r)
+	conds = append(conds, "r.created_at BETWEEN ? AND ?")
+	args = append(args, from, to)
+	where := strings.Join(conds, " AND ")
+
+	var total int64
+	if err := s.store.DB.Table("request_log r").Where(where, args...).Count(&total).Error; err != nil {
+		writeErr(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	page, size := 1, 50
+	if v, err := strconv.Atoi(q.Get("page")); err == nil && v > 0 {
+		page = v
+	}
+	if v, err := strconv.Atoi(q.Get("size")); err == nil && v > 0 && v <= 200 {
+		size = v
+	}
+	pageSize, offset := size, (page-1)*size
+
+	var rows []portalLogItem
+	if err := s.store.DB.Table("request_log r").
+		Select(`r.id, r.created_at, r.status, r.endpoint, r.route, r.provider, r.model,
+			r.request_id, r.error_code, r.is_stream, r.is_fallback, r.retries,
+			r.prompt_tokens, r.completion_tokens, r.cached_tokens, r.ttft_ms, r.total_ms, r.tps,
+			r.cost, r.error_body`).
+		Where(where, args...).Order("r.id DESC").Limit(pageSize).Offset(offset).Find(&rows).Error; err != nil {
+		writeErr(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	if rows == nil {
+		rows = []portalLogItem{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"total": total, "items": rows})
+}

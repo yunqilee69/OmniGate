@@ -1,0 +1,87 @@
+// 门户（只读面）的响应类型，与 internal/api/portal.go 的输出一一对应。
+
+export interface PortalKeyInfo {
+  id: number
+  key_value: string // 脱敏值（前 12 位 + ...）
+  name: string
+  status: string
+  rpm_limit: number
+  total_budget: number
+  used_usd: number
+  // 不限路由时后端返回 null（不是空数组）：null/[] 都表示不限制。
+  allowed_routes: string[] | null
+  total_requests: number
+  last_used_at: number
+  created_at: number
+  updated_at: number
+  warn_threshold_pct: number
+  effective_warn_pct: number
+  notified_level: number
+  alert_level: number
+}
+
+/** 计费信息：billing_mode=token 看三档每百万 token 单价，per_call 看每次调用价。 */
+export interface PortalPrice {
+  billing_mode: string
+  input_price: number
+  cached_price: number
+  output_price: number
+  per_call_price: number
+  price_currency: string
+}
+
+export interface PortalTarget extends PortalPrice {
+  model_name: string
+  provider_name: string
+  weight: number
+  type: string
+}
+
+export interface PortalRoute {
+  id: number
+  name: string
+  endpoint: string
+  remark: string
+  fallback_model_name?: string
+  targets: PortalTarget[]
+  mcp_tools?: string[]
+  exposed_all?: boolean
+}
+
+/** provider/model 直达模型，直接把 id 作为请求的 model 字段。 */
+export interface PortalDirect extends PortalPrice {
+  id: string
+  provider_name: string
+  model_name: string
+  type: string
+}
+
+export interface PortalModels {
+  routes: PortalRoute[]
+  direct: PortalDirect[]
+  /** true=密钥被限定在部分路由；此时直达模型不可用，direct 恒为空。 */
+  restricted: boolean
+}
+
+export interface PortalLog {
+  id: number
+  created_at: number
+  status: string
+  endpoint: string
+  route: string
+  provider: string
+  model: string
+  request_id: string
+  error_code: string
+  is_stream: boolean
+  is_fallback: boolean
+  retries: number
+  prompt_tokens: number
+  completion_tokens: number
+  cached_tokens: number
+  ttft_ms: number
+  total_ms: number
+  tps: number
+  cost: number
+  error_body?: string
+}

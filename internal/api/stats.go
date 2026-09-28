@@ -53,6 +53,9 @@ func rollupCoversRange(from, to int64) bool {
 
 type statsFilter struct {
 	route, model, provider, status string
+	// vkID > 0 时限定单个虚拟密钥，仅供门户面使用：由服务端从鉴权上下文注入，
+	// 绝不从查询串解析——否则终端用户可以拿别人的 vk_id 查用量。
+	vkID int64
 }
 
 func parseStatsFilter(r *http.Request) statsFilter {
@@ -66,6 +69,10 @@ func parseStatsFilter(r *http.Request) statsFilter {
 }
 
 func (f statsFilter) appendSQL(conds []string, args []any) ([]string, []any) {
+	if f.vkID > 0 {
+		conds = append(conds, "vk_id = ?")
+		args = append(args, f.vkID)
+	}
 	if f.route != "" {
 		conds = append(conds, "route = ?")
 		args = append(args, f.route)
@@ -170,10 +177,15 @@ func (s *Server) rollupHasData(dayFrom, dayTo int64) bool {
 
 func (s *Server) getStatsOverview(w http.ResponseWriter, r *http.Request) {
 	from, to := parseTimeRange(r)
-	dayFrom, dayTo := dayRange(from, to)
-	f := parseStatsFilter(r)
+	s.writeStatsOverview(w, from, to, parseStatsFilter(r))
+}
 
-	if rollupCoversRange(from, to) && s.rollupHasData(dayFrom, dayTo) {
+// writeStatsOverview 总览的取数与分发（管理面与门户共用）。f.vkID>0 时按密钥过滤，
+// 此时日聚合表不可用（request_log_daily 无 vk_id 列），强制走原始表。
+func (s *Server) writeStatsOverview(w http.ResponseWriter, from, to int64, f statsFilter) {
+	dayFrom, dayTo := dayRange(from, to)
+
+	if f.vkID == 0 && rollupCoversRange(from, to) && s.rollupHasData(dayFrom, dayTo) {
 		s.overviewFromRollup(w, dayFrom, dayTo, f)
 		return
 	}
@@ -359,17 +371,22 @@ var rollupUnsupported = map[string]bool{"key": true, "error_code": true, "virtua
 
 func (s *Server) getStatsBreakdown(w http.ResponseWriter, r *http.Request) {
 	dim := r.URL.Query().Get("dim")
-	col, ok := breakdownDims[dim]
-	if !ok {
+	if _, ok := breakdownDims[dim]; !ok {
 		writeErr(w, http.StatusBadRequest, "bad_request",
 			"dim must be one of route|model|provider|status|key|error_code|virtual_key")
 		return
 	}
 	from, to := parseTimeRange(r)
-	dayFrom, dayTo := dayRange(from, to)
-	f := parseStatsFilter(r)
+	s.writeStatsBreakdown(w, dim, from, to, parseStatsFilter(r))
+}
 
-	if !rollupUnsupported[dim] && rollupCoversRange(from, to) && s.rollupHasData(dayFrom, dayTo) {
+// writeStatsBreakdown 分组统计的取数与分发（管理面与门户共用）。dim 必须已校验存在。
+// f.vkID>0 时按密钥过滤并强制走原始表（同 writeStatsOverview）。
+func (s *Server) writeStatsBreakdown(w http.ResponseWriter, dim string, from, to int64, f statsFilter) {
+	col := breakdownDims[dim]
+	dayFrom, dayTo := dayRange(from, to)
+
+	if f.vkID == 0 && !rollupUnsupported[dim] && rollupCoversRange(from, to) && s.rollupHasData(dayFrom, dayTo) {
 		s.breakdownFromRollup(w, col, dayFrom, dayTo, f)
 		return
 	}
@@ -584,7 +601,11 @@ func (s *Server) getStatsTimeseries(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	from, to := parseTimeRange(r)
-	f := parseStatsFilter(r)
+	s.writeStatsTimeseries(w, bucket, from, to, parseStatsFilter(r))
+}
+
+// writeStatsTimeseries 分桶趋势的取数（管理面与门户共用）。始终读原始表，f.vkID>0 时按密钥过滤。
+func (s *Server) writeStatsTimeseries(w http.ResponseWriter, bucket, from, to int64, f statsFilter) {
 	where, filterArgs := f.where("created_at BETWEEN ? AND ?")
 	args := append([]any{bucket, bucket, from, to}, filterArgs...)
 	rows, err := s.store.DB.Raw(`SELECT (created_at / ?) * ? AS bucket,

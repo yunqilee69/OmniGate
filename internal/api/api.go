@@ -226,13 +226,34 @@ func (s *Server) Router() http.Handler {
 		})
 	})
 
-	// 三层第一级路由：/v1 模型代理、/api 管理 REST、/manage 管理台 SPA
+	// 门户（终端用户只读面）API：仅虚拟密钥鉴权。刻意不挂限流与配额中间件——
+	// 被限流或超额时用户仍应能查看自己的用量与配额，否则门户在最需要它的时候打不开。
+	// chi 静态段优先于通配符，本组先于下面的 /portal/* SPA 兜底命中。
+	r.Route("/portal/api", func(pr chi.Router) {
+		pr.Use(VKAuthMiddleware(s.store))
+		pr.Get("/me", s.portalMe)
+		pr.Get("/models", s.portalModels)
+		pr.Get("/stats/overview", s.portalStatsOverview)
+		pr.Get("/stats/timeseries", s.portalStatsTimeseries)
+		pr.Get("/stats/breakdown", s.portalStatsBreakdown)
+		pr.Get("/logs", s.portalLogs)
+		pr.NotFound(func(w http.ResponseWriter, r *http.Request) {
+			writeErr(w, http.StatusNotFound, "not_found", "endpoint not found")
+		})
+	})
+
+	// 四层第一级路由：/v1 模型代理、/api 管理 REST、/portal 只读门户、/manage 管理台 SPA
 	r.Get("/", func(w http.ResponseWriter, req *http.Request) {
 		http.Redirect(w, req, "/manage/", http.StatusFound)
 	})
 	ui := http.StripPrefix("/manage", webui.Handler())
 	r.Handle("/manage", ui)
 	r.Handle("/manage/*", ui)
+	// 门户复用同一份内嵌前端产物：index.html 里的资源是绝对路径 /manage/assets/...，
+	// 在 /portal 下同样能加载；前端按 location.pathname 决定渲染管理台还是门户。
+	portalUI := http.StripPrefix("/portal", webui.Handler())
+	r.Handle("/portal", portalUI)
+	r.Handle("/portal/*", portalUI)
 	r.NotFound(func(w http.ResponseWriter, _ *http.Request) {
 		writeErr(w, http.StatusNotFound, "not_found", "not found")
 	})

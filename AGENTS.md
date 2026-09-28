@@ -23,6 +23,7 @@
 **第一级 HTTP 路由**：
 - `/v1/*` — 模型调用
 - `/api/*` — 管理台前端请求后端
+- `/portal/*` — 虚拟密钥持有者的只读门户（`/portal/api/*` 用密钥鉴权；`/portal/*` 复用同一份内嵌前端）
 - `/manage/*` — 管理台页面（`GET /` 302 到 `/manage/`）
 
 **三级路由**：
@@ -42,6 +43,7 @@
 | **Notify** | `internal/notify/` | 软配额告警 + 站内通知中心：Webhook/IM 报文适配（飞书/钉钉/企业微信/Slack）、周期扫描（配额档位 + 模型健康）、站内通知渲染 |
 | **Update** | `internal/update/` | 版本自检与自更新：查询 GitHub 最新 Release（API + 302 双通道）、semver 比较、下载归档校验 sha256 后原地替换可执行文件（npm 安装则走 npm 全局升级）、后台模式重启助手 |
 | **API** | `internal/api/` | 管理 REST（实体 CRUD、统计聚合、健康检查、版本与更新）、鉴权中间件 |
+| **Portal** | `internal/api/portal.go` + `web/src/portal/` | 虚拟密钥只读门户：密钥自身信息、可调用模型/路由（含价格）、按密钥限定的用量统计与请求日志 |
 
 ### 数据流
 
@@ -74,7 +76,8 @@ internal/
   └── webui/           # go:embed 封装 React 构建产物
 web/                   # React 18 + Ant Design 5 + ECharts 前端
   ├── src/
-  │   ├── pages/       # Dashboard、Stats、Routes、Models、Keys、Logs、Settings
+  │   ├── pages/       # 管理台：Dashboard、Stats、Routes、Models、Keys、Logs、Settings
+  │   ├── portal/      # 只读门户：PortalApp 外壳 + Login/Dashboard/Models/KeyInfo/Logs
   │   ├── components/  # StatusTag、Chart、ModelTestModal、NotifyChannelsPanel、NotificationBell、UpdateChecker
   │   └── utils/       # format.ts（数字、费用、计数）
   └── vite.config.ts   # 构建到 internal/webui/dist/，代理 /api、/v1 到 :27777
@@ -273,6 +276,10 @@ go vet ./...
 - `internal/update/apply.go` – 一键更新：下载归档 → 校验 sha256 → `rename` 原子替换（旧版留 `.bak`）、npm 全局升级、重启助手
 - `internal/api/update.go` – `GET /api/version`、`POST /api/update/apply`
 - `web/src/components/UpdateChecker.tsx` – 顶栏版本区（当前版本 + 新版本红点）+ 版本弹窗
+- `internal/api/portal.go` – 门户只读 REST（`/portal/api/*`：`me`、`models`、`stats/*`、`logs`），全部按鉴权密钥的范围取数
+- `web/src/main.tsx` – 按 `location.pathname` 分流：`/portal*` 渲染门户，其余渲染管理台（同一份构建产物）
+- `web/src/portal/portalApi.ts` – 门户专用 fetch 包装（密钥存 `localStorage['portal_key']`，401/403 回登录页）
+- `web/src/portal/PortalApp.tsx` – 门户外壳：门禁探测、顶部导航、`/login` 独立渲染
 
 ### 构建与发布
 
@@ -477,6 +484,16 @@ go test -race ./...
 
 查询结果在服务端缓存（成功 1 小时、失败 5 分钟），因为未认证的 GitHub API 只有 60 次/小时；GitHub API 与 `github.com/releases/latest` 的 302 是两条独立通道，API 被限流时靠后者拿 tag（拿不到说明）。默认会自动查询，受 `update.auto_check` 约束（本工具唯一默认开启的出站"打卡"请求）；管理台的「重新检查」按钮用 `?force=1`，不受该开关限制。归档下载沿用 npm postinstall 的双源策略（GitHub ↔ `cdn.yunke.icu` R2，`OMNIGATE_USE_CDN=1` / `OMNIGATE_GH_PROXY` 可控），checksums 始终以官方源为准。
 
+### 密钥门户（只读）
+
+管理员在管理台新建虚拟密钥后把密钥交给使用者，使用者访问 `/portal` 用它登录，只能查看：该密钥的用量仪表盘、可调用的模型与路由（含价格）、密钥自身信息、该密钥自己的请求日志。全站无任何写入口。前端与管理台共用同一份构建产物，`web/src/main.tsx` 按 `location.pathname` 分流（`/portal*` → `PortalApp`，其余 → 管理台）。
+
+三条容易踩的设计约束：
+
+- **门户只挂 `VKAuthMiddleware`，不挂限流与配额中间件**。用密钥原文直接作 Bearer（`localStorage['portal_key']`），不新增会话存储；`/v1` 上的 `VKRateLimitMiddleware`/`VKBudgetMiddleware` 刻意不加，否则被限流或超额时用户连自己的用量和配额都看不到——门户恰恰要在那时能打开。同理，`TestPortalNotBlockedByBudgetOrRateLimit` 锁定该性质，而超额密钥在 `/v1` 上仍是 402。
+- **按密钥的统计必须走原始 `request_log` 表**。预聚合表 `request_log_daily` 没有 `vk_id` 列，所以 `statsFilter.vkID>0` 时 `writeStatsOverview`/`writeStatsBreakdown` 强制跳过 rollup；`vkID` 只由服务端从鉴权上下文注入，绝不从查询串解析（否则可拿别人的 `vk_id` 查用量，`TestPortalStatsScopedToVK` 锁定）。
+- **门户日志与模型列表刻意收窄投影**。日志不返回上游密钥身份（`key_id`/`key_name`/`key_value_masked`）与 `vk_name`，但保留 `error_body`（调用方在失败响应里本来就看得到上游报错）；`breakdown` 维度白名单排除了 `key`（会暴露上游密钥身份）。模型列表按 `allowed_routes` 真实生效口径过滤：受限密钥不列 `provider/model` 直达 id，因为直达在路由解析里是合成 `Route.ID=0`，受限必被 403，列出来就是骗人。
+
 ---
 
 ## 快速参考
@@ -491,6 +508,7 @@ go test -race ./...
 | 熔断器 | `internal/breaker/breaker.go` |
 | 数据库模型 | `internal/store/models.go` |
 | 管理 API | `internal/api/api.go` |
+| 门户 API | `internal/api/portal.go` |
 | 前端入口 | `web/src/main.tsx` |
 
 ### 常用命令

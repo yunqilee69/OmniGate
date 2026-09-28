@@ -96,6 +96,12 @@ export default function VirtualKeys() {
               >
                 {created.key_value}
               </Typography.Paragraph>
+              <p style={{ marginTop: 16, marginBottom: 4 }}>
+                密钥持有者可从只读门户查看自己的用量、可用模型与请求日志：
+              </p>
+              <Typography.Paragraph copyable code style={{ background: '#f5f5f5', padding: 8 }}>
+                {`${window.location.origin}/portal`}
+              </Typography.Paragraph>
             </div>
           ),
         })
