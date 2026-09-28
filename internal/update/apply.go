@@ -83,7 +83,7 @@ func (c *Checker) Apply(ctx context.Context) (*ApplyResult, error) {
 	switch {
 	case c.opts.Background && c.opts.Shutdown != nil && len(c.opts.StartArgs) > 0:
 		if err := c.spawnRestart(); err != nil {
-			res.Message += fmt.Sprintf("。自动重启失败（%v），请手动执行：omnigate stop && omnigate start", err)
+			res.Message += fmt.Sprintf("。自动重启失败（%v），请手动执行：omnigate restart", err)
 		} else {
 			c.afterApply = restartDaemon
 			res.Restarting = true

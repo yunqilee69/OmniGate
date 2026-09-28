@@ -124,6 +124,9 @@ func main() {
 		case "stop":
 			stopCommand()
 			return
+		case "restart":
+			restartCommand()
+			return
 		case "status":
 			statusCommand()
 			return
@@ -155,6 +158,7 @@ func printHelp() {
 	fmt.Println("可用命令:")
 	fmt.Println("  start        启动服务（默认后台模式）")
 	fmt.Println("  stop         停止运行中的服务")
+	fmt.Println("  restart      重启服务（先停止再用相同参数启动）")
 	fmt.Println("  status       查看服务状态")
 	fmt.Println("  update       检查并更新到最新版本")
 	fmt.Println("  autostart    安装/卸载/查看开机自启 (install | uninstall | status)")
@@ -174,6 +178,7 @@ func printHelp() {
 	fmt.Println()
 	fmt.Println("stop/status 命令标志:")
 	fmt.Println("  --db <path>         目标实例的数据库路径 (PID 文件与其同目录)")
+	fmt.Println("restart 标志: --db --config --log --host --port --foreground（其余同 start）")
 	fmt.Println("autostart 标志: --db --config --log --host --port (选择目标实例)")
 	fmt.Println()
 	fmt.Println("示例:")
@@ -181,6 +186,7 @@ func printHelp() {
 	fmt.Println("  omnigate start        # 后台启动服务")
 	fmt.Println("  omnigate start --foreground  # 前台启动服务")
 	fmt.Println("  omnigate stop         # 停止服务")
+	fmt.Println("  omnigate restart      # 重启服务")
 	fmt.Println("  omnigate status       # 查看状态")
 }
 
@@ -195,6 +201,13 @@ func pidFilePath(dbPath string) string {
 }
 
 func writePidFile(pid int, dbPath string) error {
+	// db 目录可能尚不存在（--db 指向新目录，或进程在 store.Open 建目录之前写 PID），
+	// 不先建目录会静默失败：服务照常起来，但 stop/restart 找不到 PID 文件。
+	if dir := filepath.Dir(pidFilePath(dbPath)); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+	}
 	return os.WriteFile(pidFilePath(dbPath), []byte(strconv.Itoa(pid)), 0o644)
 }
 
@@ -277,6 +290,92 @@ func stopCommand() {
 	}
 	fmt.Printf("✗ 进程 %d 在 5s 内未退出\n", pid)
 	os.Exit(1)
+}
+
+// flagValue 从原样转发的参数里扫描 --name value / --name=value 两种写法。
+// restart 只用它取 --db/--config 定位目标实例：其余参数要一字不改地交给 start，
+// 所以不能拿 flag 包解析（未知标志会直接报错退出），只能手工扫。
+func flagValue(args []string, name string) (string, bool) {
+	flagName := "--" + name
+	prefix := flagName + "="
+	for i, a := range args {
+		switch {
+		case a == flagName && i+1 < len(args):
+			return args[i+1], true
+		case strings.HasPrefix(a, prefix):
+			return strings.TrimPrefix(a, prefix), true
+		}
+	}
+	return "", false
+}
+
+// resolveInstanceDB 按 start 的解析顺序定位目标实例的数据库：--db > config.yaml
+// database.path > 默认路径。restart 必须跟着 config.yaml 走（stop/status 只用 --db），
+// 否则「db 路径写在 config.yaml 里」的实例会因找不到 PID 文件而漏停，新进程反而
+// 在 start 的检查里报「服务已在运行」。
+func resolveInstanceDB(args []string) string {
+	cfgPath := filepath.Join(appHomeDir(), "config.yaml")
+	if v, ok := flagValue(args, "config"); ok {
+		cfgPath = expandHome(v)
+	}
+	if v, ok := flagValue(args, "db"); ok {
+		return expandHome(v)
+	}
+	// LoadBootstrapExisting：只探测不落盘。配置文件真的不存在时 start 会自己生成，
+	// 重启不该顺手在用户目录里写一份 config.yaml。
+	if boot, err := config.LoadBootstrapExisting(cfgPath); err == nil && boot.Database.Path != "" {
+		return expandHome(boot.Database.Path)
+	}
+	return filepath.Join(appHomeDir(), "omnigate.db")
+}
+
+// restartCommand 一键关闭并重新启动：先优雅终止目标实例（若在运行），再以相同参数拉起新实例。
+//
+// 重启不自己轮询端口释放，而是把旧 PID 交给 start 的 --wait-pid 助手——那条路径正是自更新
+// 重启在走的：等旧进程退出、再多等 300ms 确保端口真正释放。否则 stop 刚返回就 start，
+// 新进程会撞上 bind: address already in use。
+func restartCommand() {
+	// 参数整体转发给 start（含 --foreground/--host/--port 等），故只从中挑出定位实例所需的两个。
+	args := os.Args[2:]
+	dbPath := resolveInstanceDB(args)
+
+	oldPID := 0
+	if pid, err := readPidFile(dbPath); err == nil {
+		if isProcessRunning(pid) {
+			fmt.Printf("正在停止服务 (PID: %d)...\n", pid)
+			// 进程可能恰好在检查与发信号之间自己退出（重启撞上正常关停），这时信号返回
+			// ESRCH，但目标已达成，不该判失败。
+			if err := terminateProcess(pid); err != nil && isProcessRunning(pid) {
+				fmt.Fprintf(os.Stderr, "✗ 停止进程失败: %v\n", err)
+				os.Exit(1)
+			}
+			oldPID = pid
+		} else {
+			// PID 文件残留但进程早已不在，清掉再启动，免得 start 的检查读到一个死 PID
+			removePidFile(dbPath)
+		}
+	} else {
+		fmt.Println("服务未运行，直接启动")
+	}
+
+	startArgs := append([]string{"start"}, args...)
+	if oldPID > 0 {
+		startArgs = append(startArgs, "--wait-pid", strconv.Itoa(oldPID))
+	}
+
+	// 标准输出接回当前终端：后台模式下 start 父进程打印启动横幅后即退出（此时已重新后台化），
+	// --foreground 则与 start 一样常驻等待。两种情况都等子进程结束，顺带回收它。
+	cmd := exec.Command(os.Args[0], startArgs...)
+	cmd.Stdin = nil
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "✗ 启动服务失败: %v\n", err)
+		os.Exit(1)
+	}
+	if err := cmd.Wait(); err != nil {
+		os.Exit(1)
+	}
 }
 
 // waitForExit 轮询等待指定进程退出，供自更新重启助手使用：旧进程必须先释放端口。
@@ -395,7 +494,7 @@ func updateCommand() {
 	}
 
 	fmt.Printf("✓ %s\n", res.Message)
-	fmt.Println("  重启服务以生效: omnigate stop && omnigate start")
+	fmt.Println("  重启服务以生效: omnigate restart")
 }
 
 func printVersionInfo(info update.Info) {

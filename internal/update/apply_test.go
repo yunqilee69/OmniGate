@@ -85,7 +85,10 @@ func newReleaseServer(t *testing.T, r *releaseServer) *httptest.Server {
 			default:
 				line = hex.EncodeToString(realSum[:]) + "  " + asset
 			}
-			fmt.Fprintf(w, "%s\n%s  omnigate-%s-darwin-arm64.tar.gz\n", line, strings.Repeat("a", 64), normVersion(r.tag))
+			// 第二行是干扰项，验解析按文件名取条目而不是取第一行/最后一行。它用的是
+			// 发布矩阵之外的平台：写成 darwin-arm64 的话，在 darwin/arm64 上跑测试时
+			// 干扰项自己就变成了目标条目，noEntry 场景会退化成「哈希不符」。
+			fmt.Fprintf(w, "%s\n%s  omnigate-%s-freebsd-riscv64.tar.gz\n", line, strings.Repeat("a", 64), normVersion(r.tag))
 		default:
 			http.NotFound(w, req)
 		}
