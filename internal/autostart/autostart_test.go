@@ -115,3 +115,55 @@ func TestNewCommandAbsolutizesPaths(t *testing.T) {
 		t.Errorf("空日志路径不应嵌入 --log: %v", c.Argv)
 	}
 }
+
+// 远程数据库的实例名与本地文件实例必须区分开，且与工作目录无关——锚是
+// driver://host:port/db，不含 cwd。换目录运行若算出另一个实例名，就会认不出已注册的自启项。
+func TestInstanceNameRemoteAnchorIsCwdIndependent(t *testing.T) {
+	remote := "mysql://10.0.0.9:3306/gateway"
+	name := InstanceName(remote)
+	if !strings.HasPrefix(name, "omnigate-") {
+		t.Fatalf("remote anchor name = %q", name)
+	}
+	// 与任何本地文件路径都不同名（除非哈希碰撞，可忽略）。
+	if name == InstanceName(remote+".db") {
+		t.Fatal("remote anchor must not collide with a local path instance name")
+	}
+	if name != InstanceName(remote) {
+		t.Fatal("InstanceName not stable for remote anchor")
+	}
+}
+
+// 连接串绝不能进自启注册（unit/plist/注册表都是明文）：远程库只嵌 --config，
+// 且必须真的给了 config——否则开机进程拿不到 DSN，起不来或打开另一个库。
+func TestNewCommandRemoteDSN(t *testing.T) {
+	c, err := NewCommand(Params{
+		Exe:     "/usr/local/bin/omnigate",
+		Anchor:  "mysql://10.0.0.9:3306/gateway",
+		DBPath:  "",
+		DSN:     "omni:secret@tcp(10.0.0.9:3306)/gateway",
+		CfgPath: "/etc/omnigate/config.yaml",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(c.Argv, " ")
+	if strings.Contains(joined, "secret") || strings.Contains(joined, "--db-driver") || strings.Contains(joined, "--db-dsn") {
+		t.Fatalf("argv must not carry the DSN: %v", c.Argv)
+	}
+	if !strings.Contains(joined, "--config "+absPath("/etc/omnigate/config.yaml")) {
+		t.Fatalf("remote instance must embed --config: %v", c.Argv)
+	}
+	if strings.Contains(joined, "--db") {
+		t.Fatalf("remote instance must not embed --db: %v", c.Argv)
+	}
+
+	// 远程库但没给 config：拒绝注册，说明原因。
+	_, err = NewCommand(Params{
+		Exe:    "/usr/local/bin/omnigate",
+		Anchor: "mysql://10.0.0.9:3306/gateway",
+		DSN:    "omni:secret@tcp(10.0.0.9:3306)/gateway",
+	})
+	if err == nil {
+		t.Fatal("remote DSN without config must be rejected")
+	}
+}

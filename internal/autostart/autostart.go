@@ -38,24 +38,39 @@ type Command struct {
 // 真实生效路径），本包一律转成绝对路径再写入——systemd/launchd/Windows Run 的启动工作
 // 目录各不相同（$HOME / / / System32），相对路径会在开机时解析到别处，打开另一个数据库。
 type Params struct {
-	Exe     string // 可执行文件；空则取 os.Executable()
-	DBPath  string // 数据文件路径，决定实例名与 PID 文件位置
+	Exe string // 可执行文件；空则取 os.Executable()
+	// Anchor 数据库目标的实例标识（见 store.Anchor）：SQLite 为数据库文件绝对路径，
+	// 远程库为不含凭据的 driver://地址。决定实例名；为空时退化为按 DBPath 推导。
+	Anchor string
+	// DBPath 仅 SQLite 用：作为 --db 写入注册，让开机进程打开同一个数据库文件。
+	DBPath string
+	// DSN 非空表示目标是远程数据库。连接串**不会**写进注册（见 NewCommand），
+	// 只用来把实例名与本地文件实例区分开。
+	DSN     string
 	CfgPath string // 启动层配置文件
 	LogPath string // 日志文件（仅接受真实文件路径，stdout/stderr/off 等流语义请留空）
 	Host    string // 仅在显式覆盖 config.yaml 时非空
 	Port    int    // 仅在显式覆盖 config.yaml 时非零
 }
 
-// InstanceName 实例名：默认 db → "omnigate"；自定义 → "omnigate-" + sha256(db 绝对路径) 前 8 位十六进制。
-func InstanceName(dbPath string) string {
-	abs := absPath(dbPath)
-	if def := defaultDBPath(); def != "" && abs == def {
+// InstanceName 实例名：默认数据库 → "omnigate"；其他目标 → "omnigate-" + sha256(标识) 前 8 位十六进制。
+//
+// 标识即「一个数据库 = 一个实例」（见 store.Anchor）。文件路径先绝对化再哈希：同一份
+// config.yaml 在不同工作目录下起出来的进程必须是同一个实例名。远程库的标识形如
+// driver://host:port/db，本来就与工作目录无关，绝不能再拼上 cwd，否则换个目录运行
+// 就会算出另一个实例名、认不出已注册的自启项。
+func InstanceName(anchor string) string {
+	key := anchor
+	if key != "" && !strings.Contains(key, "://") {
+		key = absPath(key)
+	}
+	if key == "" || key == defaultAnchor() {
 		return defaultInstance
 	}
-	return defaultInstance + "-" + hashSuffix(abs)
+	return defaultInstance + "-" + hashSuffix(key)
 }
 
-func defaultDBPath() string {
+func defaultAnchor() string {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return ""
@@ -74,9 +89,10 @@ func absPath(p string) string {
 	return filepath.Clean(abs)
 }
 
-// hashSuffix db 非默认时的哈希后缀（前 8 位十六进制），InstanceName 与 Windows 值名共用。
-func hashSuffix(dbPath string) string {
-	sum := sha256.Sum256([]byte(absPath(dbPath)))
+// hashSuffix 非默认目标的哈希后缀（前 8 位十六进制），InstanceName 与 Windows 值名共用。
+// 入参必须已经归一（InstanceName 负责），否则同一目标会算出不同实例名。
+func hashSuffix(anchor string) string {
+	sum := sha256.Sum256([]byte(anchor))
 	return hex.EncodeToString(sum[:])[:8]
 }
 
@@ -94,13 +110,26 @@ func BuildArgv(exe string, foreground bool, extra []string) []string {
 
 // NewCommand 组装一次注册所需的自启命令。API 与 CLI 共用，保证两条通道产出的 ExecStart
 // 完全一致：可执行文件 + start + 实例参数，路径一律绝对化。
+//
+// 远程数据库只嵌 --config，不嵌连接串：systemd unit / launchd plist / Windows 注册表值
+// 都是明文文件，把数据库口令写进去等于把它摊在磁盘上。代价是这类实例必须把
+// database.dsn 落在 config.yaml 里（不能只用命令行或环境变量给），否则返回错误说明原因。
 func NewCommand(p Params) (Command, error) {
 	exe, err := resolveExe(p.Exe)
 	if err != nil {
 		return Command{}, err
 	}
+	anchor := p.Anchor
+	if anchor == "" {
+		anchor = p.DBPath
+	}
+
 	extra := make([]string, 0, 10)
-	if p.DBPath != "" {
+	if p.DSN != "" {
+		if p.CfgPath == "" {
+			return Command{}, fmt.Errorf("远程数据库实例的开机自启需要把 database.dsn 写进启动层配置文件（--config）：连接串不能嵌进自启注册")
+		}
+	} else if p.DBPath != "" {
 		extra = append(extra, "--db", absPath(p.DBPath))
 	}
 	if p.CfgPath != "" {
@@ -116,15 +145,9 @@ func NewCommand(p Params) (Command, error) {
 		extra = append(extra, "--port", strconv.Itoa(p.Port))
 	}
 	return Command{
-		Name: InstanceName(p.DBPath),
+		Name: InstanceName(anchor),
 		Argv: BuildArgv(exe, runtime.GOOS != "windows", extra),
 	}, nil
-}
-
-// CurrentCommand 当前运行实例的自启命令，只带可执行文件与数据库路径。
-// 供不掌握完整启动参数的调用方使用（API 未注入构造器时的兜底、测试）；main 走 NewCommand 带上全部参数。
-func CurrentCommand(dbPath string) (Command, error) {
-	return NewCommand(Params{DBPath: dbPath})
 }
 
 // resolveExe 解析并规范化可执行文件路径：/proc/self/exe 已解析符号链接，npm shim →

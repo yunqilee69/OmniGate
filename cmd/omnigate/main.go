@@ -190,37 +190,176 @@ func printHelp() {
 	fmt.Println("  omnigate status       # 查看状态")
 }
 
-// pidFilePath 把 PID 文件放在数据库同目录：一个数据库即一个实例，
-// 开发实例(./data/omnigate.db)与用户实例(~/.omnigate/omnigate.db)因此可同时运行。
-func pidFilePath(dbPath string) string {
-	dir := filepath.Dir(dbPath)
-	if dir == "" || dir == "." {
-		return "omnigate.pid"
-	}
-	return filepath.Join(dir, "omnigate.pid")
+// dbRef 本次启动要连接的数据库目标。
+type dbRef struct {
+	Driver string // sqlite | mysql | postgres
+	Path   string // SQLite 数据库文件路径；远程库为空
+	DSN    string // MySQL/Postgres 连接串；SQLite 为空
 }
 
-func writePidFile(pid int, dbPath string) error {
-	// db 目录可能尚不存在（--db 指向新目录，或进程在 store.Open 建目录之前写 PID），
+// anchor 实例标识：一个数据库即一个实例。SQLite 为数据库文件绝对路径，
+// 远程库为不含凭据的 driver://地址（见 store.Anchor）。
+func (r dbRef) anchor() string { return store.Anchor(r.Driver, r.Path, r.DSN) }
+
+// storeConfig 映射为 store 的打开参数（含初始化 SQL 与连接池）。
+func (r dbRef) storeConfig(boot config.Bootstrap) store.Config {
+	files := make([]string, 0, len(boot.Database.InitSQL))
+	for _, p := range boot.Database.InitSQL {
+		if p = expandHome(strings.TrimSpace(p)); p != "" {
+			files = append(files, p)
+		}
+	}
+	return store.Config{
+		Driver:          r.Driver,
+		Path:            r.Path,
+		DSN:             r.DSN,
+		InitSQLFiles:    files,
+		InitSQLInline:   boot.Database.InitSQLInline,
+		MaxOpenConns:    boot.Database.MaxOpenConns,
+		MaxIdleConns:    boot.Database.MaxIdleConns,
+		ConnMaxLifetime: time.Duration(boot.Database.ConnMaxLifetimeS) * time.Second,
+	}
+}
+
+// pidFilePath 把 PID 文件与实例一一对应：一个数据库即一个实例。
+//
+// SQLite 放数据库同目录（沿用既有行为，开发实例 ./data/ 与用户实例 ~/.omnigate/ 因此可同时运行）；
+// 远程库没有自己的目录，统一放 ~/.omnigate/ 并用实例名区分不同目标。
+func (r dbRef) pidFilePath() string {
+	if r.Driver == store.DriverSQLite {
+		dir := filepath.Dir(r.Path)
+		if dir == "" || dir == "." {
+			return "omnigate.pid"
+		}
+		return filepath.Join(dir, "omnigate.pid")
+	}
+	return filepath.Join(appHomeDir(), autostart.InstanceName(r.anchor())+".pid")
+}
+
+func writePidFile(pid int, ref dbRef) error {
+	// 目录可能尚不存在（--db 指向新目录，或进程在 store.Open 建目录之前写 PID），
 	// 不先建目录会静默失败：服务照常起来，但 stop/restart 找不到 PID 文件。
-	if dir := filepath.Dir(pidFilePath(dbPath)); dir != "" && dir != "." {
+	path := ref.pidFilePath()
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
 		}
 	}
-	return os.WriteFile(pidFilePath(dbPath), []byte(strconv.Itoa(pid)), 0o644)
+	return os.WriteFile(path, []byte(strconv.Itoa(pid)), 0o644)
 }
 
-func readPidFile(dbPath string) (int, error) {
-	data, err := os.ReadFile(pidFilePath(dbPath))
+func readPidFile(ref dbRef) (int, error) {
+	data, err := os.ReadFile(ref.pidFilePath())
 	if err != nil {
 		return 0, err
 	}
 	return strconv.Atoi(strings.TrimSpace(string(data)))
 }
 
-func removePidFile(dbPath string) error {
-	return os.Remove(pidFilePath(dbPath))
+func removePidFile(ref dbRef) error {
+	return os.Remove(ref.pidFilePath())
+}
+
+// dbOverride 命令行显式给出的数据库目标覆盖项。字段各自独立：只写 --db 就只覆盖 SQLite 路径，
+// 只写 --db-driver 就只换驱动、连接串仍取配置文件里的值。
+type dbOverride struct {
+	path, driver, dsn          string
+	hasPath, hasDriver, hasDSN bool
+}
+
+// resolveDBRef 按 CLI 显式覆盖 > 环境变量 > config.yaml > 默认值解析数据库目标。
+// 环境变量已在 config 解析阶段叠加进 boot，这里只需在其上应用 CLI 覆盖。
+func resolveDBRef(boot config.Bootstrap, ov dbOverride) (dbRef, error) {
+	ref := dbRef{Driver: boot.DBDriver(), Path: boot.Database.Path, DSN: boot.Database.DSN}
+	// --db 是「按文件选实例」的写法，语义上等同于显式指定 SQLite。
+	if ov.hasPath {
+		ref.Driver, ref.Path, ref.DSN = store.DriverSQLite, expandHome(ov.path), ""
+	}
+	if ov.hasDriver {
+		driver, err := store.NormalizeDriver(ov.driver)
+		if err != nil {
+			return dbRef{}, err
+		}
+		ref.Driver = driver
+	}
+	if ov.hasDSN {
+		ref.DSN = ov.dsn
+	}
+	if ref.Driver == store.DriverSQLite {
+		if ref.Path == "" {
+			ref.Path = filepath.Join(appHomeDir(), "omnigate.db")
+		}
+		ref.Path, ref.DSN = expandHome(ref.Path), ""
+	} else {
+		ref.Path = ""
+		if ref.DSN == "" {
+			return dbRef{}, fmt.Errorf("database.driver=%s 需要 database.dsn（或 --db-dsn）", ref.Driver)
+		}
+	}
+	return ref, nil
+}
+
+// dbFlags 给子命令注册数据库目标相关的 flag，三个子命令（stop/status/start）与 autostart 共用。
+func dbFlags(fs *flag.FlagSet) (dbPath, dbDriver, dbDSN *string) {
+	dbPath = fs.String("db", filepath.Join(appHomeDir(), "omnigate.db"),
+		"SQLite database file path (selects which instance)")
+	dbDriver = fs.String("db-driver", "",
+		"database driver: sqlite|mysql|postgres (default: database.driver from config.yaml)")
+	dbDSN = fs.String("db-dsn", "",
+		"database DSN for mysql/postgres (default: database.dsn from config.yaml)")
+	return dbPath, dbDriver, dbDSN
+}
+
+// dbOverrideOf 从已解析的 flag 里挑出显式传入的那些（未传入的保持配置文件取值）。
+func dbOverrideOf(fs *flag.FlagSet, dbPath, dbDriver, dbDSN string) dbOverride {
+	var ov dbOverride
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "db":
+			ov.path, ov.hasPath = dbPath, true
+		case "db-driver":
+			ov.driver, ov.hasDriver = dbDriver, true
+		case "db-dsn":
+			ov.dsn, ov.hasDSN = dbDSN, true
+		}
+	})
+	return ov
+}
+
+// resolveDBRefOf 读启动层配置（只探测、不落盘）再应用 CLI 覆盖。stop/status/autostart 用它：
+// 这三个子命令只定位实例，不该顺手在用户主目录里写下 config.yaml 及其目录。
+func resolveDBRefOf(fs *flag.FlagSet, cfgPath, dbPath, dbDriver, dbDSN string) (dbRef, error) {
+	boot, err := config.LoadBootstrapExisting(cfgPath)
+	if err != nil {
+		return dbRef{}, err
+	}
+	return resolveDBRef(boot, dbOverrideOf(fs, dbPath, dbDriver, dbDSN))
+}
+
+// resolveDBRefArgs 与 resolveDBRefOf 同义，但数据来自 restart 原样转发的参数。
+// restart 不能拿 flag 包解析目标实例：其余参数要一字不改地交给 start，遇到未知标志会直接报错退出，
+// 所以只能手工扫 --name value / --name=value。
+func resolveDBRefArgs(args []string) (dbRef, error) {
+	cfgPath := filepath.Join(appHomeDir(), "config.yaml")
+	if v, ok := flagValue(args, "config"); ok {
+		cfgPath = expandHome(v)
+	}
+	// LoadBootstrapExisting：配置文件真的不存在时 start 会自己生成，重启不该顺手写一份。
+	boot, err := config.LoadBootstrapExisting(cfgPath)
+	if err != nil {
+		return dbRef{}, err
+	}
+	var ov dbOverride
+	if v, ok := flagValue(args, "db"); ok {
+		ov.path, ov.hasPath = v, true
+	}
+	if v, ok := flagValue(args, "db-driver"); ok {
+		ov.driver, ov.hasDriver = v, true
+	}
+	if v, ok := flagValue(args, "db-dsn"); ok {
+		ov.dsn, ov.hasDSN = v, true
+	}
+	return resolveDBRef(boot, ov)
 }
 
 // resolveListen 决定实际绑定地址：--host / --port 分别覆盖 config.yaml 对应字段。
@@ -253,11 +392,18 @@ func manageURL(listen string) string {
 
 func stopCommand() {
 	fs := flag.NewFlagSet("stop", flag.ExitOnError)
-	dbPath := fs.String("db", filepath.Join(appHomeDir(), "omnigate.db"),
-		"SQLite database file path (selects which instance to stop)")
+	dbPath, dbDriver, dbDSN := dbFlags(fs)
+	cfgPath := fs.String("config", filepath.Join(appHomeDir(), "config.yaml"),
+		"bootstrap config file path (resolves the target instance when --db is not given)")
 	fs.Parse(os.Args[2:])
 
-	pid, err := readPidFile(expandHome(*dbPath))
+	ref, err := resolveDBRefOf(fs, expandHome(*cfgPath), *dbPath, *dbDriver, *dbDSN)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "✗ %v\n", err)
+		os.Exit(1)
+	}
+
+	pid, err := readPidFile(ref)
 	if err != nil {
 		if os.IsNotExist(err) {
 			fmt.Println("✗ 服务未运行（找不到PID文件）")
@@ -269,7 +415,7 @@ func stopCommand() {
 
 	if !isProcessRunning(pid) {
 		fmt.Printf("✗ 进程 %d 不存在，清理PID文件\n", pid)
-		removePidFile(expandHome(*dbPath))
+		removePidFile(ref)
 		os.Exit(1)
 	}
 
@@ -283,7 +429,7 @@ func stopCommand() {
 	for range 50 {
 		time.Sleep(100 * time.Millisecond)
 		if !isProcessRunning(pid) {
-			removePidFile(expandHome(*dbPath))
+			removePidFile(ref)
 			fmt.Println("✓ 服务已停止")
 			return
 		}
@@ -309,38 +455,24 @@ func flagValue(args []string, name string) (string, bool) {
 	return "", false
 }
 
-// resolveInstanceDB 按 start 的解析顺序定位目标实例的数据库：--db > config.yaml
-// database.path > 默认路径。restart 必须跟着 config.yaml 走（stop/status 只用 --db），
-// 否则「db 路径写在 config.yaml 里」的实例会因找不到 PID 文件而漏停，新进程反而
-// 在 start 的检查里报「服务已在运行」。
-func resolveInstanceDB(args []string) string {
-	cfgPath := filepath.Join(appHomeDir(), "config.yaml")
-	if v, ok := flagValue(args, "config"); ok {
-		cfgPath = expandHome(v)
-	}
-	if v, ok := flagValue(args, "db"); ok {
-		return expandHome(v)
-	}
-	// LoadBootstrapExisting：只探测不落盘。配置文件真的不存在时 start 会自己生成，
-	// 重启不该顺手在用户目录里写一份 config.yaml。
-	if boot, err := config.LoadBootstrapExisting(cfgPath); err == nil && boot.Database.Path != "" {
-		return expandHome(boot.Database.Path)
-	}
-	return filepath.Join(appHomeDir(), "omnigate.db")
-}
-
 // restartCommand 一键关闭并重新启动：先优雅终止目标实例（若在运行），再以相同参数拉起新实例。
 //
 // 重启不自己轮询端口释放，而是把旧 PID 交给 start 的 --wait-pid 助手——那条路径正是自更新
 // 重启在走的：等旧进程退出、再多等 300ms 确保端口真正释放。否则 stop 刚返回就 start，
 // 新进程会撞上 bind: address already in use。
 func restartCommand() {
-	// 参数整体转发给 start（含 --foreground/--host/--port 等），故只从中挑出定位实例所需的两个。
+	// 参数整体转发给 start（含 --foreground/--host/--port 等），故只从中挑出定位实例所需的几个。
+	// 定位必须跟着 config.yaml 走，否则「数据库目标写在 config.yaml 里」的实例会因找不到 PID
+	// 文件而漏停，新进程反而在 start 的检查里报「服务已在运行」。
 	args := os.Args[2:]
-	dbPath := resolveInstanceDB(args)
+	ref, err := resolveDBRefArgs(args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "✗ %v\n", err)
+		os.Exit(1)
+	}
 
 	oldPID := 0
-	if pid, err := readPidFile(dbPath); err == nil {
+	if pid, err := readPidFile(ref); err == nil {
 		if isProcessRunning(pid) {
 			fmt.Printf("正在停止服务 (PID: %d)...\n", pid)
 			// 进程可能恰好在检查与发信号之间自己退出（重启撞上正常关停），这时信号返回
@@ -352,7 +484,7 @@ func restartCommand() {
 			oldPID = pid
 		} else {
 			// PID 文件残留但进程早已不在，清掉再启动，免得 start 的检查读到一个死 PID
-			removePidFile(dbPath)
+			removePidFile(ref)
 		}
 	} else {
 		fmt.Println("服务未运行，直接启动")
@@ -410,10 +542,23 @@ func appendLog(logPath, msg string) {
 }
 
 // restartArgs 复刻本次启动的参数，供自更新重启助手复用（可执行文件路径由 update 包补上）。
+//
+// 远程库一律靠 --config 复现目标：连接串会进子进程的命令行（`ps` 可见），能不写就不写。
+// 但 CLI 显式给的 --db-driver/--db-dsn 不能丢——那种情况下配置文件里并没有目标。
 // 日志走流/关闭语义（--log stdout|off）时故意不带 --log：后台子进程的 stdout 是关的，
 // 沿用会让重启后的服务彻底没有日志，改为回落到 config.yaml / 默认日志文件。
-func restartArgs(dbPath, cfgPath, logPath, hostOverride string, portOverride int) []string {
-	args := []string{"start", "--db", dbPath, "--config", cfgPath}
+func restartArgs(ref dbRef, cfgPath, logPath, hostOverride string, portOverride int, ov dbOverride) []string {
+	args := []string{"start", "--config", cfgPath}
+	if ref.Driver == store.DriverSQLite {
+		args = append(args, "--db", ref.Path)
+	} else {
+		if ov.hasDriver {
+			args = append(args, "--db-driver", ref.Driver)
+		}
+		if ov.hasDSN {
+			args = append(args, "--db-dsn", ref.DSN)
+		}
+	}
 	if !isLogToken(logPath) {
 		args = append(args, "--log", logPath)
 	}
@@ -432,8 +577,8 @@ const exitCodeRestart = 3
 
 // restartUnderSupervisor 让开机自启管理器用新二进制重启本服务。原地替换已完成，
 // 只需结束自己：os.Exit 不跑 defer，先手动清掉 PID 文件，避免残留误导下一轮启动检查。
-func restartUnderSupervisor(dbPath string) {
-	_ = removePidFile(dbPath)
+func restartUnderSupervisor(ref dbRef) {
+	_ = removePidFile(ref)
 	os.Exit(exitCodeRestart)
 }
 
@@ -517,11 +662,18 @@ func printVersionInfo(info update.Info) {
 
 func statusCommand() {
 	fs := flag.NewFlagSet("status", flag.ExitOnError)
-	dbPath := fs.String("db", filepath.Join(appHomeDir(), "omnigate.db"),
-		"SQLite database file path (selects which instance to inspect)")
+	dbPath, dbDriver, dbDSN := dbFlags(fs)
+	cfgPath := fs.String("config", filepath.Join(appHomeDir(), "config.yaml"),
+		"bootstrap config file path (resolves the target instance when --db is not given)")
 	fs.Parse(os.Args[2:])
 
-	pid, err := readPidFile(expandHome(*dbPath))
+	ref, err := resolveDBRefOf(fs, expandHome(*cfgPath), *dbPath, *dbDriver, *dbDSN)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "✗ %v\n", err)
+		os.Exit(1)
+	}
+
+	pid, err := readPidFile(ref)
 	if err != nil {
 		if os.IsNotExist(err) {
 			fmt.Println("状态: 未运行")
@@ -532,7 +684,7 @@ func statusCommand() {
 	}
 
 	if isProcessRunning(pid) {
-		listen := listenFromConfig(filepath.Join(appHomeDir(), "config.yaml"), "", 0)
+		listen := listenFromConfig(expandHome(*cfgPath), "", 0)
 		fmt.Println("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
 		fmt.Printf("  OmniGate %s\n", version)
 		fmt.Println("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
@@ -540,15 +692,23 @@ func statusCommand() {
 		fmt.Printf("  PID: %d\n", pid)
 		fmt.Printf("  监听地址: %s\n", listen)
 		fmt.Printf("  管理台: %s\n", manageURL(listen))
-		fmt.Printf("  数据目录: %s\n", appHomeDir())
-		_, desc := autostart.Installed(expandHome(*dbPath))
+		fmt.Printf("  数据库: %s\n", dbDescription(ref))
+		_, desc := autostart.Installed(ref.anchor())
 		fmt.Printf("  开机自启: %s\n", desc)
 		fmt.Println("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
 	} else {
 		fmt.Println("状态: 未运行 (PID文件存在但进程不存在)")
-		removePidFile(expandHome(*dbPath))
+		removePidFile(ref)
 		os.Exit(1)
 	}
+}
+
+// dbDescription 状态横幅里的数据库目标展示：SQLite 给文件路径，远程库给不含凭据的地址。
+func dbDescription(ref dbRef) string {
+	if ref.Driver == store.DriverSQLite {
+		return ref.Path
+	}
+	return ref.anchor()
 }
 
 func startCommand() {
@@ -556,6 +716,8 @@ func startCommand() {
 
 	var (
 		dbPath       string
+		dbDriver     string
+		dbDSN        string
 		cfgPath      string
 		logPath      string
 		hostOverride string
@@ -569,6 +731,10 @@ func startCommand() {
 	fs := flag.NewFlagSet("start", flag.ExitOnError)
 	fs.StringVar(&dbPath, "db", filepath.Join(appHome, "omnigate.db"),
 		"SQLite database file path (default: ~/.omnigate/omnigate.db)")
+	fs.StringVar(&dbDriver, "db-driver", "",
+		"database driver: sqlite|mysql|postgres (default: database.driver from config.yaml)")
+	fs.StringVar(&dbDSN, "db-dsn", "",
+		"database DSN for mysql/postgres (default: database.dsn from config.yaml)")
 	fs.StringVar(&cfgPath, "config", filepath.Join(appHome, "config.yaml"),
 		"bootstrap config file path (auto-initialized with defaults on first run)")
 	fs.StringVar(&logPath, "log", filepath.Join(appHome, "omnigate.log"),
@@ -597,14 +763,10 @@ func startCommand() {
 	// 托管的 --foreground 进程语义与手动前台不同：更新后可以非零退出让管理器重启。
 	supervised := os.Getenv(autostart.SupervisedEnv) != ""
 
-	// 检测 --db / --log 是否显式指定（决定 config.yaml / 环境变量能否回退覆盖）
-	dbExplicit := false
+	// 检测 --log 是否显式指定（决定 config.yaml / 环境变量能否回退覆盖）
 	logExplicit := false
 	fs.Visit(func(f *flag.Flag) {
-		switch f.Name {
-		case "db":
-			dbExplicit = true
-		case "log":
+		if f.Name == "log" {
 			logExplicit = true
 		}
 	})
@@ -618,17 +780,20 @@ func startCommand() {
 		os.Exit(1)
 	}
 
-	// PID 文件跟随数据库：先按 CLI > config.yaml 解析生效的 db 路径，
-	// 使开发实例与用户实例可同时运行且互不干扰。
+	// PID 文件跟随数据库目标：先按 CLI > 环境变量 > config.yaml 解析生效的目标，
+	// 使开发实例与用户实例、以及连不同库的多个入口可同时运行且互不干扰。
 	boot, err := config.LoadBootstrap(expandHome(cfgPath))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "load bootstrap config failed: %v\n", err)
 		os.Exit(1)
 	}
-	listen := resolveListen(boot, hostOverride, portOverride)
-	if !dbExplicit && boot.Database.Path != "" {
-		dbPath = expandHome(boot.Database.Path)
+	ov := dbOverrideOf(fs, dbPath, dbDriver, dbDSN)
+	ref, err := resolveDBRef(boot, ov)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "✗ %v\n", err)
+		os.Exit(1)
 	}
+	listen := resolveListen(boot, hostOverride, portOverride)
 
 	// 自更新重启助手：先等旧进程退出，再走正常启动流程（它已释放端口，PID 文件可能还在，
 	// 但里面的 PID 已不在运行，下面的"已在运行"检查会放行）。--child 是助手随后派生出的
@@ -644,7 +809,7 @@ func startCommand() {
 
 	// 检查是否已有实例运行
 	if !isChild {
-		if pid, err := readPidFile(dbPath); err == nil && isProcessRunning(pid) {
+		if pid, err := readPidFile(ref); err == nil && isProcessRunning(pid) {
 			// 自启管理器（systemd/launchd）托管的进程撞上已有实例时，这是「无事可做」而非
 			// 失败：退出码必须为 0，否则 Restart=on-failure / KeepAlive 会每几秒重拉一次，
 			// 与在服务运行中点「开启自启」形成重启风暴。手动启动仍按错误退出（脚本据此判断）。
@@ -688,7 +853,7 @@ func startCommand() {
 		}
 
 		// 写入PID文件
-		if err := writePidFile(cmd.Process.Pid, dbPath); err != nil {
+		if err := writePidFile(cmd.Process.Pid, ref); err != nil {
 			fmt.Fprintf(os.Stderr, "⚠ 写入PID文件失败: %v\n", err)
 		}
 
@@ -698,6 +863,7 @@ func startCommand() {
 		fmt.Printf("✓ 服务已在后台启动 (PID: %d)\n", cmd.Process.Pid)
 		fmt.Printf("  监听地址: %s\n", listen)
 		fmt.Printf("  管理台: %s\n", manageURL(listen))
+		fmt.Printf("  数据库: %s\n", dbDescription(ref))
 		fmt.Printf("  数据目录: %s\n", appHome)
 		fmt.Printf("  查看日志: tail -f %s\n", expandHome(logPath))
 		fmt.Println()
@@ -710,7 +876,6 @@ func startCommand() {
 	}
 
 	// 展开 ~ 到用户主目录（日志的流/关闭 token 不展开）
-	dbPath = expandHome(dbPath)
 	cfgPath = expandHome(cfgPath)
 	if !isLogToken(logPath) {
 		logPath = expandHome(logPath)
@@ -718,18 +883,18 @@ func startCommand() {
 
 	// 四级优先级：CLI flag > 环境变量 > config.yaml > 代码默认值
 	// 环境变量已在 LoadBootstrap 内覆盖 config.yaml 对应字段
-	// db 路径已在上方解析（PID 文件位置依赖它），此处仅做日志路径回退
+	// 数据库目标已在上方解析（PID 文件位置依赖它），此处仅做日志路径回退
 	if !logExplicit && boot.Log.Path != "" {
 		logPath = expandHome(boot.Log.Path)
 	}
 
-	// 子进程或前台模式写入自己的PID（db 路径已解析完毕，PID 文件与数据库同目录）
+	// 子进程或前台模式写入自己的PID（数据库目标已解析完毕，PID 文件位置由它决定）
 	if isChild || foreground {
-		if err := writePidFile(os.Getpid(), dbPath); err != nil {
+		if err := writePidFile(os.Getpid(), ref); err != nil {
 			slog.Warn("write pid file failed", "err", err)
 		}
 		// 确保退出时清理PID文件
-		defer removePidFile(dbPath)
+		defer removePidFile(ref)
 	}
 
 	// 配置日志（失败时 fallback 到 stderr，不阻塞启动）
@@ -742,16 +907,19 @@ func startCommand() {
 		defer logFile.Close()
 	}
 
-	if dir := filepath.Dir(dbPath); dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			slog.Error("create db dir failed", "err", err, "dir", dir)
-			os.Exit(1)
+	// SQLite 需要先备好数据库文件所在目录；远程库没有本地目录要建。
+	if ref.Driver == store.DriverSQLite {
+		if dir := filepath.Dir(ref.Path); dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				slog.Error("create db dir failed", "err", err, "dir", dir)
+				os.Exit(1)
+			}
 		}
 	}
 
-	st, err := store.Open(dbPath)
+	st, err := store.OpenWith(ref.storeConfig(boot))
 	if err != nil {
-		slog.Error("open store failed", "err", err, "db", dbPath)
+		slog.Error("open store failed", "err", err, "driver", ref.Driver, "database", dbDescription(ref))
 		os.Exit(1)
 	}
 
@@ -791,18 +959,20 @@ func startCommand() {
 		BuildDate:  date,
 		ExecPath:   exePath,
 		Background: isChild && !foreground,
-		StartArgs:  restartArgs(dbPath, cfgPath, logPath, hostOverride, portOverride),
+		StartArgs:  restartArgs(ref, cfgPath, logPath, hostOverride, portOverride, ov),
 		Shutdown:   stop,
 		// 自启管理器托管的前台进程：更新后可非零退出交给管理器重启（见 restartUnderSupervisor）。
 		Supervised: supervised && foreground,
-		Restart:    func() { restartUnderSupervisor(dbPath) },
+		Restart:    func() { restartUnderSupervisor(ref) },
 	})
 
 	plane := proxy.New(st, rt)
 	srv := api.New(st, rt, auth, plane, plane, api.WithUpdater(upd),
 		api.WithAutostartCommand(func() (autostart.Command, error) {
 			return autostart.NewCommand(autostart.Params{
-				DBPath:  dbPath,
+				Anchor:  ref.anchor(),
+				DBPath:  ref.Path,
+				DSN:     ref.DSN,
 				CfgPath: cfgPath,
 				LogPath: autostartLogPath(logPath),
 				Host:    hostOverride,
@@ -881,7 +1051,7 @@ func startCommand() {
 	fmt.Printf("  监听地址:  %s\n", listen)
 	fmt.Printf("  管理台:    %s\n", accessURL)
 	fmt.Printf("  数据目录:  %s\n", appHome)
-	fmt.Printf("  数据库:    %s\n", dbPath)
+	fmt.Printf("  数据库:    %s\n", dbDescription(ref))
 	fmt.Printf("  配置文件:  %s\n", cfgPath)
 	fmt.Printf("  日志文件:  %s\n", logPath)
 	fmt.Printf("  认证模式:  %s\n", auth.Mode())
@@ -892,7 +1062,8 @@ func startCommand() {
 		fmt.Println("\n✓ 服务已启动（前台模式，按 Ctrl+C 停止）")
 		slog.Info("foreground mode: serving",
 			"listen", listen,
-			"db", dbPath,
+			"driver", ref.Driver,
+			"database", dbDescription(ref),
 			"config", cfgPath,
 			"log", logPath,
 			"admin_auth", auth.Mode())

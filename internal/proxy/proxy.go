@@ -1170,21 +1170,18 @@ func (h *Handler) maybeCapture(requestID, route string, cw *captureWriter, rt *c
 		return
 	}
 	respBody := cw.Body()
-	err := h.db.DB.Exec(`
-INSERT INTO content_log (request_id, route, client_request_headers, client_request_body, request_url, request_headers, request_body, response_headers, response_body, created_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(request_id) DO UPDATE SET
-  route=excluded.route,
-  client_request_headers=excluded.client_request_headers,
-  client_request_body=excluded.client_request_body,
-  request_url=excluded.request_url,
-  request_headers=excluded.request_headers,
-  request_body=excluded.request_body,
-  response_headers=excluded.response_headers,
-  response_body=excluded.response_body,
-  created_at=excluded.created_at`,
-		requestID, route, cw.clientReqHeaders, cw.clientReqBody, cw.reqURL, cw.reqHeaders, cw.reqBody, cw.respHeaders, respBody, time.Now().Unix(),
-	).Error
+	err := store.UpsertContentLog(h.db.DB, &store.ContentLog{
+		RequestID:            requestID,
+		Route:                route,
+		ClientRequestHeaders: cw.clientReqHeaders,
+		ClientRequestBody:    cw.clientReqBody,
+		RequestURL:           cw.reqURL,
+		RequestHeaders:       cw.reqHeaders,
+		RequestBody:          cw.reqBody,
+		ResponseHeaders:      cw.respHeaders,
+		ResponseBody:         respBody,
+		CreatedAt:            time.Now().Unix(),
+	})
 	if err != nil {
 		slog.Warn("write content_log failed", "err", err, "request_id", requestID)
 	}

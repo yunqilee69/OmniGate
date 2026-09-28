@@ -10,7 +10,13 @@ func (s *Server) autostartCommand() (autostart.Command, error) {
 	if s.autostartCmd != nil {
 		return s.autostartCmd()
 	}
-	return autostart.CurrentCommand(s.store.Path)
+	// 兜底（main 未注入构造器时，例如测试）：只用运行中实例的库目标复现注册。
+	// 远程库这条路会因缺 --config 报错——连接串不能写进自启注册，见 autostart.NewCommand。
+	return autostart.NewCommand(autostart.Params{
+		Anchor: s.store.Anchor(),
+		DBPath: s.store.Path,
+		DSN:    s.store.DSN,
+	})
 }
 
 func (s *Server) getAutostart(w http.ResponseWriter, _ *http.Request) {

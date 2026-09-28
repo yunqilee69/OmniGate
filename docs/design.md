@@ -84,7 +84,14 @@ Route(逻辑modelId) 1──N RouteTarget ──N──1 Model（带 weight）
 > 模型对所有密钥失效。模型的可用性是派生结论（绑定密钥是否全部被禁用，`store.ModelHealth`），
 > 因此没有单一写入点，也不与路由（RouteTarget）绑定。
 
-### 3.2 建表 DDL（SQLite）
+### 3.2 建表 DDL（SQLite 为基准，MySQL / Postgres 由 GORM AutoMigrate 翻译）
+
+> **多后端口径**：schema 仍以 SQLite DDL 为基准文档。切换 `database.driver` 到
+> mysql / postgres 时，实体表由 GORM AutoMigrate 按方言翻译（TEXT 列的 `DEFAULT ''`
+> 与 TEXT 索引在 MySQL 非法，模型层已去除 text 列默认值、`virtual_key.key_value`
+> 定长 varchar(191) 承载唯一索引）；`content_log` 因体积大不走 AutoMigrate，由
+> `Dialect.contentLogDDL()` 按方言手写建表（MySQL 把 `idx_cl_time` 内联进建表语句）。
+> 上面的 DDL 摘要仅供理解实体关系，实际列类型以运行时迁移为准。
 
 ```sql
 -- 提供商
@@ -644,15 +651,42 @@ ALTER TABLE model ADD COLUMN notified_status TEXT NOT NULL DEFAULT ''; -- '' 或
 
 | 来源 | 项 | 默认值 | 说明 |
 |---|---|---|---|
-| 命令行 `--db` | 数据库路径 | `./data/omnigate.db` | 路径无法存进数据库自身 |
+| 命令行 `--db` | SQLite 数据库路径 | `./data/omnigate.db` | 路径无法存进数据库自身；仅 `driver=sqlite` 时生效 |
+| 命令行 `--db-driver` | 数据库类型 | 空（不覆盖） | 覆盖 `database.driver`（sqlite/mysql/postgres） |
+| 命令行 `--db-dsn` | 远程库连接串 | 空（不覆盖） | 覆盖 `database.dsn` |
 | 命令行 `--config` | 配置文件路径 | `./config.yaml` | 文件不存在时自动生成含注释的默认模板 |
 | 命令行 `--host` | 监听地址 | 空（不覆盖） | 覆盖 `server.host`，优先级最高 |
 | 命令行 `--port` | 监听端口 | 0（不覆盖） | 覆盖 `server.port`，优先级最高 |
 | `config.yaml` → `server.host` / `server.port` | 监听地址/端口 | `127.0.0.1` / `17777` | 启动即需确定；dev 模式下 `start.sh` 用 `--host`/`--port` 固定 27777，vite 独立前端跑 27778 反代到本端口 |
 | `config.yaml` → `admin.username` / `admin.password` | 管理账号密码 | `""`（关闭） | Web 登录 + /api 保护；同时可作 /v1 凭据：api_key = `base64(账号:密码)`（Basic/Bearer 皆可，RFC 7617）。用户名禁冒号；重启生效 |
 | `config.yaml` → `admin.api_key` | 网关调用密钥 | `""`（关闭） | /v1 专用：`Authorization: Bearer <api_key>`；不用于 Web 登录；仅设此项 = 本地免登录 + 远程带密钥 |
+| `config.yaml` → `database.*` | 数据库目标 | `driver: sqlite` | `driver`（sqlite/mysql/postgres）、`path`（sqlite 文件）、`dsn`（远程连接串）、`init_sql`/`init_sql_inline`（初始化 SQL）、`max_open_conns`/`max_idle_conns`/`conn_max_lifetime_s`（连接池） |
 
-优先级：`--host`/`--port` > 环境变量 `SERVER_HOST`/`SERVER_PORT` > config.yaml > 内置默认值。
+优先级：`--db`/`--db-driver`/`--db-dsn` 与 `--host`/`--port` > 环境变量 `DATABASE_*`/`SERVER_*` > config.yaml > 内置默认值。
+
+**数据库后端与多实例**（`database.driver`）：
+
+- 默认 SQLite 是单文件本地库；部署多个入口共用一套状态（配置、熔断、用量、日志）时，
+  换 `driver: mysql` 或 `postgres` 并给 `dsn`。`Validate` 拒绝两件静默错配：
+  driver=sqlite 却配了 dsn（会按本地文件跑起来）、远程驱动却没有 dsn。
+- **初始化 SQL**：`init_sql`（文件列表）+ `init_sql_inline`（内联）在连接建立后、
+  建表迁移之前按序自动执行——它要负责的正是「迁移之前就该存在的东西」（建库、装扩展、
+  预置数据）。语句按方言切分（字符串/引号/注释/`$$` 函数体内的分号不是边界），逐条执行、
+  失败立即中止启动。建议幂等（`IF NOT EXISTS` / `ON CONFLICT`）。
+- **方言差异收口在 `Dialect`**（`internal/store/dialect.go`）：冲突子句
+  （`ON CONFLICT … DO UPDATE/NOTHING` vs `ON DUPLICATE KEY UPDATE`，后者吞不下数据超长
+  错误所以不用 `INSERT IGNORE`）、字符串拼接（`CONCAT()` vs `||`）、时间桶
+  （`col - (col % ?)`——MySQL `/` 是小数除法）、回填日聚合的本地日历日表达式、
+  `PRAGMA wal_checkpoint`（仅 SQLite）等。日聚合 upsert 与 content_log upsert 用
+  「参数拼两遍」的写法规避各方言的 excluded/VALUES() 伪表差异。
+- **实例标识 = 数据库目标（anchor）**：一个数据库就是一个实例。SQLite 沿用数据库文件
+  绝对路径；远程库用**不含凭据**的 `driver://host:port/dbname`（解析不出时退回 DSN 的
+  sha256 前缀）——anchor 进入 PID 文件名与开机自启实例名（unit/plist 文件名），绝不带密码。
+  远程库的 PID 文件落在 `~/.omnigate/` 下而非数据库目录（那里不可写）。
+- **远程库实例配置开机自启必须把 `database.dsn` 写进 config.yaml** 并通过 `--config` 注册：
+  连接串不写进 systemd unit / launchd plist / Windows 注册表（明文）；只给命令行或
+  环境变量的话，开机进程拿不到 DSN。
+- 连接池默认值按驱动区分：SQLite 4/2（单文件写串行，连接多了互相等锁），远程库 20/10。
 
 ### 9.2 运行层 —— `app_config` 表（保存即热生效）
 

@@ -67,10 +67,32 @@ omnigate help              # 显示帮助信息
 ```bash
 omnigate start --foreground          # 前台运行（按 Ctrl+C 停止）
 omnigate start --host 0.0.0.0 --port 8080 # 自定义监听地址/端口
-omnigate start --db ~/work/og.db     # 覆盖 db 路径（支持 ~ 展开）
+omnigate start --db ~/work/og.db     # 覆盖 db 路径（支持 ~ 展开，仅 sqlite）
 omnigate start --log stdout          # 仅输出到 stdout
 omnigate start --config ~/my.yaml    # 指定配置文件
 ```
+
+### 多实例 / 共享数据库（MySQL / Postgres）
+
+默认 SQLite 是单文件本地库：多个入口各持一份文件，配置、熔断、用量、日志互不共享。
+要部署多个入口共用一套状态时，把启动层配置换成远程库：
+
+```yaml
+database:
+  driver: postgres                      # 或 mysql
+  dsn: postgres://user:pass@db.internal:5432/omnigate?sslmode=disable
+  init_sql: ["/etc/omnigate/init.sql"]  # 初始化 SQL：连接后、建表迁移前按序自动执行
+  init_sql_inline: ""                   # 内联初始化 SQL，在 init_sql 文件之后执行
+```
+
+- 初始化 SQL 建议写成幂等语句（`IF NOT EXISTS` / `ON CONFLICT`）；任一条执行失败会中止启动。
+- 也可用环境变量覆盖：`DATABASE_DRIVER`、`DATABASE_DSN`、`DATABASE_INIT_SQL`（文件路径列表，PATH 同款分隔符）。
+- 实例标识随之变为「一个数据库 = 一个实例」：PID 文件与开机自启实例名按数据库目标派生
+  （SQLite 用文件路径，远程库用不含凭据的 `driver://host:port/db`）。
+- **远程库实例配置开机自启必须把 `database.dsn` 写在 config.yaml 里**（通过 `--config` 给出）：
+  连接串不写进 systemd unit / launchd plist / Windows 注册表——它们都是明文。
+- 注意：内容捕获（content_log）、WAL checkpoint 等 SQLite 专有行为在远程库自动跳过；
+  空间回收（binlog / autovacuum）交给数据库自身。
 
 ### 数据布局
 

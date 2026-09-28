@@ -22,9 +22,30 @@ admin:
   password: ""
 
 database:
-  # 数据库文件路径（默认 ~/.omnigate/omnigate.db）。
+  # 数据库类型：sqlite（默认）| mysql | postgres
+  # 单机用 sqlite 即可；多个入口/多个实例要共用一个库时必须换成 mysql/postgres——
+  # SQLite 是单文件本地库，多进程各持一份文件，配置、熔断、用量、日志都不共享。
+  # 可通过环境变量覆盖：DATABASE_DRIVER
+  driver: sqlite
+  # driver=sqlite 时的数据库文件路径（默认 ~/.omnigate/omnigate.db）。
   # 可通过环境变量覆盖：DATABASE_PATH
   path: ""
+  # driver=mysql/postgres 时的连接串（driver=sqlite 时不使用）。
+  # 可通过环境变量覆盖：DATABASE_DSN
+  #   mysql:    user:pass@tcp(127.0.0.1:3306)/omnigate?charset=utf8mb4&parseTime=true
+  #   postgres: postgres://user:pass@127.0.0.1:5432/omnigate?sslmode=disable
+  dsn: ""
+  # 初始化 SQL：连接建立后、建表迁移之前按序自动执行，适合建库、装扩展、预置数据。
+  # 建议写成幂等语句（IF NOT EXISTS / ON CONFLICT），任一条执行失败会中止启动。
+  # 可通过环境变量覆盖：DATABASE_INIT_SQL（文件路径列表，PATH 同款分隔符）
+  init_sql: []
+  # 内联初始化 SQL，在 init_sql 文件之后执行
+  init_sql_inline: ""
+  # 连接池上限（0 = 按驱动取默认值：sqlite 4/2，远程库 20/10）
+  max_open_conns: 0
+  max_idle_conns: 0
+  # 连接最长存活秒数（0 = 不限制）
+  conn_max_lifetime_s: 0
 
 log:
   # 日志输出路径（默认 ~/.omnigate/omnigate.log）。

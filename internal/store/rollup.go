@@ -1,12 +1,77 @@
 package store
 
 import (
+	"fmt"
 	"log/slog"
 	"math"
+	"slices"
+	"strings"
 	"time"
 
 	"gorm.io/gorm"
 )
+
+// request_log_daily 的键列与累加列。INSERT 的列清单、SET 子句与绑定参数顺序都由这两个
+// 清单生成，避免手抄 60 个列名时彼此错位。累加列的顺序必须与 UpsertDaily / Backfill
+// 组装参数值的顺序一致。
+var (
+	dailyKeyCols = []string{"day", "route", "model", "provider", "status"}
+	dailySumCols = slices.Concat(
+		[]string{
+			"total", "success", "errors",
+			"prompt_tokens", "completion_tokens", "cached_tokens",
+			"audio_seconds", "input_chars", "cost", "retries_sum",
+		},
+		bucketCols("ttftb"), bucketCols("totalb"), bucketCols("tpsb"),
+	)
+)
+
+func bucketCols(prefix string) []string {
+	out := make([]string, 0, 10)
+	for i := range 10 {
+		out = append(out, fmt.Sprintf("%s%d", prefix, i))
+	}
+	return out
+}
+
+// dailyInsertSQL 生成写入 request_log_daily 的语句。占位符个数为
+// len(dailyKeyCols) + len(dailySumCols) + 1（末位是 updated_at）。
+//
+// ignore 为真时冲突保留原行：明细与日聚合可以各自单独删除（clear-logs 与保留期清理只删
+// request_log，日聚合按 design.md §8.1 保留），此时若用残缺明细重算，会把已保留的聚合值改小，
+// 所以回填只补缺失的行。
+//
+// ignore 为假时冲突累加：SET 子句与 VALUES 子句绑定同一份参数（调用方把参数列表拼两遍），
+// 因此不需要 excluded / VALUES() 这类方言伪表，两个后端只差一个引导串。
+func dailyInsertSQL(d Dialect, ignore bool) string {
+	cols := slices.Concat(dailyKeyCols, dailySumCols, []string{"updated_at"})
+
+	var b strings.Builder
+	b.WriteString("INSERT INTO request_log_daily (")
+	b.WriteString(strings.Join(cols, ", "))
+	b.WriteString(")\nVALUES (")
+	for i := range cols {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		b.WriteString("?")
+	}
+	b.WriteString(") ")
+
+	if ignore {
+		b.WriteString(d.ConflictIgnoreTail(dailyKeyCols))
+		return b.String()
+	}
+	b.WriteString(d.ConflictUpdatePrefix(dailyKeyCols))
+	for i, col := range dailySumCols {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString(col + " = " + col + " + ?")
+	}
+	b.WriteString(", updated_at = ?")
+	return b.String()
+}
 
 // 直方桶边界（ms）。桶 i (i=0..8) 装 [bounds[i-1], bounds[i])（首桶从 0 起），
 // 桶 9 是开区间 [bounds[8], +∞)。p95 反查返回桶的上界（开区间桶返回 bounds[8]*2）。
@@ -82,80 +147,53 @@ func UpsertDaily(db *gorm.DB, log *RequestLog) {
 	if log.CreatedAt == 0 {
 		day = DayKey(time.Now().Unix())
 	}
-	status := log.Status
+	args := dailyUpsertArgs(log, day, time.Now().Unix())
+	if err := db.Exec(dailyInsertSQL(dialectOf(db), false), args...).Error; err != nil {
+		slog.Warn("upsert request_log_daily failed", "err", err, "request_id", log.RequestID)
+	}
+}
+
+// dailyUpsertArgs 组装 dailyInsertSQL(ignore=false) 的绑定参数，顺序与列清单严格一致：
+// 键列 + 累加列（顺序同 dailySumCols）+ updated_at，再把「累加列 + updated_at」重复一遍给
+// SET 子句。单独成函数是为了让测试能拿同一份参数在各方言下核对占位符个数——列名与取值
+// 一旦错位，只有真实后端才会报错，本地 sqlite 跑得再绿也发现不了。
+func dailyUpsertArgs(log *RequestLog, day, now int64) []any {
 	ti, tb := -1, -1
-	if status == "success" {
+	if log.Status == "success" {
 		ti = ttftBucketIdx(log.TTFTMs)
 		tb = totalBucketIdx(log.TotalMs)
 	}
 	pb := tpsBucketIdx(log.Tps)
 	successDelta := int64(0)
 	errorDelta := int64(0)
-	if status == "success" {
+	if log.Status == "success" {
 		successDelta = 1
-	} else if status == "error" {
+	} else if log.Status == "error" {
 		errorDelta = 1
 	}
 
-	now := time.Now().Unix()
-	err := db.Exec(`
-INSERT INTO request_log_daily
-  (day, route, model, provider, status,
-   total, success, errors, prompt_tokens, completion_tokens, cached_tokens, audio_seconds, input_chars, cost, retries_sum,
-   ttftb0, ttftb1, ttftb2, ttftb3, ttftb4, ttftb5, ttftb6, ttftb7, ttftb8, ttftb9,
-   totalb0, totalb1, totalb2, totalb3, totalb4, totalb5, totalb6, totalb7, totalb8, totalb9,
-   tpsb0, tpsb1, tpsb2, tpsb3, tpsb4, tpsb5, tpsb6, tpsb7, tpsb8, tpsb9,
-   updated_at)
-VALUES (?,?,?,?,?,
-        1,?,?,?,?,?,?,?,?,?,
-        ?,?,?,?,?,?,?,?,?,?,
-        ?,?,?,?,?,?,?,?,?,?,
-        ?,?,?,?,?,?,?,?,?,?,
-        ?)
-ON CONFLICT(day, route, model, provider, status) DO UPDATE SET
-  total            = total            + 1,
-  success          = success          + excluded.success,
-  errors           = errors           + excluded.errors,
-  prompt_tokens    = prompt_tokens    + excluded.prompt_tokens,
-  completion_tokens= completion_tokens+ excluded.completion_tokens,
-  cached_tokens    = cached_tokens    + excluded.cached_tokens,
-  audio_seconds    = audio_seconds    + excluded.audio_seconds,
-  input_chars      = input_chars      + excluded.input_chars,
-  cost             = cost             + excluded.cost,
-  retries_sum      = retries_sum      + excluded.retries_sum,
-  ttftb0 = ttftb0 + excluded.ttftb0, ttftb1 = ttftb1 + excluded.ttftb1,
-  ttftb2 = ttftb2 + excluded.ttftb2, ttftb3 = ttftb3 + excluded.ttftb3,
-  ttftb4 = ttftb4 + excluded.ttftb4, ttftb5 = ttftb5 + excluded.ttftb5,
-  ttftb6 = ttftb6 + excluded.ttftb6, ttftb7 = ttftb7 + excluded.ttftb7,
-  ttftb8 = ttftb8 + excluded.ttftb8, ttftb9 = ttftb9 + excluded.ttftb9,
-  totalb0 = totalb0 + excluded.totalb0, totalb1 = totalb1 + excluded.totalb1,
-  totalb2 = totalb2 + excluded.totalb2, totalb3 = totalb3 + excluded.totalb3,
-  totalb4 = totalb4 + excluded.totalb4, totalb5 = totalb5 + excluded.totalb5,
-  totalb6 = totalb6 + excluded.totalb6, totalb7 = totalb7 + excluded.totalb7,
-  totalb8 = totalb8 + excluded.totalb8, totalb9 = totalb9 + excluded.totalb9,
-  tpsb0 = tpsb0 + excluded.tpsb0, tpsb1 = tpsb1 + excluded.tpsb1,
-  tpsb2 = tpsb2 + excluded.tpsb2, tpsb3 = tpsb3 + excluded.tpsb3,
-  tpsb4 = tpsb4 + excluded.tpsb4, tpsb5 = tpsb5 + excluded.tpsb5,
-  tpsb6 = tpsb6 + excluded.tpsb6, tpsb7 = tpsb7 + excluded.tpsb7,
-  tpsb8 = tpsb8 + excluded.tpsb8, tpsb9 = tpsb9 + excluded.tpsb9,
-  updated_at       = excluded.updated_at
-`,
-		day, log.Route, log.Model, log.Provider, status,
-		successDelta, errorDelta, log.PromptTokens, log.CompletionTokens, log.CachedTokens, log.AudioSeconds, log.InputChars, log.Cost, log.Retries,
-		boolToInt64(ti == 0), boolToInt64(ti == 1), boolToInt64(ti == 2), boolToInt64(ti == 3),
-		boolToInt64(ti == 4), boolToInt64(ti == 5), boolToInt64(ti == 6), boolToInt64(ti == 7),
-		boolToInt64(ti == 8), boolToInt64(ti == 9),
-		boolToInt64(tb == 0), boolToInt64(tb == 1), boolToInt64(tb == 2), boolToInt64(tb == 3),
-		boolToInt64(tb == 4), boolToInt64(tb == 5), boolToInt64(tb == 6), boolToInt64(tb == 7),
-		boolToInt64(tb == 8), boolToInt64(tb == 9),
-		boolToInt64(pb == 0), boolToInt64(pb == 1), boolToInt64(pb == 2), boolToInt64(pb == 3),
-		boolToInt64(pb == 4), boolToInt64(pb == 5), boolToInt64(pb == 6), boolToInt64(pb == 7),
-		boolToInt64(pb == 8), boolToInt64(pb == 9),
-		now,
-	).Error
-	if err != nil {
-		slog.Warn("upsert request_log_daily failed", "err", err, "request_id", log.RequestID)
+	// 累加列的值，顺序与 dailySumCols 一致（total / success / errors / ... / 30 个直方桶 / updated_at）。
+	sums := make([]any, 0, len(dailySumCols)+1)
+	sums = append(sums, int64(1), successDelta, errorDelta,
+		log.PromptTokens, log.CompletionTokens, log.CachedTokens,
+		log.AudioSeconds, log.InputChars, log.Cost, log.Retries)
+	for i := range 10 {
+		sums = append(sums, boolToInt64(ti == i))
 	}
+	for i := range 10 {
+		sums = append(sums, boolToInt64(tb == i))
+	}
+	for i := range 10 {
+		sums = append(sums, boolToInt64(pb == i))
+	}
+	sums = append(sums, now)
+
+	// 参数拼两遍：前一份给 VALUES，后一份给冲突累加的 SET 子句。
+	args := make([]any, 0, len(dailyKeyCols)+2*len(sums))
+	args = append(args, day, log.Route, log.Model, log.Provider, log.Status)
+	args = append(args, sums...)
+	args = append(args, sums...)
+	return args
 }
 
 func boolToInt64(b bool) int64 {
@@ -172,12 +210,15 @@ func boolToInt64(b bool) int64 {
 // 不能整行覆盖：明细与日聚合可以各自单独删除——clear-logs 与保留期清理只删 request_log，
 // 日聚合按设计保留（design.md §8.1），此时用残缺明细重算会把已保留的聚合值直接改小。
 func Backfill(db *gorm.DB) error {
+	d := dialectOf(db)
+	// 本地日历日表达式与取值折算都按方言来，见 Dialect.backfillDay。
+	day := d.backfillDay("created_at")
+	dayCol := "  " + day.expr + " AS day,"
+
 	now := time.Now().Unix()
 	rows, err := db.Raw(`
 SELECT
-  (CAST(strftime('%Y', created_at, 'unixepoch', 'localtime') AS INTEGER)) * 10000
-+ (CAST(strftime('%m', created_at, 'unixepoch', 'localtime') AS INTEGER)) * 100
-+ (CAST(strftime('%d', created_at, 'unixepoch', 'localtime') AS INTEGER))         AS day,
+`+dayCol+`
   route, model, provider, status,
   COUNT(*) AS total,
   SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) AS success,
@@ -191,7 +232,7 @@ SELECT
   COALESCE(SUM(retries),0)           AS retries_sum
 FROM request_log
 WHERE status <> 'pending'
-GROUP BY day, route, model, provider, status`).Rows()
+GROUP BY day, route, model, provider, status`, day.args...).Rows()
 	if err != nil {
 		return err
 	}
@@ -210,6 +251,7 @@ GROUP BY day, route, model, provider, status`).Rows()
 			&a.Total, &a.Success, &a.Errors, &a.PTok, &a.CTok, &a.CachedTok, &a.AudioSeconds, &a.InputChars, &a.Cost, &a.RetriesSum); err != nil {
 			return err
 		}
+		a.Day = day.normalize(a.Day)
 		aggs = append(aggs, a)
 	}
 	if err := rows.Close(); err != nil {
@@ -219,9 +261,7 @@ GROUP BY day, route, model, provider, status`).Rows()
 	// 第二遍：把每行的 ttft/total/tps 直方桶计算出来（同 SQL 用 SUM(CASE) 一次性生成）。
 	histRows, err := db.Raw(`
 SELECT
-  (CAST(strftime('%Y', created_at, 'unixepoch', 'localtime') AS INTEGER)) * 10000
-+ (CAST(strftime('%m', created_at, 'unixepoch', 'localtime') AS INTEGER)) * 100
-+ (CAST(strftime('%d', created_at, 'unixepoch', 'localtime') AS INTEGER))         AS day,
+` + dayCol + `
   route, model, provider, status,
   SUM(CASE WHEN status='success' AND ttft_ms < 50                       THEN 1 ELSE 0 END) AS t0,
   SUM(CASE WHEN status='success' AND ttft_ms >= 50     AND ttft_ms < 100     THEN 1 ELSE 0 END) AS t1,
@@ -284,32 +324,24 @@ GROUP BY day, route, model, provider, status`).Rows()
 			&h[20], &h[21], &h[22], &h[23], &h[24], &h[25], &h[26], &h[27], &h[28], &h[29]); err != nil {
 			return err
 		}
+		k.Day = day.normalize(k.Day)
 		hists[k] = h
 	}
 	histRows.Close()
 
+	insertSQL := dailyInsertSQL(d, true)
 	tx := db.Begin()
 	defer tx.Rollback()
 	for _, a := range aggs {
 		h := hists[histKey{a.Day, a.Route, a.Model, a.Provider, a.Status}]
-		err := tx.Exec(`
-INSERT INTO request_log_daily
-  (day, route, model, provider, status,
-   total, success, errors, prompt_tokens, completion_tokens, cached_tokens, audio_seconds, input_chars, cost, retries_sum,
-   ttftb0, ttftb1, ttftb2, ttftb3, ttftb4, ttftb5, ttftb6, ttftb7, ttftb8, ttftb9,
-   totalb0, totalb1, totalb2, totalb3, totalb4, totalb5, totalb6, totalb7, totalb8, totalb9,
-   tpsb0, tpsb1, tpsb2, tpsb3, tpsb4, tpsb5, tpsb6, tpsb7, tpsb8, tpsb9,
-   updated_at)
-VALUES (?,?,?,?,?, ?,?,?,?,?,?,?,?,?,?, ?,?,?,?,?,?,?,?,?,?, ?,?,?,?,?,?,?,?,?,?, ?,?,?,?,?,?,?,?,?,?, ?)
-ON CONFLICT(day, route, model, provider, status) DO NOTHING`,
-			a.Day, a.Route, a.Model, a.Provider, a.Status,
-			a.Total, a.Success, a.Errors, a.PTok, a.CTok, a.CachedTok, a.AudioSeconds, a.InputChars, a.Cost, a.RetriesSum,
-			h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8], h[9],
-			h[10], h[11], h[12], h[13], h[14], h[15], h[16], h[17], h[18], h[19],
-			h[20], h[21], h[22], h[23], h[24], h[25], h[26], h[27], h[28], h[29],
-			now,
-		).Error
-		if err != nil {
+		args := make([]any, 0, len(dailyKeyCols)+len(dailySumCols)+1)
+		args = append(args, a.Day, a.Route, a.Model, a.Provider, a.Status,
+			a.Total, a.Success, a.Errors, a.PTok, a.CTok, a.CachedTok, a.AudioSeconds, a.InputChars, a.Cost, a.RetriesSum)
+		for _, v := range h {
+			args = append(args, v)
+		}
+		args = append(args, now)
+		if err := tx.Exec(insertSQL, args...).Error; err != nil {
 			return err
 		}
 	}

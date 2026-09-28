@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/glebarez/sqlite"
+	mysqldriver "gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 	"gorm.io/gorm/schema"
@@ -13,29 +15,83 @@ import (
 
 // Store 包装 GORM DB 句柄。
 type Store struct {
-	DB   *gorm.DB
-	Path string // Open 时记录的数据库文件路径，供管理 API 查询当前实例身份
+	DB     *gorm.DB
+	Driver string // sqlite | mysql | postgres
+	Path   string // SQLite 数据库文件路径；远程库为空
+	DSN    string // MySQL/Postgres 连接串；SQLite 为空
+
+	anchor string
 }
 
-// Open 打开（必要时创建）SQLite 数据库并执行迁移。
-//
-// synchronous=NORMAL：WAL 模式下提交不再逐条 fsync（仅 checkpoint 时落盘），
-// 进程崩溃不丢已提交事务，仅断电可能丢最近若干提交——对本地统计库是可接受的取舍，
-// 高并发写入路径上这一项消除的是每请求多次 fsync 的最大开销。
+// Config 打开数据库所需的参数（由启动层配置映射而来，与 YAML 解耦便于测试）。
+type Config struct {
+	Driver string // sqlite（默认）| mysql | postgres
+	Path   string // SQLite 数据库文件路径
+	DSN    string // MySQL/Postgres 连接串
+
+	// InitSQLFiles / InitSQLInline 在连接建立之后、建表迁移之前自动执行，可用来建库、
+	// 建扩展、预置数据。文件按给出顺序执行，内联片段最后执行。
+	InitSQLFiles  []string
+	InitSQLInline string
+
+	// 连接池上限；为 0 时按驱动取默认值（SQLite 4/2，远程库 20/10）。
+	MaxOpenConns int
+	MaxIdleConns int
+	// ConnMaxLifetime 连接最长存活时间，0 表示不限制。
+	ConnMaxLifetime time.Duration
+}
+
+// Open 打开（必要时创建）默认的 SQLite 数据库并执行迁移。本地默认路径与测试走这个入口。
 func Open(path string) (*Store, error) {
-	db, err := gorm.Open(sqlite.Open(path+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)&_pragma=secure_delete(1)&mode=rwc"), &gorm.Config{
+	return OpenWith(Config{Driver: DriverSQLite, Path: path})
+}
+
+// OpenWith 按驱动打开数据库，并执行初始化 SQL 与建表迁移。
+//
+// SQLite 的 synchronous=NORMAL：WAL 模式下提交不再逐条 fsync（仅 checkpoint 时落盘），
+// 进程崩溃不丢已提交事务，仅断电可能丢最近若干提交——对本地统计库是可接受的取舍，
+// 高并发写入路径上这一项消除的是每请求多次 fsync 的最大开销。这些 PRAGMA 是 SQLite 专有，
+// 远程库的连接行为由 DSN 决定。
+func OpenWith(cfg Config) (*Store, error) {
+	driver, err := NormalizeDriver(cfg.Driver)
+	if err != nil {
+		return nil, err
+	}
+	d := Dialect{name: driver}
+	dialector, err := dialectorFor(d, cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	db, err := gorm.Open(dialector, &gorm.Config{
 		Logger:         logger.Default.LogMode(logger.Silent),
 		NamingStrategy: schema.NamingStrategy{SingularTable: true},
 	})
 	if err != nil {
-		return nil, fmt.Errorf("open sqlite %s: %w", path, err)
+		return nil, fmt.Errorf("open %s: %w", driver, err)
 	}
 	if sqlDB, err := db.DB(); err == nil {
-		sqlDB.SetMaxOpenConns(4)
+		maxOpen, maxIdle := d.poolDefaults()
+		if cfg.MaxOpenConns > 0 {
+			maxOpen = cfg.MaxOpenConns
+		}
+		if cfg.MaxIdleConns > 0 {
+			maxIdle = cfg.MaxIdleConns
+		}
+		sqlDB.SetMaxOpenConns(maxOpen)
+		sqlDB.SetMaxIdleConns(maxIdle)
+		if cfg.ConnMaxLifetime > 0 {
+			sqlDB.SetConnMaxLifetime(cfg.ConnMaxLifetime)
+		}
+	}
+
+	// 初始化 SQL 先于迁移：它要负责的正是「迁移之前就该存在的东西」（库、扩展、Schema）。
+	if err := runInitSQL(db, d, cfg.InitSQLFiles, cfg.InitSQLInline); err != nil {
+		return nil, err
 	}
 	// content_log 走手工建表：GORM AutoMigrate 对 SQLite 改列会整表重建，
 	// 正文表 + 大 WAL 会把启动卡死（start.sh 15s 健康检查失败）。
-	if err := migrateContentLog(db); err != nil {
+	if err := migrateContentLog(db, d); err != nil {
 		return nil, fmt.Errorf("migrate content_log: %w", err)
 	}
 	if err := db.AutoMigrate(
@@ -48,12 +104,48 @@ func Open(path string) (*Store, error) {
 	); err != nil {
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
-	st := &Store{DB: db, Path: path}
+
+	st := &Store{
+		DB:     db,
+		Driver: driver,
+		Path:   cfg.Path,
+		DSN:    cfg.DSN,
+		anchor: Anchor(driver, cfg.Path, cfg.DSN),
+	}
 	st.reclaimPending()
 	return st, nil
 }
 
-// Close 关闭底层连接池(同时触发 WAL checkpoint 并清理 -wal/-shm 副产物)。
+// dialectorFor 按驱动构造 GORM 方言。三种库的 DSN 语义不同，缺参数在这里尽早报错，
+// 而不是等 GORM 抛一个含糊的连接失败。
+func dialectorFor(d Dialect, cfg Config) (gorm.Dialector, error) {
+	switch d.name {
+	case DriverSQLite:
+		if cfg.Path == "" {
+			return nil, fmt.Errorf("sqlite 需要 database.path（数据库文件路径）")
+		}
+		return sqlite.Open(cfg.Path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)&_pragma=secure_delete(1)&mode=rwc"), nil
+	case DriverMySQL:
+		if cfg.DSN == "" {
+			return nil, fmt.Errorf("mysql 需要 database.dsn（连接串）")
+		}
+		// DefaultStringSize：未声明 size 的 string 字段落 varchar(191) 而非 longtext。
+		// MySQL 的 TEXT 列既不能带 DEFAULT 也不能进索引，缺省成 varchar 后
+		// VirtualKey.key_value 这类带唯一索引的列才能直接用。
+		return mysqldriver.New(mysqldriver.Config{DSN: cfg.DSN, DefaultStringSize: 191}), nil
+	case DriverPostgres:
+		if cfg.DSN == "" {
+			return nil, fmt.Errorf("postgres 需要 database.dsn（连接串）")
+		}
+		return postgres.Open(cfg.DSN), nil
+	}
+	return nil, fmt.Errorf("不支持的数据库类型 %q", d.name)
+}
+
+// Anchor 实例标识（一个数据库一个实例），用于 PID 文件与开机自启实例名。
+func (s *Store) Anchor() string { return s.anchor }
+
+// Close 关闭底层连接池。SQLite 同时触发 WAL checkpoint 并清理 -wal/-shm 副产物；
 // 未关闭的句柄在 Windows 上会阻止 t.TempDir 与数据目录删除。
 func (s *Store) Close() error {
 	sqlDB, err := s.DB.DB()
@@ -84,22 +176,12 @@ func (s *Store) reclaimPending() {
 }
 
 // migrateContentLog 建表。不加进 AutoMigrate：glebarez/sqlite 改列会 recreateTable，
-// content_log 正文大、WAL 大时启动会卡死。
-func migrateContentLog(db *gorm.DB) error {
-	if err := db.Exec(`
-CREATE TABLE IF NOT EXISTS content_log (
-  request_id TEXT PRIMARY KEY,
-  route TEXT NOT NULL,
-  client_request_headers TEXT NOT NULL DEFAULT '',
-  client_request_body TEXT NOT NULL DEFAULT '',
-  request_url TEXT NOT NULL DEFAULT '',
-  request_headers TEXT NOT NULL DEFAULT '',
-  request_body TEXT NOT NULL DEFAULT '',
-  response_headers TEXT NOT NULL DEFAULT '',
-  response_body TEXT NOT NULL DEFAULT '',
-  created_at INTEGER
-)`).Error; err != nil {
-		return err
+// content_log 正文大、WAL 大时启动会卡死。列定义按方言给，见 Dialect.contentLogDDL。
+func migrateContentLog(db *gorm.DB, d Dialect) error {
+	for _, stmt := range d.contentLogDDL() {
+		if err := db.Exec(stmt).Error; err != nil {
+			return err
+		}
 	}
-	return db.Exec(`CREATE INDEX IF NOT EXISTS idx_cl_time ON content_log(created_at)`).Error
+	return nil
 }

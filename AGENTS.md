@@ -2,7 +2,7 @@
 
 ## 项目概述
 
-**OmniGate** 是用 Go 编写的 OpenAI 兼容 AI 网关。它将多个模型提供商聚合为统一端点，提供加权负载均衡、模型内密钥权重、熔断保护和多维统计。打包为单个约 34MB 的静态二进制文件，内嵌 React 18 管理界面，使用 SQLite 存储，零外部依赖。
+**OmniGate** 是用 Go 编写的 OpenAI 兼容 AI 网关。它将多个模型提供商聚合为统一端点，提供加权负载均衡、模型内密钥权重、熔断保护和多维统计。打包为单个约 34MB 的静态二进制文件，内嵌 React 18 管理界面，默认 SQLite 存储（可配 MySQL/Postgres 共享库），零外部依赖。
 
 **核心定位**：本地优先的模型代理，面向需要跨多个 LLM 提供商（智谱、OpenAI 兼容端点、Anthropic）路由请求的开发者，具备自动故障转移、密钥管理和隐私默认的请求日志。
 
@@ -38,7 +38,8 @@
 | **Proxy** | `internal/proxy/` | `/v1/*` 处理器、SSE 流式传输、协议适配器（OpenAI/Anthropic/Responses）、重试逻辑 |
 | **Router** | `internal/router/` | 加权模型选择、密钥权重/轮询游标、会话亲和、基于快照的路由 |
 | **Breaker** | `internal/breaker/` | 熔断器状态机（模型级 30s→1m→3m 阶梯，密钥级 401/403/429 处理）|
-| **Store** | `internal/store/` | GORM 模型、迁移、SQLite 访问（纯 Go `modernc.org/sqlite`，无 CGO）|
+| **Store** | `internal/store/` | GORM 模型、迁移、多后端访问：SQLite（`modernc.org/sqlite` 纯 Go 无 CGO）/ MySQL / Postgres；方言差异收口在 `dialect.go`（`Dialect`）|
+| **InitSQL** | `internal/store/initsql.go` | 启动层初始化 SQL：按方言切分语句（引号/注释/`$$` 函数体感知）、逐条执行、失败中止启动 |
 | **Config** | `internal/config/` | 两层配置：启动层（YAML）+ 运行层（SQLite，`atomic.Pointer` 热更新）|
 | **Notify** | `internal/notify/` | 软配额告警 + 站内通知中心：Webhook/IM 报文适配（飞书/钉钉/企业微信/Slack）、周期扫描（配额档位 + 模型健康）、站内通知渲染 |
 | **Update** | `internal/update/` | 版本自检与自更新：查询 GitHub 最新 Release（API + 302 双通道）、semver 比较、下载归档校验 sha256 后原地替换可执行文件（npm 安装则走 npm 全局升级）、后台模式重启助手 |
@@ -265,7 +266,8 @@ go vet ./...
 - `internal/proxy/adapter.go` – 协议转换（OpenAI ↔ Anthropic ↔ Responses）
 - `internal/router/router.go` – 加权选择 + 轮询、快照加载
 - `internal/breaker/breaker.go` – 熔断器 FSM、冷却阶梯
-- `internal/store/store.go` – SQLite 连接、迁移、清理任务
+- `internal/store/store.go` – 数据库连接（`OpenWith(Config)` 按驱动选 dialector）、迁移、清理任务
+- `internal/store/dialect.go` – 方言抽象：冲突子句/拼接/时间桶/回填日表达式/DDL/实例锚（Anchor）
 - `internal/api/api.go` – 管理 REST 服务器、实体 CRUD、统计聚合
 - `internal/notify/checker.go` – 告警扫描循环：配额档位（按 `quota.check_interval_s`）+ 模型健康（每 30s）
 - `internal/notify/feed.go` – 事件 → 站内通知行的文案渲染
@@ -541,6 +543,20 @@ go test -race ./...
 - **MCP 入口复用广场那一套，只是按端点过滤**。`/portal/mcp` 从同一个 `/portal/api/models` 里筛 `endpoint=mcp`，卡片与详情弹窗与广场共用（`PlazaCard.tsx`）；MCP 路由没有物理模型目标，所以详情里刻意不画「提供商占比」——那块会得出「0 个目标模型 / 该路由未配置目标模型」，把正常的 MCP 路由说成配错了。
 - **MCP 的工具清单在「没配白名单」时要靠后端同步快照补齐**。`route_mcp_target.exposed_tools` 为空表示暴露全部，存储里没有名单，门户得拿 `mcp_backend.tools_json` 回填（`TestPortalModelsExpandsExposedAllMcpTools`），否则卡片显示「0 个工具（全部）」而实际 `tools/list` 能问出一堆。工具名本身不是内部信息（调用方一问就有），后端地址与密钥仍然不外发；「暴露全部」与「白名单」在文案上要分开讲，二者对调用方是不同的承诺。
 
+### 数据库后端（SQLite / MySQL / Postgres）与初始化 SQL
+
+启动层 `database.driver` 决定后端：`sqlite`（默认，`path` 指向本地文件）| `mysql` / `postgres`（`dsn` 连接）。多入口部署要共用状态时换远程库——SQLite 是单文件本地库，多进程各持一份文件。
+
+五条容易踩的设计约束：
+
+- **方言差异只收口在 `Dialect`（`internal/store/dialect.go`）**，业务代码不得再写方言分支。已收口的差异：冲突子句（MySQL 用 `ON DUPLICATE KEY UPDATE`，且刻意不用 `INSERT IGNORE`——后者把「数据超长」也吞成警告）、字符串拼接（`CONCAT()` vs `||`）、时间桶（`col - (col % ?)`，MySQL 的 `/` 是小数除法）、回填日聚合的本地日历日表达式（远程库没有「进程本地时区」概念，用启动时刻固定偏移平移）、`PRAGMA wal_checkpoint`（仅 SQLite）、`content_log` 手工 DDL（MySQL 的 TEXT 不能带 DEFAULT 也不能进索引，索引内联进建表语句）。
+- **跨方言 upsert 用「参数拼两遍」的生成 SQL，不用 `clause.OnConflict`**。GORM 的 `Create` 会把带默认值的列从 INSERT 列清单里剔除（`callbacks/create.go`），`excluded.<col>` 就没得引用；而 `request_log_daily` 有 60 列。参数顺序由列清单派生（`dailyUpsertArgs` / `contentLogUpsertArgs` 与 `dailySumCols` / `contentLogCols` 严格对齐），测试用离线 DryRun（`SkipInitializeWithVersion` + `DisableAutomaticPing`，不连服务器）核对各方言渲染出的占位符个数与参数个数一致（`TestUpsertDailySQLPlaceholderAlignment` 等）——列名与取值错位只有真实后端才会报错，本地 sqlite 跑得再绿也发现不了。
+- **初始化 SQL 先于迁移执行、失败立即中止**。它负责的正是「迁移之前就该存在的东西」（建库、装扩展、Schema）；吞掉错误继续跑，会让「建表脚本半途而废」变成运行期更难定位的错误。语句按方言切分（`SplitStatements`：字符串/引号/行注释/块注释/MySQL `#` 注释/PG `$$` 函数体内的分号都不是边界；反斜杠转义只在 MySQL 开启——PG 默认 `standard_conforming_strings=on`，把它当转义会吞掉后一个引号、把两条语句并成一条；只剩注释的片段要丢弃，MySQL 对空语句报 ER_EMPTY_QUERY）。
+- **实例标识（anchor）= 数据库目标，绝不带凭据**。SQLite 用数据库文件绝对路径（PID 文件落数据库同目录）；远程库用 `driver://host:port/dbname`（MySQL 走 `ParseDSN`，PG 认 URL 与 keyword/value 两种 DSN；解析不出退回 DSN 的 sha256 前缀）。anchor 进入 PID 文件名与自启实例名；远程 PID 文件落 `~/.omnigate/`（数据库目录不可写）。`InstanceName` 对含 `://` 的锚不再做 `absPath`——远程标识本就与 cwd 无关，拼上 cwd 会算出另一个实例名、认不出已注册的自启项。
+- **连接串不进自启注册、不走命令行嵌入**。systemd unit / launchd plist / Windows 注册表都是明文；远程库实例注册自启必须把 `database.dsn` 落在 config.yaml 里经 `--config` 给出（`autostart.NewCommand` 在 `DSN != "" && CfgPath == ""` 时拒绝注册并说明原因）。`restartArgs` 也只在 CLI 显式给了 `--db-driver`/`--db-dsn` 时才把它们传给子进程。
+
+`Validate` 拒绝两件静默错配：driver=sqlite 却配了 dsn（会按本地文件悄悄跑起来）、远程驱动没有 dsn；连接池参数为负也拒绝。连接池默认按驱动区分：SQLite 4/2（单文件写串行），远程库 20/10。
+
 ---
 
 ## 快速参考
@@ -585,6 +601,9 @@ go fmt ./...
 - `ADMIN_USERNAME` – 管理登录用户名
 - `ADMIN_PASSWORD` – 管理登录密码
 - `DATABASE_PATH` – SQLite 文件路径
+- `DATABASE_DRIVER` – 数据库类型（sqlite/mysql/postgres）
+- `DATABASE_DSN` – 远程库连接串（mysql/postgres）
+- `DATABASE_INIT_SQL` – 初始化 SQL 文件列表（`filepath.SplitList` 分隔，PATH 同款语法）
 - `LOG_PATH` – 日志输出路径（或 `stdout`、`stderr`、`off`）
 
 更新检查相关的环境变量（与 npm postinstall 同名同义，便于内网自建镜像）：

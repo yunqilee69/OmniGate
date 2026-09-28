@@ -436,7 +436,7 @@ func (s *Server) breakdownFromRollup(w http.ResponseWriter, col string, dayFrom,
 			SUM(retries_sum) AS retries_sum`
 	var q string
 	if col == "model" {
-		q = `SELECT provider || '/' || model AS dim,
+		q = `SELECT ` + store.ConcatSQL(s.store.DB, "provider", "'/'", "model") + ` AS dim,
 			CASE WHEN provider = '' AND model = '' THEN route ELSE '' END AS unresolved_route,` + aggCols + `
 			FROM request_log_daily WHERE ` + where + `
 			GROUP BY provider, model, CASE WHEN provider = '' AND model = '' THEN route ELSE '' END
@@ -504,7 +504,7 @@ func (s *Server) breakdownFromRaw(w http.ResponseWriter, col string, from, to in
 	// provider/model 均为空（未选中后端）时再按 route 拆开并回传路由名，见 breakdownFromRollup。
 	var q string
 	if col == "model" {
-		q = `SELECT provider || '/' || model AS dim,
+		q = `SELECT ` + store.ConcatSQL(s.store.DB, "provider", "'/'", "model") + ` AS dim,
 			CASE WHEN provider = '' AND model = '' THEN route ELSE '' END AS unresolved_route,` + aggCols + `
 			FROM request_log WHERE ` + where + `
 			GROUP BY provider, model, CASE WHEN provider = '' AND model = '' THEN route ELSE '' END
@@ -623,8 +623,8 @@ func (s *Server) getStatsTimeseries(w http.ResponseWriter, r *http.Request) {
 // writeStatsTimeseries 分桶趋势的取数（管理面与门户共用）。始终读原始表，f.vkID>0 时按密钥过滤。
 func (s *Server) writeStatsTimeseries(w http.ResponseWriter, bucket, from, to int64, f statsFilter) {
 	where, filterArgs := f.where("created_at BETWEEN ? AND ?")
-	args := append([]any{bucket, bucket, from, to}, filterArgs...)
-	rows, err := s.store.DB.Raw(`SELECT (created_at / ?) * ? AS bucket,
+	args := append([]any{bucket, from, to}, filterArgs...)
+	rows, err := s.store.DB.Raw(`SELECT `+store.BucketSQL("created_at")+` AS bucket,
 		COUNT(*) AS total,
 		SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) AS success,
 		SUM(CASE WHEN status='error' THEN 1 ELSE 0 END) AS errors,

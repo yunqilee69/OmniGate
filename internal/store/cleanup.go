@@ -51,8 +51,8 @@ func PurgeRetentions(db *gorm.DB, logRetentionDays, captureRetentionDays int) (m
 			deleted["content_log"] = n
 		}
 	}
-	// 大删除后触发 WAL checkpoint，防止 WAL 文件无限增长
-	db.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
+	// 大删除后触发 WAL checkpoint，防止 WAL 文件无限增长（仅 SQLite 需要，见 Dialect.WALCheckpoint）
+	dialectOf(db).WALCheckpoint(db)
 	return deleted, nil
 }
 
@@ -79,7 +79,7 @@ func deleteAll(db *gorm.DB, tables ...string) (map[string]int64, error) {
 		cleared[table] = res.RowsAffected
 	}
 	// 清空后触发 WAL checkpoint
-	db.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
+	dialectOf(db).WALCheckpoint(db)
 	return cleared, nil
 }
 

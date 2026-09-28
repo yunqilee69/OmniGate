@@ -176,8 +176,8 @@ func State(name string) Info {
 }
 
 // Installed 注册是否存在 + 状态横幅文案。
-func Installed(dbPath string) (bool, string) {
-	info := State(InstanceName(dbPath))
+func Installed(anchor string) (bool, string) {
+	info := State(InstanceName(anchor))
 	if !info.Installed {
 		return false, "未安装"
 	}

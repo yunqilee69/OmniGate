@@ -81,6 +81,10 @@ func (s *Store) DeleteReadNotifications() (int64, error) {
 // 已读与未读分开计数，是因为按总行数一刀切会让未读通知被更新的已读通知挤出窗口后静默消失：
 // 用户刚打开抽屉前，一条还没看的告警就被清掉了。分开后未读只有在自身积压超过 keep 时才会
 // 丢最旧的几条（上限 2×keep 行，量级依旧可忽略）。
+//
+// 不用 NOT IN (SELECT ... LIMIT n)：MySQL 明确不支持 IN/ALL/ANY/SOME 子查询里带 LIMIT，
+// 改用「取该类别第 keep 新的 id，再删比它更旧的行」——行数不足 keep 时子查询返回 NULL，
+// id < NULL 不匹配任何行，恰好就是「无需剪枝」。id 唯一，不存在并列问题。
 func (s *Store) PruneNotifications(keep int) (int64, error) {
 	if keep <= 0 {
 		return 0, nil
@@ -89,7 +93,7 @@ func (s *Store) PruneNotifications(keep int) (int64, error) {
 	for _, class := range []string{"read_at > 0", "read_at = 0"} {
 		res := s.DB.Exec(
 			"DELETE FROM notification WHERE "+class+
-				" AND id NOT IN (SELECT id FROM notification WHERE "+class+" ORDER BY id DESC LIMIT ?)", keep)
+				" AND id < (SELECT id FROM notification WHERE "+class+" ORDER BY id DESC LIMIT 1 OFFSET ?)", keep-1)
 		if res.Error != nil {
 			return deleted, res.Error
 		}

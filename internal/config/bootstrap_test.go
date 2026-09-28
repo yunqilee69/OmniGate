@@ -234,3 +234,88 @@ func TestLoadBootstrapExistingReadsFile(t *testing.T) {
 		t.Fatalf("解析结果不对: %+v", boot)
 	}
 }
+
+func TestDatabaseValidate(t *testing.T) {
+	tests := []struct {
+		name string
+		db   Database
+		want string // 期望错误子串；空表示应通过
+	}{
+		{"default sqlite", Database{}, ""},
+		{"sqlite alias", Database{Driver: "sqlite3", Path: "/tmp/x.db"}, ""},
+		{"mysql ok", Database{Driver: "mysql", DSN: "u:p@tcp(127.0.0.1:3306)/gw"}, ""},
+		{"mariadb alias ok", Database{Driver: "mariadb", DSN: "u:p@tcp(127.0.0.1:3306)/gw"}, ""},
+		{"pg ok", Database{Driver: "postgresql", DSN: "postgres://u:p@h/db"}, ""},
+		{"mysql without dsn", Database{Driver: "mysql"}, "需要 database.dsn"},
+		{"pg without dsn", Database{Driver: "postgres"}, "需要 database.dsn"},
+		{"sqlite with dsn", Database{Driver: "sqlite", DSN: "u:p@tcp(h)/db"}, "不使用 database.dsn"},
+		{"bad driver", Database{Driver: "oracle"}, "不支持的 database.driver"},
+		{"negative pool", Database{Driver: "mysql", DSN: "d", MaxOpenConns: -1}, "不能为负"},
+		{"negative lifetime", Database{Driver: "mysql", DSN: "d", ConnMaxLifetimeS: -5}, "不能为负"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := tt.db.Validate()
+			if tt.want == "" {
+				if err != nil {
+					t.Fatalf("Validate() = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("Validate() = %v, want contains %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestLoadBootstrapDatabaseDriverAndDSN(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cfg.yaml")
+	yaml := "database:\n  driver: postgres\n  dsn: postgres://u:p@db.internal:5432/gw\n  init_sql:\n    - /etc/omnigate/init.sql\n  init_sql_inline: \"CREATE EXTENSION IF NOT EXISTS pgcrypto;\"\n  max_open_conns: 30\n  conn_max_lifetime_s: 600\n"
+	if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	boot, err := LoadBootstrap(path)
+	if err != nil {
+		t.Fatalf("load bootstrap: %v", err)
+	}
+	if boot.Database.Driver != "postgres" || boot.Database.DSN != "postgres://u:p@db.internal:5432/gw" {
+		t.Fatalf("database = %+v", boot.Database)
+	}
+	if len(boot.Database.InitSQL) != 1 || boot.Database.InitSQL[0] != "/etc/omnigate/init.sql" {
+		t.Fatalf("init_sql = %v", boot.Database.InitSQL)
+	}
+	if boot.Database.InitSQLInline == "" || boot.Database.MaxOpenConns != 30 || boot.Database.ConnMaxLifetimeS != 600 {
+		t.Fatalf("database pool/init = %+v", boot.Database)
+	}
+	if got := boot.DBDriver(); got != "postgres" {
+		t.Fatalf("DBDriver() = %q", got)
+	}
+}
+
+func TestLoadBootstrapEnvOverrideDatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cfg.yaml")
+	if err := os.WriteFile(path, []byte("database:\n  driver: sqlite\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DATABASE_DRIVER", "mysql")
+	t.Setenv("DATABASE_DSN", "u:p@tcp(10.0.0.9:3306)/gw")
+	// 文件路径列表按 os.PathListSeparator 分隔（PATH 同款语法）。
+	t.Setenv("DATABASE_INIT_SQL", string(filepath.ListSeparator)+"/a.sql"+string(filepath.ListSeparator)+"/b.sql")
+	boot, err := LoadBootstrap(path)
+	if err != nil {
+		t.Fatalf("load bootstrap: %v", err)
+	}
+	if boot.Database.Driver != "mysql" || boot.Database.DSN != "u:p@tcp(10.0.0.9:3306)/gw" {
+		t.Fatalf("env override missing: %+v", boot.Database)
+	}
+	if len(boot.Database.InitSQL) != 2 || boot.Database.InitSQL[0] != "/a.sql" || boot.Database.InitSQL[1] != "/b.sql" {
+		t.Fatalf("init_sql env = %v", boot.Database.InitSQL)
+	}
+}
+
+func TestDBDriverFallsBackToSQLite(t *testing.T) {
+	if got := (Bootstrap{}).DBDriver(); got != "sqlite" {
+		t.Fatalf("zero bootstrap DBDriver = %q, want sqlite", got)
+	}
+}

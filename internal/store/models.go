@@ -17,7 +17,7 @@ type Provider struct {
 	TimeoutMs int    `json:"timeout_ms" gorm:"not null;default:120000"`
 	Remark    string `json:"remark" gorm:"size:1024;not null;default:''"`
 	// 客户端模拟请求头（JSON 对象 {"User-Agent":"..."}）；空 = 不模拟，透传客户端自带头。
-	HeaderProfile string `json:"header_profile" gorm:"type:text;not null;default:''"`
+	HeaderProfile string `json:"header_profile" gorm:"type:text;not null"`
 	CreatedAt     int64  `json:"created_at" gorm:"autoCreateTime"`
 	UpdatedAt     int64  `json:"updated_at" gorm:"autoUpdateTime"`
 }
@@ -99,7 +99,7 @@ type ApiKey struct {
 }
 
 // Model 真实模型。禁用/熔断状态机已退役，粒度下沉为模型×密钥组合（ModelKeyBan）。
-// Protocol 决定上游调用格式：completions(/chat/completions) | responses(/responses) | messages(/messages)。
+// Protocol 决定上游调用格式：completions(/chat/completions) | responses(/responses) | messages(/messages) | gemini(/models/x:generateContent)。
 // Type 决定端点家族：chat(/v1/chat/completions) | embedding(/v1/embeddings) | rerank(/v1/rerank) | image(/v1/images/generations)
 // | tts(/v1/audio/speech) | stt(/v1/audio/transcriptions) | video(/v1/videos，异步任务)；非 chat 仅 completions 直通。
 type Model struct {
@@ -107,9 +107,9 @@ type Model struct {
 	ProviderID    int64   `json:"provider_id" gorm:"not null;uniqueIndex:idx_model_provider_name"`
 	Name          string  `json:"name" gorm:"size:191;not null;uniqueIndex:idx_model_provider_name"`
 	Type          string  `json:"type" gorm:"size:32;not null;default:'chat'"`          // chat | embedding | rerank | image | tts | stt | video
-	Protocol      string  `json:"protocol" gorm:"size:32;not null;default:completions"` // completions | responses | messages
+	Protocol      string  `json:"protocol" gorm:"size:32;not null;default:completions"` // completions | responses | messages | gemini
 	ApiPath       string  `json:"api_path" gorm:"size:512;not null;default:''"`         // 自定义 API 路径覆盖
-	BodyOverride  string  `json:"body_override" gorm:"type:text;not null;default:''"`   // 请求体覆盖 JSON
+	BodyOverride  string  `json:"body_override" gorm:"type:text;not null"`              // 请求体覆盖 JSON
 	InputPrice    float64 `json:"input_price" gorm:"not null;default:0"`                // 每 1M prompt token 价格（billing_mode=token）
 	CachedPrice   float64 `json:"cached_price" gorm:"not null;default:0"`               // 每 1M 命中缓存输入 token 价格；<=0 回退输入价
 	OutputPrice   float64 `json:"output_price" gorm:"not null;default:0"`               // 每 1M completion token 价格（billing_mode=token）
@@ -147,15 +147,15 @@ type ModelKeyBan struct {
 }
 
 // Route 逻辑路由（客户端请求的 modelId）。
-// Endpoint 决定协议族：completions(/v1/chat/completions) | messages(/v1/messages) | responses(/v1/responses) | mcp(/v1/mcp/{name})。
+// Endpoint 决定协议族：completions(/v1/chat/completions) | messages(/v1/messages) | responses(/v1/responses) | gemini(/v1/gemini) | mcp(/v1/mcp/{name})。
 type Route struct {
 	ID       int64  `json:"id" gorm:"primaryKey;autoIncrement"`
 	Name     string `json:"name" gorm:"size:191;not null;uniqueIndex"`
-	Endpoint string `json:"endpoint" gorm:"size:32;not null;default:completions"` // completions | messages | responses | mcp
+	Endpoint string `json:"endpoint" gorm:"size:32;not null;default:completions"` // completions | messages | responses | gemini | mcp
 	// FallbackModelID 路由级兜底模型：目标后端全灭时单次尝试的目标（0=不兜底）。
 	// 协议/类型必须匹配 Endpoint（创建/更新时校验），触发条件与统计口径不变（is_fallback）。
 	FallbackModelID int64            `json:"fallback_model_id" gorm:"not null;default:0"`
-	BodyOverride    string           `json:"body_override" gorm:"type:text;not null;default:''"` // 请求体覆盖 JSON
+	BodyOverride    string           `json:"body_override" gorm:"type:text;not null"` // 请求体覆盖 JSON
 	Remark          string           `json:"remark" gorm:"size:1024;not null;default:''"`
 	Targets         []RouteTarget    `json:"targets" gorm:"foreignKey:RouteID"`
 	McpTargets      []RouteMcpTarget `json:"mcp_targets" gorm:"foreignKey:RouteID"`
@@ -180,7 +180,7 @@ type MCPBackend struct {
 	TimeoutMs     int    `json:"timeout_ms" gorm:"not null;default:30000"`
 	Status        string `json:"status" gorm:"size:32;not null;default:'active'"`
 	Remark        string `json:"remark" gorm:"size:1024;not null;default:''"`
-	ToolsJSON     string `json:"-" gorm:"column:tools_json;type:text;not null;default:''"`
+	ToolsJSON     string `json:"-" gorm:"column:tools_json;type:text;not null"`
 	ToolsSyncedAt int64  `json:"tools_synced_at" gorm:"not null;default:0"`
 	CreatedAt     int64  `json:"created_at" gorm:"autoCreateTime"`
 	UpdatedAt     int64  `json:"updated_at" gorm:"autoUpdateTime"`
@@ -193,7 +193,7 @@ type RouteMcpTarget struct {
 	ID               int64  `json:"id" gorm:"primaryKey;autoIncrement"`
 	RouteID          int64  `json:"route_id" gorm:"not null;index:idx_rmt_route;uniqueIndex:idx_rmt_route_mcp"`
 	MCPBackendID     int64  `json:"mcp_backend_id" gorm:"not null;uniqueIndex:idx_rmt_route_mcp"`
-	ExposedToolsJSON string `json:"-" gorm:"column:exposed_tools;type:text;not null;default:''"`
+	ExposedToolsJSON string `json:"-" gorm:"column:exposed_tools;type:text;not null"`
 }
 
 // ParseExposedTools 解析路由目标上的工具白名单。
@@ -260,13 +260,13 @@ func NormalizeExposedToolNames(names []string) ([]string, error) {
 // AppConfig 运行层配置（key-value，value 为 JSON 编码）。
 type AppConfig struct {
 	Key   string `json:"key" gorm:"primaryKey;column:key;size:64"`
-	Value string `json:"value" gorm:"not null"`
+	Value string `json:"value" gorm:"type:text;not null"`
 }
 
 // VirtualKey 虚拟密钥（消费者凭证）。客户端使用虚拟 key 访问网关，网关负责限流、配额控制和转发。
 type VirtualKey struct {
 	ID       int64  `gorm:"primaryKey;autoIncrement"`
-	KeyValue string `gorm:"uniqueIndex;not null" json:"-"` // vk-xxx 格式
+	KeyValue string `gorm:"size:191;uniqueIndex;not null" json:"-"` // vk-xxx 格式
 	Name     string `gorm:"not null"`
 	Status   string `gorm:"not null;default:active"` // active | disabled
 
@@ -284,7 +284,7 @@ type VirtualKey struct {
 	NotifiedAt       int64 `gorm:"not null;default:0"` // 最近一次通知时间（repeat 节流用）
 
 	// 访问控制
-	AllowedRoutes string `gorm:"not null;default:''"` // JSON 数组，允许的路由 ID 列表，空=全部
+	AllowedRoutes string `gorm:"type:text;not null"` // JSON 数组，允许的路由 ID 列表，空=全部
 
 	// 统计
 	TotalRequests int64 `gorm:"not null;default:0"`
@@ -305,12 +305,12 @@ type NotifyChannel struct {
 	Type    string `json:"type" gorm:"size:32;not null;default:'webhook'"` // webhook|feishu|dingtalk|wecom|slack
 	URL     string `json:"url" gorm:"size:1024;not null"`
 	Secret  string `json:"secret" gorm:"size:512;not null;default:''"`
-	Headers string `json:"headers" gorm:"type:text;not null;default:''"`
+	Headers string `json:"headers" gorm:"type:text;not null"`
 	// Enabled 刻意不带 default 标签：GORM 对带默认值的字段会跳过零值插入，
 	// 那样「创建时就关闭渠道」会被静默写成启用。默认启用由 API 层显式赋值。
 	Enabled    bool   `json:"enabled" gorm:"not null"`
 	LastStatus string `json:"last_status" gorm:"size:32;not null;default:''"` // ok | error
-	LastError  string `json:"last_error" gorm:"type:text;not null;default:''"`
+	LastError  string `json:"last_error" gorm:"type:text;not null"`
 	LastSentAt int64  `json:"last_sent_at" gorm:"not null;default:0"`
 	CreatedAt  int64  `json:"created_at" gorm:"autoCreateTime"`
 	UpdatedAt  int64  `json:"updated_at" gorm:"autoUpdateTime"`
@@ -327,7 +327,7 @@ type Notification struct {
 	Type  string `json:"type" gorm:"size:64;not null;index"` // 见 NotifyType* 常量
 	Level string `json:"level" gorm:"size:16;not null;default:'info'"`
 	Title string `json:"title" gorm:"size:255;not null"`
-	Body  string `json:"body" gorm:"type:text;not null;default:''"`
+	Body  string `json:"body" gorm:"type:text;not null"`
 	// Subject 事件主体，"model:12" / "vk:3" / "channel:2"，供前端跳转与排查。
 	Subject   string `json:"subject" gorm:"size:64;not null;default:'';index"`
 	ReadAt    int64  `json:"read_at" gorm:"not null;default:0"` // 0 = 未读
@@ -388,12 +388,12 @@ type RequestLog struct {
 type ContentLog struct {
 	RequestID            string `json:"request_id" gorm:"primaryKey;column:request_id;size:64"`
 	Route                string `json:"route" gorm:"size:191;not null"`
-	ClientRequestHeaders string `json:"client_request_headers" gorm:"type:text;not null;default:''"` // 入站请求头（客户端 → OmniGate，未修改）
-	ClientRequestBody    string `json:"client_request_body" gorm:"type:text;not null;default:''"`    // 入站请求体（客户端原始提交，未修改）
-	RequestURL           string `json:"request_url" gorm:"size:512;not null;default:''"`             // 出站请求完整 URL（OmniGate → 上游，含 path 与 query；query 中的密钥参数值脱敏）
-	RequestHeaders       string `json:"request_headers" gorm:"type:text;not null;default:''"`        // 出站请求头（OmniGate → 上游）
-	RequestBody          string `json:"request_body" gorm:"type:text;not null"`                      // 出站请求体（转换后实际发送）
-	ResponseHeaders      string `json:"response_headers" gorm:"type:text;not null;default:''"`
+	ClientRequestHeaders string `json:"client_request_headers" gorm:"type:text;not null"` // 入站请求头（客户端 → OmniGate，未修改）
+	ClientRequestBody    string `json:"client_request_body" gorm:"type:text;not null"`    // 入站请求体（客户端原始提交，未修改）
+	RequestURL           string `json:"request_url" gorm:"size:512;not null;default:''"`  // 出站请求完整 URL（OmniGate → 上游，含 path 与 query；query 中的密钥参数值脱敏）
+	RequestHeaders       string `json:"request_headers" gorm:"type:text;not null"`        // 出站请求头（OmniGate → 上游）
+	RequestBody          string `json:"request_body" gorm:"type:text;not null"`           // 出站请求体（转换后实际发送）
+	ResponseHeaders      string `json:"response_headers" gorm:"type:text;not null"`
 	ResponseBody         string `json:"response_body" gorm:"type:text;not null"`
 	CreatedAt            int64  `json:"created_at" gorm:"autoCreateTime;index"` // 保留期清理按时间扫描
 }
