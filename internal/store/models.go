@@ -129,8 +129,12 @@ type Model struct {
 	CooldownUntil int64  `json:"cooldown_until" gorm:"not null;default:0"`
 	DisableReason string `json:"disable_reason" gorm:"size:512;not null;default:''"`
 	LastError     string `json:"last_error" gorm:"size:512;not null;default:''"`
-	CreatedAt     int64  `json:"created_at" gorm:"autoCreateTime"`
-	UpdatedAt     int64  `json:"updated_at" gorm:"autoUpdateTime"`
+	// NotifiedStatus 已就哪个健康态通知过：'' = 未处于已通知的异常态，'disabled' = 已就
+	// 「全部密钥被禁用」通知过。派生健康态由 store.ModelHealth 实时算出，本列只抑制重复通知；
+	// 通知行可被用户删除，所以状态必须放这里而不是通知表。
+	NotifiedStatus string `json:"-" gorm:"size:32;not null;default:''"`
+	CreatedAt      int64  `json:"created_at" gorm:"autoCreateTime"`
+	UpdatedAt      int64  `json:"updated_at" gorm:"autoUpdateTime"`
 }
 
 // ModelKey 模型 × 密钥 多对多关联。
@@ -286,6 +290,12 @@ type VirtualKey struct {
 	TotalBudgetUSD float64 `gorm:"not null;default:0"` // 总限额（美元），0=不限制
 	UsedUSD        float64 `gorm:"not null;default:0"` // 已使用金额
 
+	// 软配额告警。当前档位不落库（由 used/total + 生效阈值实时推导，见 quota_alert.go），
+	// 这两列只记「已经通知到什么程度」，作为抑制重复通知的依据。
+	WarnThresholdPct int   `gorm:"not null;default:0"` // 该密钥预警阈值，0=继承全局 quota.warn_pct
+	NotifiedLevel    int   `gorm:"not null;default:0"` // 已通知过的最高档位 0/1/2，仅投递成功后推进
+	NotifiedAt       int64 `gorm:"not null;default:0"` // 最近一次通知时间（repeat 节流用）
+
 	// 访问控制
 	AllowedRoutes string `gorm:"not null;default:''"` // JSON 数组，允许的路由 ID 列表，空=全部
 
@@ -298,6 +308,57 @@ type VirtualKey struct {
 }
 
 func (AppConfig) TableName() string { return "app_config" }
+
+// NotifyChannel 通知渠道：软配额告警的出站目标。Headers 为自定义请求头的 JSON 对象文本，
+// Secret 为飞书/钉钉机器人加签密钥。Last* 记录最近一次投递结果，供管理台判断
+// 「告警到底有没有发出去」——投递是旁路的，静默失败只能靠这里暴露。
+type NotifyChannel struct {
+	ID      int64  `json:"id" gorm:"primaryKey;autoIncrement"`
+	Name    string `json:"name" gorm:"size:191;not null"`
+	Type    string `json:"type" gorm:"size:32;not null;default:'webhook'"` // webhook|feishu|dingtalk|wecom|slack
+	URL     string `json:"url" gorm:"size:1024;not null"`
+	Secret  string `json:"secret" gorm:"size:512;not null;default:''"`
+	Headers string `json:"headers" gorm:"type:text;not null;default:''"`
+	// Enabled 刻意不带 default 标签：GORM 对带默认值的字段会跳过零值插入，
+	// 那样「创建时就关闭渠道」会被静默写成启用。默认启用由 API 层显式赋值。
+	Enabled    bool   `json:"enabled" gorm:"not null"`
+	LastStatus string `json:"last_status" gorm:"size:32;not null;default:''"` // ok | error
+	LastError  string `json:"last_error" gorm:"type:text;not null;default:''"`
+	LastSentAt int64  `json:"last_sent_at" gorm:"not null;default:0"`
+	CreatedAt  int64  `json:"created_at" gorm:"autoCreateTime"`
+	UpdatedAt  int64  `json:"updated_at" gorm:"autoUpdateTime"`
+}
+
+// Notification 站内通知（管理台通知中心的一条事实记录）。
+// 与 NotifyChannel 的分工：NotifyChannel 是「往哪里外发」的配置，这里是「发生了什么」的站内记录。
+//
+// 告警去重状态刻意不放在本表：表行可由用户删除，若靠「查最近一条同 subject 的通知」判断
+// 是否需要再通知，删掉即复活、永远删不干净。去重状态一律落在被监控实体自己的列上
+// （virtual_key.notified_level、model.notified_status），本表只存事实。
+type Notification struct {
+	ID    int64  `json:"id" gorm:"primaryKey;autoIncrement"`
+	Type  string `json:"type" gorm:"size:64;not null;index"` // 见 NotifyType* 常量
+	Level string `json:"level" gorm:"size:16;not null;default:'info'"`
+	Title string `json:"title" gorm:"size:255;not null"`
+	Body  string `json:"body" gorm:"type:text;not null;default:''"`
+	// Subject 事件主体，"model:12" / "vk:3" / "channel:2"，供前端跳转与排查。
+	Subject   string `json:"subject" gorm:"size:64;not null;default:'';index"`
+	ReadAt    int64  `json:"read_at" gorm:"not null;default:0"` // 0 = 未读
+	CreatedAt int64  `json:"created_at" gorm:"autoCreateTime;index"`
+}
+
+// 通知级别与类型。Type 是自由字符串，新增事件类型不需要改表。
+const (
+	NotifyLevelInfo    = "info"
+	NotifyLevelWarning = "warning"
+	NotifyLevelError   = "error"
+
+	NotifyTypeModelDisabled       = "model.disabled"        // 模型全部密钥被永久禁用
+	NotifyTypeModelRecovered      = "model.recovered"       // 从「全禁用」回到可用
+	NotifyTypeQuotaWarn           = "quota.warn"            // 虚拟密钥用量跨过预警阈值
+	NotifyTypeQuotaExceeded       = "quota.exceeded"        // 虚拟密钥用量用满额度
+	NotifyTypeQuotaDeliveryFailed = "quota.delivery_failed" // 配额告警外发渠道投递失败
+)
 
 // RequestLog 请求日志（统计事实表，只增不改；表结构上不存在任何请求内容字段）。
 // Endpoint 记录请求进入的端点类型（completions/messages/responses/embedding/rerank/image/tts/stt/video），

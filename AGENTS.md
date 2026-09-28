@@ -39,6 +39,7 @@
 | **Breaker** | `internal/breaker/` | 熔断器状态机（模型级 30s→1m→3m 阶梯，密钥级 401/403/429 处理）|
 | **Store** | `internal/store/` | GORM 模型、迁移、SQLite 访问（纯 Go `modernc.org/sqlite`，无 CGO）|
 | **Config** | `internal/config/` | 两层配置：启动层（YAML）+ 运行层（SQLite，`atomic.Pointer` 热更新）|
+| **Notify** | `internal/notify/` | 软配额告警 + 站内通知中心：Webhook/IM 报文适配（飞书/钉钉/企业微信/Slack）、周期扫描（配额档位 + 模型健康）、站内通知渲染 |
 | **API** | `internal/api/` | 管理 REST（实体 CRUD、统计聚合、健康检查）、鉴权中间件 |
 
 ### 数据流
@@ -73,7 +74,7 @@ internal/
 web/                   # React 18 + Ant Design 5 + ECharts 前端
   ├── src/
   │   ├── pages/       # Dashboard、Stats、Routes、Models、Keys、Logs、Settings
-  │   ├── components/  # StatusTag、Chart、ModelTestModal
+  │   ├── components/  # StatusTag、Chart、ModelTestModal、NotifyChannelsPanel、NotificationBell
   │   └── utils/       # format.ts（数字、费用、计数）
   └── vite.config.ts   # 构建到 internal/webui/dist/，代理 /api、/v1 到 :27777
 docs/
@@ -257,6 +258,12 @@ go vet ./...
 - `internal/breaker/breaker.go` – 熔断器 FSM、冷却阶梯
 - `internal/store/store.go` – SQLite 连接、迁移、清理任务
 - `internal/api/api.go` – 管理 REST 服务器、实体 CRUD、统计聚合
+- `internal/notify/checker.go` – 告警扫描循环：配额档位（按 `quota.check_interval_s`）+ 模型健康（每 30s）
+- `internal/notify/feed.go` – 事件 → 站内通知行的文案渲染
+- `internal/store/quota_alert.go` – 告警档位判定（`AlertLevelOf` / `EffectiveWarnPct`）
+- `internal/store/notification.go` – 站内通知读写（列表/已读/未读/剪枝）
+- `internal/store/model_health.go` – 模型健康派生判定（`ModelHealth`，与 `/api/health` 共用）
+- `internal/api/notifications.go` – 通知中心 REST（只读 + 标记/删除，无创建入口）
 
 ### 构建与发布
 
@@ -426,6 +433,28 @@ go test -race ./...
 可选功能（默认开启）：记住会话上次成功的模型（通过请求头识别），下次请求优先使用该模型以最小化对话中的模型切换。
 
 **检查的请求头**（可配置）：`X-Session-ID`、`X-Conversation-ID` 等。
+
+### 软配额告警
+
+虚拟密钥美元预算是**硬限**（超限入口返回 402）；告警是叠加其上的软提醒，默认阈值 80%（`quota.warn_pct`，密钥可用 `warn_threshold_pct` 覆盖），跨过阈值与用满额度时向启用的通知渠道推送。
+
+两条容易踩的设计约束：
+
+- **当前档位不落库**。`alert_level` 由 `used_usd / total_budget_usd + 生效阈值` 实时推导（`store.AlertLevelOf`），落库的 `notified_level` 只表示「已通知到哪一档」，用于抑制重复通知。因此改配额后管理台立刻正确，不需要后台补偿。
+- **超限必须用 `used >= total` 直接比较**，不能按百分比判 100%——费用是浮点累加，`CheckVKBudget` 用的也是 `>=`，两处口径不一致会导致通知文案与实际放行行为打架（`TestAlertLevelMatchesBudgetGate` 锁定该性质）。
+
+重新武装（`notified_level` 归零）只发生在 `UpdateVirtualKey`（配额或阈值**实际变化**时）与 `ResetVirtualKeyBudget` 两处写路径；派生档位下降时**不写库**。
+
+### 通知中心（站内通知）
+
+顶栏铃铛 + 未读角标，抽屉内查看/标记/删除。事件类型：`model.disabled`、`model.recovered`、`quota.warn`、`quota.exceeded`、`quota.delivery_failed`（`type` 是自由字符串，新增类型不用改表）。
+
+两条容易踩的设计约束：
+
+- **告警去重状态不能放在通知表里**。通知行可由用户删除；若靠「查最近一条同 subject 的通知」判断是否需要再通知，删掉即复活、永远删不干净。去重态一律落在被监控实体自己的列上（`virtual_key.notified_level`、`model.notified_status`），通知表只存事实。
+- **模型级 `disabled` 是派生结论**，没有单一写入点：熔断粒度是 模型×密钥 组合，模型不可用 = 绑定密钥全部 `perm_banned`（`store.ModelHealth`，与 `/api/health` 共用）。所以检测放在周期扫描里，只在 `disabled` 与其恢复两个跃迁上记通知；`cooldown`/`no_key` 会自愈或无需处理，记了只会刷屏。
+
+配额类事件受 `quota.alert_enabled` 管（关掉后站内与外发一起停）；模型类受 `notify.model_health_enabled` 管。通知表按 `store.NotificationKeepRows`（500 条）在每小时清理循环里剪枝，不单独开保留期配置。
 
 ---
 

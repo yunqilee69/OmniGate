@@ -473,6 +473,20 @@ GET/POST         /api/keys                 PUT/DELETE /api/keys/{id}     # 新�
 GET/POST         /api/models               PUT/DELETE /api/models/{id}
 GET/POST         /api/routes               PUT/DELETE /api/routes/{id}
 
+# 配额告警渠道（软告警，见 §8.3）
+GET/POST         /api/notify-channels      PUT/DELETE /api/notify-channels/{id}
+POST             /api/notify-channels/test            # 未保存草稿的发送测试，返回 {ok,status_code,latency_ms,error}
+POST             /api/notify-channels/{id}/test       # 已保存渠道的发送测试，结果写回渠道的 last_*
+
+# 通知中心（站内通知，见 §8.4）。只读 + 标记/删除，没有创建入口——通知由系统产生
+GET              /api/notifications?unread=1&page=1&size=20   # {total, unread, items}；size 上限 200、默认 20
+GET              /api/notifications/unread-count              # {unread}，顶栏角标轮询用
+POST             /api/notifications/{id}/read                 # 单条已读；id 不存在返回 404
+POST             /api/notifications/{id}/unread
+POST             /api/notifications/read-all                  # {updated}
+DELETE           /api/notifications/read                      # 清空已读，未读不动
+DELETE           /api/notifications/{id}
+
 # 健康与恢复
 GET              /api/health               # 全量状态：模型熔断态、key 态、冷却倒计时
 POST             /api/models/{id}/enable   # 手动解禁（重置 fail_count/status）
@@ -532,6 +546,102 @@ POST /api/maintenance/clear-stats             # body {"confirm":true}；清空�
 - 内容日志独立保留期（`capture.retention_days` 默认 3 天，独立于 `log.retention_days`）；保留期由后台任务每小时自动清理落实（启动 30 秒后先跑一轮），也可经 `POST /api/maintenance/cleanup` 手动触发
 - key 值仅存 `api_key` 表，日志与统计中只出现 `key_id`；内容捕获的出站请求 URL（`request_url`）同理——query 中命中 key/token/auth 等片段的参数值脱敏后再落库
 
+### 8.3 软配额告警（用量阈值通知）
+
+虚拟密钥的美元预算是**硬限**（`used_usd >= total_budget_usd` 时入口中间件直接返回 402）；本节描述叠加在其上的**软告警**：跨过阈值时主动通知，让人在限额被撞满之前介入。
+
+**核心取舍：当前档位不落库。** 告警档位是 `(used_usd, total_budget_usd, 生效阈值)` 的纯函数（`store.AlertLevelOf`），管理台每次读接口实时推导，不读任何缓存列。落库的只有「已通知到哪一档」：
+
+```sql
+-- virtual_key 追加三列（migrateVKAlertState 显式 ALTER 补齐，避免 SQLite 整表重建）
+ALTER TABLE virtual_key ADD COLUMN warn_threshold_pct INTEGER NOT NULL DEFAULT 0; -- 0=继承全局
+ALTER TABLE virtual_key ADD COLUMN notified_level    INTEGER NOT NULL DEFAULT 0; -- 已通知过的最高档位
+ALTER TABLE virtual_key ADD COLUMN notified_at       INTEGER NOT NULL DEFAULT 0; -- 最近通知时间
+
+-- 通知渠道（软告警的出站目标）
+CREATE TABLE notify_channel (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  name         TEXT NOT NULL,
+  type         TEXT NOT NULL DEFAULT 'webhook',   -- webhook | feishu | dingtalk | wecom | slack
+  url          TEXT NOT NULL,
+  secret       TEXT NOT NULL DEFAULT '',          -- 飞书/钉钉加签密钥
+  headers      TEXT NOT NULL DEFAULT '',          -- 自定义请求头 JSON 对象文本
+  enabled      INTEGER NOT NULL,                  -- 刻意无 SQL 默认值：GORM 对带默认值的字段会跳过零值插入
+  last_status  TEXT NOT NULL DEFAULT '',          -- ok | error，最近一次投递结果
+  last_error   TEXT NOT NULL DEFAULT '',
+  last_sent_at INTEGER NOT NULL DEFAULT 0,
+  created_at   INTEGER, updated_at INTEGER
+);
+```
+
+档位定义与判定口径：
+
+| 档位 | 条件 | 含义 |
+|---|---|---|
+| 0 正常 | `used < total × warnPct%` | — |
+| 1 预警 | `used/total ≥ warnPct%` | 接近上限 |
+| 2 超限 | `used >= total` | 硬限已生效，请求返回 402 |
+
+超限用 `used >= total` 直接比较而非按百分比判等：费用是浮点累加，`9.999999999999998/10` 这类值按百分比判 100% 会漏判；`CheckVKBudget` 的硬限判定用的就是 `>=`，**两处口径必须一致**，否则通知文案会与实际放行行为打架（有 `TestAlertLevelMatchesBudgetGate` 锁定）。
+
+**扫描与去重**：`internal/notify.Checker` 常驻 goroutine，固定 30s 步长轮询、按 `quota.check_interval_s` 判断是否到点（不重建 ticker，故改配置即时生效）。每轮对每个有额度的密钥：派生档位 **高于** `notified_level` 才宣告，**低于**则什么都不做（派生值本就实时正确，写库只会引入不一致）；相等且 `quota.repeat_interval_h > 0` 时按间隔重复提醒。
+
+**「宣告」= 写一条站内通知**（见 §8.4），写成功才推进档位；写失败不推进、下轮重试，事件不会静默丢失。外发渠道只是尽力而为的旁路：
+
+| 情形 | 旧行为 | 现行为 | 理由 |
+|---|---|---|---|
+| 无启用渠道 | 什么都不做，档位不推进（配好渠道后补发） | 照常写站内通知并推进档位 | 站内通知是「记录」；没有外发目标时更该留下事实，否则用户永远看不到配额事件 |
+| 渠道全部失败 | 不推进档位，下轮重试 | 已写站内通知即推进；失败另记一条 `quota.delivery_failed` | 一元状态无法同时表达「站内已记」与「外发待重试」，且重试收益（5 分钟后再 ping 一次）小于新增一套待投递状态的成本。失败可观测性由渠道行的 `last_status/last_error` 与 `delivery_failed` 通知共同保证 |
+
+**重新武装**（回答「预警发过之后用户提额，还会不会再通知」）：`used_usd` 单调不减（`settle.go` 只做加法，唯一归零路径是重置预算），所以占比回落只可能来自用户提额或重置预算——恰好就是该重新武装的两个动作。因此归零只发生在两处**显式写路径**：`UpdateVirtualKey`（仅当 `total_budget_usd` 或 `warn_threshold_pct` 实际变化时）与 `ResetVirtualKeyBudget`。只改名称/状态/路由授权不归零，避免无谓重发。由于走的是 API 写路径而非扫描，告警总开关关闭期间同样正常归零，不存在「关掉再打开后档位陈旧、该通知不通知」的坑。
+
+**投递**：单次尝试不重试，10s 超时，非 2xx 记为失败；飞书/钉钉/企业微信在加签错误等情况下返回 **HTTP 200 + 业务错误码**，必须解析响应体判失败，否则「发送测试」按钮形同虚设。结果写回渠道行的 `last_*` 三列，让管理台一眼看出告警有没有真的发出去。
+
+### 8.4 通知中心（站内系统通知）
+
+管理台顶栏铃铛 + 未读角标，抽屉内查看系统事件，支持已读/未读/删除。事件类型是自由字符串，新增类型不用改表：
+
+| type | 级别 | 触发 |
+|---|---|---|
+| `model.disabled` | error | 某模型**全部**绑定密钥都被永久禁用 |
+| `model.recovered` | info | 该模型从「全禁用」回到可用 |
+| `quota.warn` | warning | 虚拟密钥用量跨过预警阈值（§8.3） |
+| `quota.exceeded` | error | 虚拟密钥用量用满额度（§8.3） |
+| `quota.delivery_failed` | warning | 配额告警的外发渠道投递失败 |
+
+```sql
+CREATE TABLE notification (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  type       TEXT NOT NULL,                     -- 见上表
+  level      TEXT NOT NULL DEFAULT 'info',      -- info | warning | error
+  title      TEXT NOT NULL,
+  body       TEXT NOT NULL DEFAULT '',
+  subject    TEXT NOT NULL DEFAULT '',          -- "model:12" / "vk:3" / "channel:2"
+  read_at    INTEGER NOT NULL DEFAULT 0,        -- 0 = 未读
+  created_at INTEGER
+);
+CREATE INDEX idx_notification_type ON notification(type);
+CREATE INDEX idx_notification_subject ON notification(subject);
+CREATE INDEX idx_notification_created_at ON notification(created_at);
+
+-- model 追加一列（migrateModelNotifiedStatus 显式 ALTER 补齐）
+ALTER TABLE model ADD COLUMN notified_status TEXT NOT NULL DEFAULT ''; -- '' 或 'disabled'
+```
+
+**核心不变量：告警去重状态不放在通知表里。** 通知表是用户可删除的；若靠「查最近一条同 subject 的通知」判断是否需要再通知，用户删掉那条通知，下一轮扫描就会把它重新创建出来——删不干净。所以去重状态一律落在**被监控实体自己**的列上：
+
+| 用户动作 | 去重状态 | 通知表 | 是否重发 |
+|---|---|---|---|
+| 读 / 未读 / 删除通知 | 不动 | 少一行 | **不重发** |
+| 模型恢复可用 | `model.notified_status` 清空 | 新增「已恢复」一条 | 恢复后再次全禁用才发 |
+| 密钥提额 / 改阈值 / 重置预算 | `virtual_key.notified_level` 归零（§8.3） | 新增下一条 | 再次跨线才发 |
+
+**模型健康态是派生值。** 熔断的禁用粒度是 **模型×密钥组合**（`model_key_ban`），模型级 `disabled` 没有单一写入点，它是「绑定密钥全部被永久禁用」的聚合结论（`store.ModelHealth`，与 `/api/health` 共用同一套判定，避免两处漂移）。因此检测放在周期扫描里而非熔断调用点：`CheckModelHealth` 每 30s 步长都跑（判定只是几张表的全量读），只在 `disabled` 与其恢复这两个跃迁上记通知；`cooldown`（30s→1m→3m 自愈阶梯）与 `no_key`（未绑定 / 全部冷却中）刻意不记，否则会刷屏。这条路径也顺带覆盖了「管理员手动禁用模型」——手动禁用同样是写 `model_key_ban`。
+
+配额类事件受 `quota.alert_enabled` 总开关管（关掉后站内与外发一起停，避免「关了还在记」）；模型类事件受 `notify.model_health_enabled` 管（站内通知只写本地库、不外发，故默认开）。
+
+**保留**：通知只由低频事件产生，用固定条数上限兜住增长（`store.NotificationKeepRows = 500`，在既有的每小时清理循环里剪枝），不单独开保留期配置。
+
 ---
 
 ## 9. 配置清单（分层）
@@ -570,6 +680,11 @@ POST /api/maintenance/clear-stats             # body {"confirm":true}；清空�
 | `affinity.header` | `X-Session-ID` | 会话 ID 请求头（未传时按消息前缀哈希自动识别会话） |
 | `affinity.ttl_s` | `3600` | 亲和记忆时长（秒） |
 | `audio.max_upload_mb` | `25` | STT 上传上限（MB），范围 1–200 |
+| `quota.alert_enabled` | `true` | 配额类事件总开关（站内通知 + 外发渠道）；关掉后配额类连站内也不记 |
+| `quota.warn_pct` | `80` | 全局预警阈值（%），范围 1–99；密钥可用 `warn_threshold_pct` 覆盖 |
+| `quota.check_interval_s` | `300` | 告警扫描间隔（秒），范围 30–86400 |
+| `quota.repeat_interval_h` | `0` | 同档位重复提醒间隔（小时），0=只在跨档位时通知一次 |
+| `notify.model_health_enabled` | `true` | 是否把模型健康事件（全部密钥被禁用/恢复）记入通知中心 |
 
 **启动引导**：首次启动自动建表、为运行层写入全部默认值、生成默认 config.yaml 模板。
 
@@ -584,7 +699,8 @@ POST /api/maintenance/clear-stats             # body {"confirm":true}；清空�
 | 路由管理 | 逻辑 modelId CRUD + 目标模型加权编辑器（可视化权重占比条） |
 | 统计报表 | 维度切换（路由/模型/提供商/key/状态）+ 时间范围；分位数延迟；错误码分布 |
 | 请求日志 | 筛选列表；详情抽屉（元数据 + 捕获内容查看；成功未开捕获 / 全部实例无效时明确提示） |
-| 设置 | 全部配置项表单；危险操作（清空统计）二次确认 |
+| 设置 | 全部配置项表单；通知渠道管理（配额告警分区）；危险操作（清空统计）二次确认 |
+| 通知中心 | 顶栏铃铛 + 未读角标（30s 轮询未读数）；抽屉内列表支持只看未读、单条已读/未读/删除、全部已读、清除已读、按 subject 跳转到对应页面 |
 
 ---
 

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import {
-  Button, Form, Input, InputNumber, Modal, Popconfirm, Select, Space, Table, Tag,
+  Button, Form, Input, InputNumber, Modal, Popconfirm, Progress, Select, Space, Table, Tag,
   Tooltip, Typography, message, Switch,
 } from 'antd'
 import { PlusOutlined, DeleteOutlined, EyeOutlined, ReloadOutlined } from '@ant-design/icons'
@@ -20,9 +20,18 @@ interface VirtualKey {
   updated_at: string
   total_requests: number
   last_used_at: number
+  // 软配额告警：alert_level 是按当前用量实时推导的档位（0 正常 1 预警 2 超限），
+  // notified_level 是已通知到的最高档位，两者可不一致（如已发通知后用户提额）。
+  warn_threshold_pct: number
+  effective_warn_pct: number
+  notified_level: number
+  alert_level: number
 }
 
 interface Route { id: number; name: string }
+
+// 档位配色：正常蓝、预警橙、超限红
+const ALERT_COLORS = ['#0070f3', '#fa8c16', '#ee0000']
 
 export default function VirtualKeys() {
   const [rows, setRows] = useState<VirtualKey[]>([])
@@ -49,6 +58,7 @@ export default function VirtualKeys() {
         name: vk.name,
         rpm_limit: vk.rpm_limit || 0,
         total_budget: vk.total_budget || 0,
+        warn_threshold_pct: vk.warn_threshold_pct || 0,
         allowed_routes: vk.allowed_routes || [],
       })
     } else {
@@ -64,6 +74,7 @@ export default function VirtualKeys() {
         name: vals.name,
         rpm_limit: vals.rpm_limit || 0,
         total_budget: vals.total_budget || 0,
+        warn_threshold_pct: vals.warn_threshold_pct || 0,
         allowed_routes: vals.allowed_routes || [],
       }
 
@@ -206,18 +217,33 @@ export default function VirtualKeys() {
     },
     {
       title: '总限额',
-      render: (_: any, rec: VirtualKey) => (
-        <Space direction="vertical" size={0}>
-          <div>
-            {rec.total_budget > 0 ? formatCost(rec.total_budget) : <span style={{ color: '#999' }}>无限制</span>}
-          </div>
-          {rec.total_budget > 0 && (
-            <div style={{ fontSize: 11, color: '#666' }}>
-              已用: {formatCost(rec.used_usd)}
+      width: 210,
+      render: (_: any, rec: VirtualKey) => {
+        if (!rec.total_budget || rec.total_budget <= 0) {
+          return <span style={{ color: '#999' }}>无限制</span>
+        }
+        const pct = Math.min(100, (rec.used_usd / rec.total_budget) * 100)
+        const level = rec.alert_level ?? 0
+        return (
+          <Space direction="vertical" size={0} style={{ width: '100%' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <span>{formatCost(rec.total_budget)}</span>
+              {level === 2 && <Tag color="red" style={{ marginInlineEnd: 0 }}>已超限</Tag>}
+              {level === 1 && <Tag color="orange" style={{ marginInlineEnd: 0 }}>预警</Tag>}
             </div>
-          )}
-        </Space>
-      ),
+            <Progress
+              percent={Number(pct.toFixed(1))}
+              size="small"
+              strokeColor={ALERT_COLORS[level] ?? ALERT_COLORS[0]}
+              showInfo={false}
+              style={{ marginBottom: 0 }}
+            />
+            <div style={{ fontSize: 11, color: '#666' }}>
+              已用 {formatCost(rec.used_usd)} · 预警 ≥{rec.effective_warn_pct ?? 80}%
+            </div>
+          </Space>
+        )
+      },
     },
     {
       title: '使用统计',
@@ -322,6 +348,14 @@ export default function VirtualKeys() {
 
           <Form.Item label="总限额 (USD)" name="total_budget">
             <InputNumber min={0} precision={4} step={0.01} placeholder="0 = 无限制" style={{ width: '100%' }} />
+          </Form.Item>
+
+          <Form.Item
+            label="预警阈值 (%)"
+            name="warn_threshold_pct"
+            tooltip="用量达到该比例时发送配额预警通知（在「设置 → 配额告警」里配置通知渠道）。留空或 0 表示继承全局阈值；用满额度固定按「超限」通知。"
+          >
+            <InputNumber min={0} max={99} precision={0} placeholder="0 = 继承全局阈值" style={{ width: '100%' }} />
           </Form.Item>
 
           <Form.Item label="允许的路由" name="allowed_routes">

@@ -25,6 +25,7 @@ import Logs from './pages/Logs'
 import LogDetail from './pages/LogDetail'
 import Settings from './pages/Settings'
 import Login from './pages/Login'
+import NotificationBell from './components/NotificationBell'
 
 const items = [
   { key: '/dashboard', icon: <DashboardOutlined />, label: <Link to="/dashboard">仪表盘</Link> },
@@ -103,6 +104,7 @@ export default function App() {
           items={items}
           style={{ flex: 1, minWidth: 0, borderBottom: 'none', background: 'transparent' }}
         />
+        <NotificationBell />
         {authMode === 'password' && (
           <LogoutOutlined
             title="退出登录"

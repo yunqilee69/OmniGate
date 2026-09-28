@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import { Card, Col, Empty, Row, Segmented, Statistic, Table, Tooltip, Button, message } from 'antd'
+import { Alert, Card, Col, Empty, Row, Segmented, Space, Statistic, Table, Tag, Tooltip, Button, message } from 'antd'
+import { Link } from 'react-router-dom'
 import dayjs from 'dayjs'
 import { api } from '../api'
 import Chart from '../components/Chart'
@@ -55,6 +56,15 @@ interface FlowPoint {
   total_tokens: number
 }
 
+// 虚拟密钥的配额情况：alert_level 由后端按当前用量实时推导（0 正常 1 预警 2 超限）
+interface QuotaRow {
+  id: number
+  name: string
+  total_budget: number
+  used_usd: number
+  alert_level: number
+}
+
 const modelStatusTag = (m: HealthModel) => {
   if (m.status === 'active') return <StatusTag tone="ok">正常</StatusTag>
   if (m.status === 'cooldown') {
@@ -106,6 +116,7 @@ export default function Dashboard() {
   const [models, setModels] = useState<HealthModel[]>([])
   const [vkStats, setVkStats] = useState<any[]>([])
   const [topModels, setTopModels] = useState<TopModelRow[]>([])
+  const [quotaAlerts, setQuotaAlerts] = useState<QuotaRow[]>([])
   const [now, setNow] = useState(Math.floor(Date.now() / 1000))
   const [rangeMode, setRangeMode] = useState<'today' | '24h'>('today')
   const rangeRef = useRef(rangeMode)
@@ -117,22 +128,29 @@ export default function Dashboard() {
     const from = rangeRef.current === 'today' ? dayjs().startOf('day').unix() : endSec - 24 * 3600
     const to = rangeRef.current === 'today' ? dayjs().endOf('day').unix() : endSec
     try {
-      const [o, ts, h, top, vk] = await Promise.all([
+      const [o, ts, h, top, vk, vks] = await Promise.all([
         api('GET', `/api/stats/overview?from=${from}&to=${to}`),
         api('GET', `/api/stats/timeseries?from=${from}&to=${to}&bucket=1h`),
         api('GET', '/api/health'),
         api('GET', `/api/stats/breakdown?dim=model&from=${from}&to=${to}`),
         api('GET', `/api/stats/vk?from=${from}&to=${to}`),
+        api<QuotaRow[]>('GET', '/api/virtual-keys'),
       ])
       setOv(o)
       setSeries(ts.points ?? [])
       setModels(h.models ?? [])
       setNow(h.now ?? Math.floor(Date.now() / 1000))
       const sorted = [...(top ?? [])].sort(
-        (a, b) => (b.prompt_tokens + b.completion_tokens) - (a.prompt_tokens + b.completion_tokens),
+        (a, b) => (b.prompt_tokens + b.completion_tokens) - (a.prompt_tokens + a.completion_tokens),
       ).slice(0, 10)
       setTopModels(sorted)
       setVkStats(vk ?? [])
+      // 配额告警只看当前快照，不随时间窗切换（派生档位由后端按用量实时算出）
+      setQuotaAlerts(
+        (vks ?? [])
+          .filter((v) => (v.alert_level ?? 0) > 0)
+          .sort((a, b) => (b.alert_level - a.alert_level) || (b.used_usd / b.total_budget - a.used_usd / a.total_budget)),
+      )
     } catch (e: any) {
       message.error(e.message)
     }
@@ -186,6 +204,34 @@ export default function Dashboard() {
           ]}
         />
       </div>
+      {quotaAlerts.length > 0 && (
+        <Alert
+          type={quotaAlerts.some((v) => v.alert_level === 2) ? 'error' : 'warning'}
+          showIcon
+          style={{ marginBottom: 16 }}
+          message={`${quotaAlerts.length} 个虚拟密钥的配额需要关注`}
+          description={
+            <Space direction="vertical" size={2}>
+              {quotaAlerts.map((v) => (
+                <span key={v.id}>
+                  <Tag color={v.alert_level === 2 ? 'red' : 'orange'}>
+                    {v.alert_level === 2 ? '已超限' : '预警'}
+                  </Tag>
+                  <strong>{v.name}</strong>
+                  {` 已用 ${formatCost(v.used_usd)} / ${formatCost(v.total_budget)}`}
+                  {v.total_budget > 0 && `（${((v.used_usd / v.total_budget) * 100).toFixed(1)}%）`}
+                  {v.alert_level === 2 && '，后续请求已返回 402'}
+                </span>
+              ))}
+            </Space>
+          }
+          action={
+            <Link to="/keys">
+              <Button size="small">查看虚拟密钥</Button>
+            </Link>
+          }
+        />
+      )}
       <Row gutter={[16, 16]}>
         <Col flex="1 1 0">
           <div style={{ background: '#eaf4ff', padding: 20, borderRadius: 12, minHeight: 96 }}>

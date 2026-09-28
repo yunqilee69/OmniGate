@@ -3,6 +3,7 @@ import { Alert, Button, Card, Form, Input, InputNumber, Modal, Select, Switch, T
 import { QuestionCircleOutlined } from '@ant-design/icons'
 import { api } from '../api'
 import { formatCounts } from '../utils/format'
+import NotifyChannelsPanel from '../components/NotifyChannelsPanel'
 
 type Settings = Record<string, any>
 type Model = { id: number; name: string; type: string; protocol: string; provider_id: number; status: string }
@@ -26,6 +27,9 @@ const numericRanges: Record<string, [number, number]> = {
   'log.retention_days': [0, 3650],
   'affinity.ttl_s': [10, 86400],
   'audio.max_upload_mb': [1, 200],
+  'quota.warn_pct': [1, 99],
+  'quota.check_interval_s': [30, 86400],
+  'quota.repeat_interval_h': [0, 720],
 }
 
 type Section =
@@ -35,6 +39,8 @@ type Section =
   | 'capture'
   | 'affinity'
   | 'audio'
+  | 'quota'
+  | 'notification'
   | 'autostart'
   | 'danger'
 
@@ -45,6 +51,8 @@ const sectionLabels: Record<Section, string> = {
   capture: '日志与捕获',
   affinity: '会话亲和',
   audio: '上传限制',
+  quota: '配额告警',
+  notification: '通知中心',
   autostart: '开机自启',
   danger: '危险操作',
 }
@@ -190,7 +198,7 @@ export default function Settings() {
           }}>
             <div className="eyebrow">配置分组</div>
           </div>
-          {(['breaker', 'retry', 'stream', 'capture', 'affinity', 'audio', 'autostart'] as Section[]).map(sec => (
+          {(['breaker', 'retry', 'stream', 'capture', 'affinity', 'audio', 'quota', 'notification', 'autostart'] as Section[]).map(sec => (
             <div
               key={sec}
               onClick={() => setActiveSection(sec)}
@@ -378,6 +386,54 @@ export default function Settings() {
               </>
             )}
 
+            {/* 配额告警 */}
+            {activeSection === 'quota' && (
+              <>
+                <Form.Item
+                  label={<span>启用配额告警<HelpIcon tip="用量跨过阈值时向下方配置的渠道发送通知。未配置渠道时不会外发任何消息；虚拟密钥硬限额（超限返回 402）始终生效，与本开关无关" /></span>}
+                  name="quota.alert_enabled"
+                  valuePropName="checked"
+                >
+                  <Switch />
+                </Form.Item>
+                <Form.Item
+                  label={<span>预警阈值（%）<HelpIcon tip="默认 80。可按密钥单独覆盖；达到 100%（用满额度）固定按「超限」通知，不受此阈值影响" /></span>}
+                  name="quota.warn_pct"
+                >
+                  <InputNumber min={1} max={99} style={{ width: '100%' }} addonAfter="%" />
+                </Form.Item>
+                <Form.Item
+                  label={<span>扫描间隔（秒）<HelpIcon tip="默认 300（5 分钟）。用量是请求结束后累计的，告警在下一个扫描周期发出；改小可更快发现，代价是更频繁读库" /></span>}
+                  name="quota.check_interval_s"
+                >
+                  <InputNumber min={30} max={86400} style={{ width: '100%' }} addonAfter="秒" />
+                </Form.Item>
+                <Form.Item
+                  label={<span>重复提醒间隔（小时）<HelpIcon tip="0（默认）表示只在跨档位时通知一次。设为正数后，持续处于预警/超限状态的密钥会按该间隔重复提醒" /></span>}
+                  name="quota.repeat_interval_h"
+                >
+                  <InputNumber min={0} max={720} style={{ width: '100%' }} addonAfter="小时" />
+                </Form.Item>
+              </>
+            )}
+
+            {/* 通知中心：站内通知只写本地库、不外发，因此默认开启 */}
+            {activeSection === 'notification' && (
+              <>
+                <Form.Item
+                  label={<span>记录模型健康事件<HelpIcon tip="模型的全部绑定密钥被禁用（路由再也选不中它）及其恢复，各记一条站内通知。冷却中、未绑定密钥等会自愈的状态不记，避免刷屏。站内通知只写本地数据库，不外发" /></span>}
+                  name="notify.model_health_enabled"
+                  valuePropName="checked"
+                >
+                  <Switch />
+                </Form.Item>
+                <div style={{ color: '#8f8f8f', fontSize: 13, lineHeight: '20px' }}>
+                  通知在顶栏铃铛里查看，支持标记已读/未读与删除。配额类事件（预警、超限、外发失败）由
+                  「设置 → 配额告警」的开关控制——关掉后配额类事件连站内也不记。
+                </div>
+              </>
+            )}
+
             {activeSection === 'autostart' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
                 <div style={{ fontSize: 15, fontWeight: 500, color: '#171717' }}>开机自动启动</div>
@@ -417,6 +473,12 @@ export default function Settings() {
               </div>
             )}
           </Form>
+          {/* 渠道管理有自己的 Form（新增/编辑弹窗），放在外层 Form 之外避免表单嵌套 */}
+          {activeSection === 'quota' && (
+            <div style={{ marginTop: 24, paddingTop: 24, borderTop: '1px solid #ebebeb' }}>
+              <NotifyChannelsPanel />
+            </div>
+          )}
         </Card>
       </main>
     </div>

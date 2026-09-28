@@ -24,6 +24,7 @@ import (
 	"github.com/cloudomni/omnigate/internal/api"
 	"github.com/cloudomni/omnigate/internal/autostart"
 	"github.com/cloudomni/omnigate/internal/config"
+	"github.com/cloudomni/omnigate/internal/notify"
 	"github.com/cloudomni/omnigate/internal/proxy"
 	"github.com/cloudomni/omnigate/internal/store"
 )
@@ -539,11 +540,21 @@ func startCommand() {
 				slog.Warn("retention purge failed", "err", err)
 				continue
 			}
+			// 站内通知按条数兜底（低频事件产生，量级极小），不单独开保留期配置。
+			if n, err := st.PruneNotifications(store.NotificationKeepRows); err != nil {
+				slog.Warn("prune notifications failed", "err", err)
+			} else if n > 0 {
+				deleted["notification"] = n
+			}
 			if len(deleted) > 0 {
 				slog.Info("retention purge done", "deleted", deleted)
 			}
 		}
 	}()
+
+	// 软配额告警扫描 + 站内通知中心：模型健康每 30s 扫一次，配额按 quota.check_interval_s
+	// 到点扫描（配置改动即时生效）；命中时记站内通知，配额类事件再尽力外发到启用渠道。
+	go notify.New(st, rt).Run(ctx)
 
 	go func() {
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {

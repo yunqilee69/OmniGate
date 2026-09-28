@@ -13,18 +13,26 @@ import (
 // VirtualKeyHandler 虚拟密钥管理接口。
 type VirtualKeyHandler struct {
 	db *store.Store
+	// warnPct 返回全局预警阈值，用于推导未覆盖阈值的密钥的告警档位。
+	warnPct func() int
 }
 
-func NewVirtualKeyHandler(db *store.Store) *VirtualKeyHandler {
-	return &VirtualKeyHandler{db: db}
+// NewVirtualKeyHandler 构造虚拟密钥管理接口。warnPct 可为 nil（测试场景），
+// 此时按 store.DefaultWarnPct 推导。
+func NewVirtualKeyHandler(db *store.Store, warnPct func() int) *VirtualKeyHandler {
+	if warnPct == nil {
+		warnPct = func() int { return store.DefaultWarnPct }
+	}
+	return &VirtualKeyHandler{db: db, warnPct: warnPct}
 }
 
 // CreateVirtualKeyRequest 创建虚拟 key 请求体。
 type CreateVirtualKeyRequest struct {
-	Name          string   `json:"name"`
-	RPMLimit      int64    `json:"rpm_limit"`
-	TotalBudget   float64  `json:"total_budget"`
-	AllowedRoutes []string `json:"allowed_routes"`
+	Name             string   `json:"name"`
+	RPMLimit         int64    `json:"rpm_limit"`
+	TotalBudget      float64  `json:"total_budget"`
+	AllowedRoutes    []string `json:"allowed_routes"`
+	WarnThresholdPct int      `json:"warn_threshold_pct"` // 0=继承全局阈值
 }
 
 // VirtualKeyResponse 虚拟 key 响应体（包含明文 key_value）。
@@ -41,6 +49,15 @@ type VirtualKeyResponse struct {
 	LastUsedAt    int64    `json:"last_used_at"`
 	CreatedAt     int64    `json:"created_at"`
 	UpdatedAt     int64    `json:"updated_at"`
+
+	// 软配额告警。AlertLevel 是按当前用量实时推导的档位（展示用）；
+	// NotifiedLevel 是已通知到的最高档位（抑制重复通知用）。两者可以不一致：
+	// 例如已发过超限通知后用户提额，AlertLevel 立刻回到 0，而 NotifiedLevel 由
+	// UpdateVirtualKey 在写路径上归零。
+	WarnThresholdPct int `json:"warn_threshold_pct"`
+	EffectiveWarnPct int `json:"effective_warn_pct"`
+	NotifiedLevel    int `json:"notified_level"`
+	AlertLevel       int `json:"alert_level"`
 }
 
 // toVKResponse 转换为响应体。API 契约为路由名：DB 存 ID 数组，响应还原为名称
@@ -65,20 +82,35 @@ func (h *VirtualKeyHandler) toVKResponse(vk *store.VirtualKey, includeFullKey bo
 		keyValue = keyValue[:12] + "..." // 脱敏显示
 	}
 
+	warnPct := store.EffectiveWarnPct(vk, h.warnPct())
+
 	return VirtualKeyResponse{
-		ID:            vk.ID,
-		KeyValue:      keyValue,
-		Name:          vk.Name,
-		Status:        vk.Status,
-		RPMLimit:      vk.RPMLimit,
-		TotalBudget:   vk.TotalBudgetUSD,
-		UsedUSD:       vk.UsedUSD,
-		AllowedRoutes: allowed,
-		TotalRequests: vk.TotalRequests,
-		LastUsedAt:    vk.LastUsedAt,
-		CreatedAt:     vk.CreatedAt,
-		UpdatedAt:     vk.UpdatedAt,
+		ID:               vk.ID,
+		KeyValue:         keyValue,
+		Name:             vk.Name,
+		Status:           vk.Status,
+		RPMLimit:         vk.RPMLimit,
+		TotalBudget:      vk.TotalBudgetUSD,
+		UsedUSD:          vk.UsedUSD,
+		AllowedRoutes:    allowed,
+		TotalRequests:    vk.TotalRequests,
+		LastUsedAt:       vk.LastUsedAt,
+		CreatedAt:        vk.CreatedAt,
+		UpdatedAt:        vk.UpdatedAt,
+		WarnThresholdPct: vk.WarnThresholdPct,
+		EffectiveWarnPct: warnPct,
+		NotifiedLevel:    vk.NotifiedLevel,
+		AlertLevel:       store.AlertLevelOf(vk, warnPct),
 	}
+}
+
+// validateWarnThresholdPct 校验每密钥预警阈值：0=继承全局；否则须落在 [1,99]。
+// 100 不允许——那是「用满额度」，档位判定用的是 used>=total，不由阈值表达。
+func validateWarnThresholdPct(pct int) error {
+	if pct < 0 || pct > 99 {
+		return fmt.Errorf("warn_threshold_pct must be 0 (inherit) or between 1 and 99")
+	}
+	return nil
 }
 
 // routeNameMap 路由 ID → 名称映射；读取失败返回空映射（allowed_routes 显示为空）。
@@ -127,6 +159,10 @@ func (h *VirtualKeyHandler) Create(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid_request", "name is required")
 		return
 	}
+	if err := validateWarnThresholdPct(req.WarnThresholdPct); err != nil {
+		writeErr(w, 400, "invalid_request", err.Error())
+		return
+	}
 
 	allowedRoutesJSON := "[]"
 	if len(req.AllowedRoutes) > 0 {
@@ -140,11 +176,12 @@ func (h *VirtualKeyHandler) Create(w http.ResponseWriter, r *http.Request) {
 	}
 
 	vk := &store.VirtualKey{
-		Name:           req.Name,
-		Status:         "active",
-		RPMLimit:       req.RPMLimit,
-		TotalBudgetUSD: req.TotalBudget,
-		AllowedRoutes:  allowedRoutesJSON,
+		Name:             req.Name,
+		Status:           "active",
+		RPMLimit:         req.RPMLimit,
+		TotalBudgetUSD:   req.TotalBudget,
+		WarnThresholdPct: req.WarnThresholdPct,
+		AllowedRoutes:    allowedRoutesJSON,
 	}
 
 	if err := h.db.CreateVirtualKey(vk); err != nil {
@@ -190,11 +227,12 @@ func (h *VirtualKeyHandler) Get(w http.ResponseWriter, r *http.Request) {
 
 // UpdateVirtualKeyRequest 更新虚拟 key 请求体。
 type UpdateVirtualKeyRequest struct {
-	Name          *string   `json:"name"`
-	Status        *string   `json:"status"`
-	RPMLimit      *int64    `json:"rpm_limit"`
-	TotalBudget   *float64  `json:"total_budget"`
-	AllowedRoutes *[]string `json:"allowed_routes"`
+	Name             *string   `json:"name"`
+	Status           *string   `json:"status"`
+	RPMLimit         *int64    `json:"rpm_limit"`
+	TotalBudget      *float64  `json:"total_budget"`
+	AllowedRoutes    *[]string `json:"allowed_routes"`
+	WarnThresholdPct *int      `json:"warn_threshold_pct"`
 }
 
 func (h *VirtualKeyHandler) Update(w http.ResponseWriter, r *http.Request) {
@@ -228,6 +266,13 @@ func (h *VirtualKeyHandler) Update(w http.ResponseWriter, r *http.Request) {
 	if req.TotalBudget != nil {
 		vk.TotalBudgetUSD = *req.TotalBudget
 	}
+	if req.WarnThresholdPct != nil {
+		if err := validateWarnThresholdPct(*req.WarnThresholdPct); err != nil {
+			writeErr(w, 400, "invalid_request", err.Error())
+			return
+		}
+		vk.WarnThresholdPct = *req.WarnThresholdPct
+	}
 	if req.AllowedRoutes != nil {
 		ids, err := h.resolveRouteNames(*req.AllowedRoutes)
 		if err != nil {
@@ -243,7 +288,14 @@ func (h *VirtualKeyHandler) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, 200, h.toVKResponse(vk, false))
+	// 回读后再响应：改配额/阈值时 UpdateVirtualKey 会顺带把告警档位归零，
+	// 内存里的 vk 是归零之前的快照，直接拿它响应会报出已被清除的 notified_level。
+	fresh, err := h.db.GetVirtualKey(vk.ID)
+	if err != nil {
+		writeErr(w, 500, "db_error", err.Error())
+		return
+	}
+	writeJSON(w, 200, h.toVKResponse(fresh, false))
 }
 func (h *VirtualKeyHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)

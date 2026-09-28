@@ -39,7 +39,7 @@ func TestVirtualKeyCreate(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
 
-	handler := NewVirtualKeyHandler(db)
+	handler := NewVirtualKeyHandler(db, nil)
 	db.DB.Create(&store.Route{Name: "route1"})
 	db.DB.Create(&store.Route{Name: "route2"})
 
@@ -86,7 +86,7 @@ func TestVKAllowedRoutesNameResolution(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
 
-	handler := NewVirtualKeyHandler(db)
+	handler := NewVirtualKeyHandler(db, nil)
 
 	// 未知名 → 400
 	body, _ := json.Marshal(CreateVirtualKeyRequest{Name: "vk1", AllowedRoutes: []string{"ghost"}})
@@ -142,7 +142,7 @@ func TestVirtualKeyCreateMissingName(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
 
-	handler := NewVirtualKeyHandler(db)
+	handler := NewVirtualKeyHandler(db, nil)
 
 	req := CreateVirtualKeyRequest{RPMLimit: 100}
 	body, _ := json.Marshal(req)
@@ -161,7 +161,7 @@ func TestVirtualKeyList(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
 
-	handler := NewVirtualKeyHandler(db)
+	handler := NewVirtualKeyHandler(db, nil)
 
 	// Create some keys
 	for i := 0; i < 3; i++ {
@@ -199,7 +199,7 @@ func TestVirtualKeyGet(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
 
-	handler := NewVirtualKeyHandler(db)
+	handler := NewVirtualKeyHandler(db, nil)
 
 	vk := &store.VirtualKey{Name: "test", Status: "active"}
 	db.CreateVirtualKey(vk)
@@ -226,7 +226,7 @@ func TestVirtualKeyUpdate(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
 
-	handler := NewVirtualKeyHandler(db)
+	handler := NewVirtualKeyHandler(db, nil)
 
 	vk := &store.VirtualKey{
 		Name:           "test",
@@ -273,7 +273,7 @@ func TestVirtualKeyDelete(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
 
-	handler := NewVirtualKeyHandler(db)
+	handler := NewVirtualKeyHandler(db, nil)
 
 	vk := &store.VirtualKey{Name: "test", Status: "active"}
 	db.CreateVirtualKey(vk)
@@ -299,7 +299,7 @@ func TestVirtualKeyResetBudget(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
 
-	handler := NewVirtualKeyHandler(db)
+	handler := NewVirtualKeyHandler(db, nil)
 
 	vk := &store.VirtualKey{
 		Name:           "test",
@@ -330,7 +330,7 @@ func TestVirtualKeyRevealKey(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
 
-	handler := NewVirtualKeyHandler(db)
+	handler := NewVirtualKeyHandler(db, nil)
 
 	vk := &store.VirtualKey{Name: "test", Status: "active"}
 	db.CreateVirtualKey(vk)

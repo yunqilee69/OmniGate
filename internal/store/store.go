@@ -39,6 +39,14 @@ func Open(path string) (*Store, error) {
 	if err := migrateModelKeyWeight(db); err != nil {
 		return nil, fmt.Errorf("migrate model_key weight: %w", err)
 	}
+	// virtual_key 的告警列同样走显式 ALTER：表虽小，但热路径上的表宁可不动整表重建。
+	if err := migrateVKAlertState(db); err != nil {
+		return nil, fmt.Errorf("migrate virtual_key alert state: %w", err)
+	}
+	// model 的通知去重列同理：AutoMigrate 改列在 SQLite 上会整表重建。
+	if err := migrateModelNotifiedStatus(db); err != nil {
+		return nil, fmt.Errorf("migrate model notified status: %w", err)
+	}
 	// vk_rate_limits（旧版 DB 落库限流计数）已废弃：限流改为进程内固定分钟窗口，
 	// 见 internal/api/vk_limiter.go；表中数据无消费方，直接删除。
 	if err := dropLegacyVKRateLimits(db); err != nil {
@@ -55,6 +63,7 @@ func Open(path string) (*Store, error) {
 		&RequestLogDaily{},
 		&VirtualKey{}, &VideoTask{},
 		&MCPBackend{}, &RouteMcpTarget{},
+		&NotifyChannel{}, &Notification{},
 	); err != nil {
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
@@ -216,6 +225,39 @@ func migrateModelKeyWeight(db *gorm.DB) error {
 		return nil
 	}
 	return db.Exec(`ALTER TABLE model_key ADD COLUMN weight INTEGER NOT NULL DEFAULT 1`).Error
+}
+
+// migrateVKAlertState 给历史 virtual_key 表补软配额告警三列。幂等：列已存在直接跳过。
+// 放在 AutoMigrate 之前，保证老库不会因为改列而触发整表重建。
+func migrateVKAlertState(db *gorm.DB) error {
+	if !db.Migrator().HasTable(&VirtualKey{}) {
+		return nil
+	}
+	for _, c := range [][2]string{
+		{"warn_threshold_pct", `ALTER TABLE virtual_key ADD COLUMN warn_threshold_pct INTEGER NOT NULL DEFAULT 0`},
+		{"notified_level", `ALTER TABLE virtual_key ADD COLUMN notified_level INTEGER NOT NULL DEFAULT 0`},
+		{"notified_at", `ALTER TABLE virtual_key ADD COLUMN notified_at INTEGER NOT NULL DEFAULT 0`},
+	} {
+		if db.Migrator().HasColumn(&VirtualKey{}, c[0]) {
+			continue
+		}
+		if err := db.Exec(c[1]).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migrateModelNotifiedStatus 给历史 model 表补通知去重列。幂等：列已存在直接跳过。
+// 与 virtual_key 同理放在 AutoMigrate 之前，避免改列触发 SQLite 整表重建。
+func migrateModelNotifiedStatus(db *gorm.DB) error {
+	if !db.Migrator().HasTable(&Model{}) {
+		return nil
+	}
+	if db.Migrator().HasColumn(&Model{}, "notified_status") {
+		return nil
+	}
+	return db.Exec(`ALTER TABLE model ADD COLUMN notified_status TEXT NOT NULL DEFAULT ''`).Error
 }
 
 // migrateContentLog 建表或给旧表补列。不加进 AutoMigrate：

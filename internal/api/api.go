@@ -53,7 +53,8 @@ type TypedPlane interface {
 // chat 为 chat 端点族处理器，typed 为 embeddings/rerank/images/audio/video 处理器（均可为 nil，测试场景）。
 func New(st *store.Store, rt *config.RuntimeManager, auth AdminAuth, chat ChatPlane, typed TypedPlane) *Server {
 	return &Server{store: st, rt: rt, auth: auth, sessions: newSessionStore(), chat: chat, typed: typed,
-		vkHandler: NewVirtualKeyHandler(st), vkLimiter: newVKRateLimiter()}
+		vkHandler: NewVirtualKeyHandler(st, func() int { return rt.Snapshot().QuotaWarnPct }),
+		vkLimiter: newVKRateLimiter()}
 }
 
 // Router 组装全部 HTTP 路由。
@@ -145,6 +146,16 @@ func (s *Server) Router() http.Handler {
 				ir.Get("/tools", s.getMcpBackendTools)
 			})
 		})
+		ar.Route("/notify-channels", func(er chi.Router) {
+			er.Get("/", s.listNotifyChannels)
+			er.Post("/", s.createNotifyChannel)
+			er.Post("/test", s.testNotifyChannel) // 未保存草稿
+			er.Route("/{id}", func(ir chi.Router) {
+				ir.Put("/", s.updateNotifyChannel)
+				ir.Delete("/", s.deleteNotifyChannel)
+				ir.Post("/test", s.testSavedNotifyChannel)
+			})
+		})
 		ar.Route("/virtual-keys", func(er chi.Router) {
 			er.Get("/", s.vkHandler.List)
 			er.Post("/", s.vkHandler.Create)
@@ -154,6 +165,19 @@ func (s *Server) Router() http.Handler {
 				ir.Delete("/", s.vkHandler.Delete)
 				ir.Post("/reset-budget", s.vkHandler.ResetBudget)
 				ir.Get("/reveal-key", s.vkHandler.RevealKey)
+			})
+		})
+		// 通知中心。read / read-all / unread-count 是静态段，与 /{id} 同层共存
+		// （chi 静态优先），路由可达性由 notifications_test.go 驱动真实 Router 验证。
+		ar.Route("/notifications", func(nr chi.Router) {
+			nr.Get("/", s.listNotifications)
+			nr.Get("/unread-count", s.unreadNotificationCount)
+			nr.Post("/read-all", s.markAllNotificationsRead)
+			nr.Delete("/read", s.deleteReadNotifications)
+			nr.Route("/{id}", func(ir chi.Router) {
+				ir.Delete("/", s.deleteNotification)
+				ir.Post("/read", s.markNotificationRead)
+				ir.Post("/unread", s.markNotificationUnread)
 			})
 		})
 	})

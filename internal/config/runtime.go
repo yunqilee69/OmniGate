@@ -34,6 +34,15 @@ type Runtime struct {
 	// HeaderProfilePresets 客户端模拟请求头模板库（JSON 数组文本，命名组供提供商表单一键插入）。
 	HeaderProfilePresets string
 	MaxAudioUploadMB     int // STT 上传上限（MB），默认 25
+
+	// 软配额告警
+	QuotaAlertEnabled    bool // 配额类事件总开关（站内通知 + 外发渠道；未配置渠道时外发为空转）
+	QuotaWarnPct         int  // 全局预警阈值（百分比），密钥可用 WarnThresholdPct 覆盖
+	QuotaCheckIntervalS  int  // 扫描间隔（秒）
+	QuotaRepeatIntervalH int  // 同档位重复提醒间隔（小时），0=只在跨级时通知一次
+
+	// 站内通知中心
+	NotifyModelHealthEnabled bool // 模型健康（全部密钥被禁用/恢复）是否记入通知中心
 }
 
 type settingSpec struct {
@@ -186,6 +195,15 @@ var settingSpecs = []settingSpec{
 	{key: "header_profile_presets", def: `[]`, validate: headerProfilePresets},
 	{key: "debug.stream_log", def: `false`, validate: boolVal},
 	{key: "audio.max_upload_mb", def: `25`, validate: intRange(1, 200)},
+	// 软配额告警。总开关默认开：投递的必要条件是有启用的渠道，没配渠道时扫描纯空转，
+	// 而「配了渠道却因第二个开关没打开而静默不通知」是更难排查的坑。
+	// 该开关同时管站内通知：关掉后配额类事件连站内也不记，避免「关了还在记」。
+	{key: "quota.alert_enabled", def: `true`, validate: boolVal},
+	{key: "quota.warn_pct", def: `80`, validate: intRange(1, 99)},
+	{key: "quota.check_interval_s", def: `300`, validate: intRange(30, 86400)},
+	{key: "quota.repeat_interval_h", def: `0`, validate: intRange(0, 720)},
+	// 站内通知中心：模型健康事件的开关。站内通知只写本地库，不外发，故默认开。
+	{key: "notify.model_health_enabled", def: `true`, validate: boolVal},
 }
 
 // RuntimeManager 管理运行层配置：DB 为事实来源，内存快照 atomic 替换（保存即热生效）。
@@ -343,6 +361,18 @@ func (m *RuntimeManager) rebuild() error {
 		rt.MaxAudioUploadMB = 25
 	}
 	rt.HeaderProfilePresets = raw["header_profile_presets"]
+
+	rt.QuotaAlertEnabled = getBool("quota.alert_enabled")
+	rt.QuotaWarnPct = getInt("quota.warn_pct")
+	if rt.QuotaWarnPct <= 0 {
+		rt.QuotaWarnPct = store.DefaultWarnPct
+	}
+	rt.QuotaCheckIntervalS = getInt("quota.check_interval_s")
+	if rt.QuotaCheckIntervalS <= 0 {
+		rt.QuotaCheckIntervalS = 300
+	}
+	rt.QuotaRepeatIntervalH = getInt("quota.repeat_interval_h")
+	rt.NotifyModelHealthEnabled = getBool("notify.model_health_enabled")
 
 	m.snap.Store(rt)
 	return nil

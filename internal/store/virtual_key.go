@@ -64,20 +64,56 @@ func (s *Store) ListVirtualKeys() ([]VirtualKey, error) {
 // 用量列（used_usd / total_requests / last_used_at）由 SettleRequest 原子累加，
 // 全行 Save 会用过期快照盖掉并发结算。Updates(struct) 会跳过零值（status=active、
 // rpm_limit=0、total_budget=0 都写不进去），所以只写调用方已改的非空列。
+//
+// 配额上限或预警阈值变化时顺带把告警档位归零（重新武装）：这两个值是档位判定的输入，
+// 改了它们意味着「按新标准重新看」，旧的已通知档位不该继续压制后续通知——否则提额后
+// 再次爬过阈值时会静默不提醒。只改名称/状态/授权则不重置，避免无谓重发。
 func (s *Store) UpdateVirtualKey(vk *VirtualKey) error {
 	updates := map[string]any{
-		"name":             vk.Name,
-		"status":           vk.Status,
-		"rpm_limit":        vk.RPMLimit,
-		"total_budget_usd": vk.TotalBudgetUSD,
-		"allowed_routes":   vk.AllowedRoutes,
+		"name":               vk.Name,
+		"status":             vk.Status,
+		"rpm_limit":          vk.RPMLimit,
+		"total_budget_usd":   vk.TotalBudgetUSD,
+		"allowed_routes":     vk.AllowedRoutes,
+		"warn_threshold_pct": vk.WarnThresholdPct,
+	}
+	var old VirtualKey
+	if err := s.DB.Select("total_budget_usd", "warn_threshold_pct").First(&old, vk.ID).Error; err != nil ||
+		old.TotalBudgetUSD != vk.TotalBudgetUSD || old.WarnThresholdPct != vk.WarnThresholdPct {
+		// 读旧行失败说明状态未知，保守重置（宁可多发一次，不可漏发）。
+		updates["notified_level"] = 0
+		updates["notified_at"] = 0
 	}
 	return s.DB.Model(&VirtualKey{}).Where("id = ?", vk.ID).Updates(updates).Error
 }
 
-// ResetVirtualKeyBudget 把 used_usd 置 0。单独写这一列，避免全行 Save 覆盖并发结算。
+// ResetVirtualKeyBudget 把 used_usd 置 0，并重新武装告警档位。
+// 单独写这几列，避免全行 Save 覆盖并发结算。
 func (s *Store) ResetVirtualKeyBudget(id int64) error {
-	return s.DB.Model(&VirtualKey{}).Where("id = ?", id).Update("used_usd", 0).Error
+	return s.DB.Model(&VirtualKey{}).Where("id = ?", id).Updates(map[string]any{
+		"used_usd":       0,
+		"notified_level": 0,
+		"notified_at":    0,
+	}).Error
+}
+
+// ListVirtualKeysWithBudget 返回配置了总额度（>0）的虚拟密钥，供配额告警扫描使用。
+// 无限额的密钥不参与告警，扫描时直接过滤可省去逐行判断。
+func (s *Store) ListVirtualKeysWithBudget() ([]VirtualKey, error) {
+	var vks []VirtualKey
+	if err := s.DB.Where("total_budget_usd > 0").Order("id ASC").Find(&vks).Error; err != nil {
+		return nil, err
+	}
+	return vks, nil
+}
+
+// SetVKNotifiedLevel 记录密钥已通知到的档位与时间。仅在投递成功后调用，
+// 因此投递全失败时档位不推进，下个扫描周期会自然重试。
+func (s *Store) SetVKNotifiedLevel(id int64, level int, at int64) error {
+	return s.DB.Model(&VirtualKey{}).Where("id = ?", id).Updates(map[string]any{
+		"notified_level": level,
+		"notified_at":    at,
+	}).Error
 }
 
 // DeleteVirtualKey 删除虚拟 key。
