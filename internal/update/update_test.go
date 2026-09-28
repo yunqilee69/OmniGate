@@ -298,7 +298,7 @@ func TestLocalDoesNotClaimCanApply(t *testing.T) {
 	if info := c.Local(); info.CanApply {
 		t.Errorf("Local() 不应声称可更新: %+v", info)
 	}
-	if supported, _ := c.applySupport("binary"); !supported {
+	if supported, _ := c.applySupport("binary"); runtime.GOOS != "windows" && !supported {
 		t.Error("独立二进制在非 Windows 平台应可一键更新（经 Info 判断）")
 	}
 }
@@ -424,14 +424,19 @@ func TestInfoAutoRestartFlag(t *testing.T) {
 
 func TestApplySupport(t *testing.T) {
 	// 非 Windows 环境下独立二进制可自更新；npm 安装同样允许（走 npm 全局升级）。
+	// Windows 上 applySupport 恒 false（运行中的 exe 不可替换），前两条断言只对类 Unix 成立。
 	c := New(Options{Version: "0.7.2", ExecPath: filepath.Join("tmp", "omnigate")})
 	ok, hint := c.applySupport("binary")
-	if !ok || hint != "" {
-		t.Errorf("applySupport(binary) = %v, %q", ok, hint)
-	}
-	ok, hint = c.applySupport("npm")
-	if !ok || hint != "" {
-		t.Errorf("applySupport(npm) = %v, %q", ok, hint)
+	if runtime.GOOS != "windows" {
+		if !ok || hint != "" {
+			t.Errorf("applySupport(binary) = %v, %q", ok, hint)
+		}
+		ok, hint = c.applySupport("npm")
+		if !ok || hint != "" {
+			t.Errorf("applySupport(npm) = %v, %q", ok, hint)
+		}
+	} else if ok || hint == "" {
+		t.Errorf("windows applySupport should be false with a hint, got %v, %q", ok, hint)
 	}
 
 	// 定位不到可执行文件时不允许一键更新，并给出可读的替代方案
