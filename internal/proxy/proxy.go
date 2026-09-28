@@ -302,6 +302,27 @@ func nativeTextChars(body []byte) int {
 	if input, ok := req["input"].([]any); ok {
 		return requestTextChars(map[string]any{"messages": input})
 	}
+	// Gemini: contents[].parts[].text
+	if contents, ok := req["contents"].([]any); ok {
+		total := 0
+		for _, c := range contents {
+			cm, ok := c.(map[string]any)
+			if !ok {
+				continue
+			}
+			parts, _ := cm["parts"].([]any)
+			for _, p := range parts {
+				pm, ok := p.(map[string]any)
+				if !ok {
+					continue
+				}
+				if t, ok := pm["text"].(string); ok {
+					total += len([]rune(t))
+				}
+			}
+		}
+		return total
+	}
 	return len(body) / 3
 }
 
@@ -1310,6 +1331,13 @@ func (h *Handler) Responses(w http.ResponseWriter, r *http.Request) {
 	h.nativeEndpoint(w, r, "responses")
 }
 
+// Gemini 实现 Google Gemini 原生端点 /v1/gemini:generateContent|streamGenerateContent（直通模式）。
+// 请求体是原生 generateContent JSON，只路由到 protocol=gemini 的模型，除 model 外整体透传。
+// 模型名不含动作后缀（网关按 stream 参数拼 :generateContent / :streamGenerateContent?alt=sse）。
+func (h *Handler) Gemini(w http.ResponseWriter, r *http.Request) {
+	h.nativeEndpoint(w, r, "gemini")
+}
+
 // nativeEndpoint 原生协议端点的通用处理逻辑：解析请求 → 协议过滤 → 直通转发。
 // 协议过滤在 Selector.pick 内按路由 endpoint 完成（messages/responses 只挑同协议模型）。
 func (h *Handler) nativeEndpoint(w http.ResponseWriter, r *http.Request, endpoint string) {
@@ -1339,6 +1367,10 @@ func (h *Handler) nativeEndpoint(w http.ResponseWriter, r *http.Request, endpoin
 		return
 	}
 	isStream, _ := req["stream"].(bool)
+	if endpoint == "gemini" {
+		// Gemini 的流式由动作后缀决定（:streamGenerateContent），请求体没有 stream 字段。
+		isStream = strings.Contains(r.URL.Path, "streamGenerateContent")
+	}
 
 	rt := h.rt.Snapshot()
 	snap, found, err := h.sel.LoadSnapshot(routeName)

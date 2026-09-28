@@ -33,11 +33,12 @@ type Server struct {
 	autostartCmd func() (autostart.Command, error)
 }
 
-// ChatPlane chat 端点族（/v1/chat/completions、/v1/messages、/v1/responses）+ MCP 的代理处理器集合。
+// ChatPlane chat 端点族（/v1/chat/completions、/v1/messages、/v1/responses、/v1/gemini:*）+ MCP 的代理处理器集合。
 type ChatPlane interface {
 	http.Handler
 	Messages(w http.ResponseWriter, r *http.Request)
 	Responses(w http.ResponseWriter, r *http.Request)
+	Gemini(w http.ResponseWriter, r *http.Request)
 	Mcp(w http.ResponseWriter, r *http.Request)
 }
 
@@ -216,6 +217,8 @@ func (s *Server) Router() http.Handler {
 			vr.Post("/chat/completions", s.chat.ServeHTTP)
 			vr.Post("/messages", s.chat.Messages)
 			vr.Post("/responses", s.chat.Responses)
+			vr.Post("/gemini:generateContent", s.chat.Gemini)
+			vr.Post("/gemini:streamGenerateContent", s.chat.Gemini)
 			vr.Post("/mcp/{route_name}", s.chat.Mcp)
 			vr.Get("/mcp/{route_name}", s.chat.Mcp)
 			vr.Delete("/mcp/{route_name}", s.chat.Mcp)

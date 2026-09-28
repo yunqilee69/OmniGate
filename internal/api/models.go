@@ -27,7 +27,7 @@ type modelResp struct {
 	BannedKeys  map[int64]string  `json:"banned_keys"` // 组合禁用 key_id → 原因（手动或失败归因）
 }
 
-var validProtocols = map[string]bool{"completions": true, "responses": true, "messages": true}
+var validProtocols = map[string]bool{"completions": true, "responses": true, "messages": true, "gemini": true}
 var validModelTypes = map[string]bool{"chat": true, "embedding": true, "rerank": true, "image": true, "tts": true, "stt": true, "video": true}
 var validBillingModes = map[string]bool{"token": true, "per_call": true}
 
@@ -185,7 +185,7 @@ func (s *Server) createModel(w http.ResponseWriter, r *http.Request) {
 		req.Protocol = "completions"
 	}
 	if !validProtocols[req.Protocol] {
-		writeErr(w, http.StatusBadRequest, "bad_request", "protocol must be completions, responses or messages")
+		writeErr(w, http.StatusBadRequest, "bad_request", "protocol must be completions, responses, messages or gemini")
 		return
 	}
 	if req.Type == "" {
@@ -323,7 +323,7 @@ func (s *Server) updateModel(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Protocol != nil {
 		if !validProtocols[*req.Protocol] {
-			writeErr(w, http.StatusBadRequest, "bad_request", "protocol must be completions, responses or messages")
+			writeErr(w, http.StatusBadRequest, "bad_request", "protocol must be completions, responses, messages or gemini")
 			return
 		}
 		simple["protocol"] = *req.Protocol

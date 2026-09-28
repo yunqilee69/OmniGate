@@ -58,6 +58,7 @@ const protocolOptions = [
   { value: 'completions', label: 'OpenAI Chat Completions' },
   { value: 'responses', label: 'OpenAI Responses' },
   { value: 'messages', label: 'Anthropic Messages' },
+  { value: 'gemini', label: 'Google Gemini（generateContent）' },
 ]
 
 const modelTypeOptions = [

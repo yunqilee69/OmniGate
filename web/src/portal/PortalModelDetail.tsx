@@ -10,7 +10,7 @@ import { avatarColor, mcpToolsText, priceText, type PlazaItem, type PlazaPrice }
 // 一键测试只对能用「一个最小请求体」跑通的端点开放：stt 要上传音频、video 是异步任务、
 // image/tts 返回二进制，都不适合一个按钮代劳（mcp 用 JSON-RPC 的 tools/list，只是列工具，
 // 成本极低，因此可测）——其余端点引导复制 curl 自行测试。
-const TESTABLE = new Set(['completions', 'messages', 'responses', 'embedding', 'rerank', 'mcp'])
+const TESTABLE = new Set(['completions', 'messages', 'responses', 'gemini', 'embedding', 'rerank', 'mcp'])
 
 // 测试请求刻意压到很小的输出上限，避免用户点一下按钮就被扣掉一整段长回答的费用。
 const TEST_MAX_TOKENS = 32

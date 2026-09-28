@@ -29,6 +29,7 @@ OmniGate 采用 **OpenAI 作为统一接口格式**，通过协议适配器实�
 | **`/v1/chat/completions`** | OpenAI | OpenAI | `type=chat` (不限 protocol) | **双向转换** |
 | **`/v1/messages`** | Anthropic | Anthropic | `protocol=anthropic` | **直通透传** |
 | **`/v1/responses`** | OpenAI Responses | OpenAI Responses | `protocol=responses` | **直通透传** |
+| **`/v1/gemini:generateContent`** / **`/v1/gemini:streamGenerateContent`** | Gemini generateContent | Gemini generateContent | `protocol=gemini` | **直通透传** |
 | `/v1/embeddings` | OpenAI | OpenAI | `type=embedding` | 直通(仅改 model) |
 | `/v1/rerank` | Cohere | Cohere | `type=rerank` | 直通(仅改 model) |
 | `/v1/images/generations` | OpenAI Images | OpenAI | `type=image` | 直通(仅改 model；`stream` 原样透传) |
@@ -484,7 +485,141 @@ OmniGate 采用 **OpenAI 作为统一接口格式**，通过协议适配器实�
 
 ---
 
-## 视频生成（异步任务族）
+## OpenAI ↔ Google Gemini 转换
+
+客户端照常使用 OpenAI chat/completions 格式，网关对 `protocol=gemini` 的模型做
+`generateContent` 出站构造与响应还原（适配器 `internal/proxy/adapter_gemini.go`）。
+上游鉴权用 `x-goog-api-key` 头，provider base 填 `https://generativelanguage.googleapis.com/v1beta`，
+出站路径为 `baseURL + /models/<模型名>:generateContent`（流式为 `:streamGenerateContent?alt=sse`，
+由请求里的 `stream` 决定，Gemini 请求体本身没有 stream 字段）。
+
+### 支持的功能
+
+| 功能 | OpenAI → Gemini | Gemini → OpenAI | 备注 |
+|------|----------------|-----------------|------|
+| 基础对话 | ✅ | ✅ | |
+| 流式响应 | ✅ | ✅ | SSE 逐片段转 OpenAI chunk |
+| System 消息 | ✅ | — | 提取到顶层 `systemInstruction`，多条合并 |
+| 图像输入 | ✅ | — | data URL → `inlineData` |
+| 工具调用 | ✅ | ✅ | `tools[]` ↔ `functionDeclarations` |
+| 工具结果 | ✅ | — | `role=tool` → `functionResponse`（按 tool_call_id 回填函数名） |
+| Thinking（思考过程） | ✅ 回传 | ✅ | `thought` part ↔ `reasoning_content` |
+| Usage 统计 | — | ✅ | `usageMetadata` token 数映射 |
+
+### 请求字段映射 (OpenAI → Gemini)
+
+#### 顶层字段
+
+| OpenAI | Gemini | 转换规则 |
+|--------|-----------|---------|
+| `model` | URL 路径段 | 不进请求体，替换为真实模型名拼进 `/models/<name>:generateContent` |
+| `messages` | `contents[]` + `systemInstruction` | system 提取到顶层；assistant → `role:"model"` |
+| `max_tokens` | `generationConfig.maxOutputTokens` | 缺省不补（Gemini 用模型自身上限） |
+| `temperature` / `top_p` / `top_k` | `generationConfig.*` | 直接映射（camelCase） |
+| `frequency_penalty` / `presence_penalty` | `generationConfig.*` | 非零才发送 |
+| `stop` | `generationConfig.stopSequences` | 字符串或数组统一成数组 |
+| `stream` | 路径动作 | `true` → `:streamGenerateContent?alt=sse` |
+| `tools` | `tools[].functionDeclarations` | 函数签名改名 |
+| `tool_choice` | `toolConfig.functionCallingConfig` | 见下表 |
+
+#### Tool Choice 映射
+
+| OpenAI `tool_choice` | Gemini `functionCallingConfig` |
+|---------------------|-------------------------------|
+| `"none"` | （不发送 tools） |
+| `"auto"` | 默认（AUTO），不带 toolConfig |
+| `"required"` | `{mode: "ANY"}` |
+| `{"type":"function","function":{"name":"X"}}` | `{mode:"ANY", allowedFunctionNames:["X"]}` |
+
+#### 消息转换
+
+```json
+// OpenAI
+{
+  "messages": [
+    {"role": "system", "content": "You are helpful"},
+    {"role": "user", "content": [
+      {"type": "text", "text": "What's in this image?"},
+      {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}
+    ]},
+    {"role": "assistant", "tool_calls": [{"id":"call_1","function":{"name":"get_weather","arguments":"{\"city\":\"SF\"}"}}]},
+    {"role": "tool", "tool_call_id": "call_1", "content": "Sunny"}
+  ]
+}
+
+// Gemini
+{
+  "systemInstruction": {"parts": [{"text": "You are helpful"}]},
+  "contents": [
+    {"role": "user", "parts": [
+      {"text": "What's in this image?"},
+      {"inlineData": {"mimeType": "image/png", "data": "QUJD"}}
+    ]},
+    {"role": "model", "parts": [{"functionCall": {"name": "get_weather", "args": {"city": "SF"}}}]},
+    {"role": "user", "parts": [{"functionResponse": {"name": "get_weather", "response": {"result": "Sunny"}}}]}
+  ]
+}
+```
+
+#### 工具定义转换
+
+```json
+// OpenAI
+{"type": "function", "function": {"name": "get_weather", "description": "…", "parameters": {…}}}
+
+// Gemini
+{"name": "get_weather", "description": "…", "parameters": {…}}   // 放进 tools[0].functionDeclarations[]
+```
+
+### 响应字段映射 (Gemini → OpenAI)
+
+#### 非流式响应
+
+```json
+// Gemini
+{
+  "candidates": [{"content": {"parts": [{"text": "Hello!"}], "role": "model"}, "finishReason": "STOP"}],
+  "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5, "totalTokenCount": 15},
+  "modelVersion": "gemini-2.5-flash"
+}
+
+// OpenAI（网关还原）
+{
+  "id": "chatcmpl-gemini-…", "object": "chat.completion", "model": "gemini-2.5-flash",
+  "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hello!"}, "finish_reason": "stop"}],
+  "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+}
+```
+
+#### Finish Reason 映射
+
+| Gemini `finishReason` | OpenAI `finish_reason` |
+|----------------------|------------------------|
+| `STOP` / 其它（SAFETY、RECITATION…） | `stop` |
+| `MAX_TOKENS` | `length` |
+| 存在 `functionCall` part | `tool_calls` |
+
+`promptFeedback.blockReason` 非空且无 candidates 时，网关按协议转换失败处理（可重试转移），
+而不是把一个空回答伪装成正常响应。
+
+#### 流式响应
+
+Gemini 流式（`?alt=sse`）每条 `data:` 是一个完整 `GenerateContentResponse` 片段，网关逐片段转成
+OpenAI chunk：`text` part → `delta.content`；`thought:true` part → `delta.reasoning_content`；
+`functionCall` part → `delta.tool_calls`；`finishReason` → 带 `finish_reason` 的收尾 chunk；
+`usageMetadata` 汇入最终 usage 块。
+
+### 已知限制
+
+| 特性 | 限制说明 | 解决方案 |
+|------|---------|---------|
+| **thought 签名/回传** | Gemini 2.x 的 thought 签名无法经 OpenAI 格式保留，多轮思考上下文退化 | 使用 `/v1/gemini:*` 原生端点 |
+| **思考预算** | `generationConfig.thinkingConfig` 无 OpenAI 对应字段 | `body_override` 注入或原生端点 |
+| **多候选** | 转换层只取第一个 candidate（OpenAI 格式按单 choice 映射） | 原生端点 |
+| **非 data URL 图片** | 外链 URL 以 `fileData` 形式透传，是否可用由上游判定 | 预下载转 base64 |
+| **`n` 参数** | Gemini 无对应字段，忽略 | — |
+
+---
 
 `type=video` 模型挂 `/v1/videos`，是网关里唯一的异步端点族。上游格式无跨厂商标准
 （OpenAI Sora 用 `/videos`、Runway 用 `/image_to_video`，参数集互不兼容），因此与

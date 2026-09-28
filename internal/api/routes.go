@@ -275,12 +275,21 @@ func encodeExposedFromReq(names *[]string) string {
 	return store.EncodeExposedTools(*names)
 }
 
+// validRouteEndpoints 路由 endpoint 白名单：completions/messages/responses/gemini 为对话协议族，
+// 其余为 typed 端点或 MCP。
+var validRouteEndpoints = map[string]bool{
+	"completions": true, "messages": true, "responses": true, "gemini": true,
+	"embedding": true, "rerank": true, "image": true, "tts": true, "stt": true, "video": true, "mcp": true,
+}
+
 func endpointToProtocol(endpoint string) string {
 	switch endpoint {
 	case "messages":
 		return "messages"
 	case "responses":
 		return "responses"
+	case "gemini":
+		return "gemini"
 	case "mcp":
 		return "mcp"
 	default:
@@ -303,8 +312,8 @@ func (s *Server) createRoute(w http.ResponseWriter, r *http.Request) {
 	if req.Endpoint == "" {
 		req.Endpoint = "completions"
 	}
-	if req.Endpoint != "completions" && req.Endpoint != "messages" && req.Endpoint != "responses" && req.Endpoint != "embedding" && req.Endpoint != "rerank" && req.Endpoint != "image" && req.Endpoint != "tts" && req.Endpoint != "stt" && req.Endpoint != "video" && req.Endpoint != "mcp" {
-		writeErr(w, http.StatusBadRequest, "bad_request", "endpoint must be one of: completions, messages, responses, embedding, rerank, image, tts, stt, video, mcp")
+	if !validRouteEndpoints[req.Endpoint] {
+		writeErr(w, http.StatusBadRequest, "bad_request", "endpoint must be one of: completions, messages, responses, gemini, embedding, rerank, image, tts, stt, video, mcp")
 		return
 	}
 	if ok, msg := s.validateFallbackModel(req.Endpoint, req.FallbackModelID); !ok {
@@ -413,8 +422,8 @@ func (s *Server) updateRoute(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Endpoint != nil {
 		v := strings.TrimSpace(*req.Endpoint)
-		if v != "completions" && v != "messages" && v != "responses" && v != "embedding" && v != "rerank" && v != "image" && v != "tts" && v != "stt" && v != "video" && v != "mcp" {
-			writeErr(w, http.StatusBadRequest, "bad_request", "endpoint must be one of: completions, messages, responses, embedding, rerank, image, tts, stt, video, mcp")
+		if !validRouteEndpoints[v] {
+			writeErr(w, http.StatusBadRequest, "bad_request", "endpoint must be one of: completions, messages, responses, gemini, embedding, rerank, image, tts, stt, video, mcp")
 			return
 		}
 	}

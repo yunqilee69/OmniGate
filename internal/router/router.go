@@ -292,9 +292,9 @@ func (s *Selector) modelEligible(snap *Snapshot, m store.Model, wantType string)
 	if m.Type != wantType {
 		return false
 	}
-	// 协议过滤：原生直通端点（messages/responses）只挑同协议模型；
+	// 协议过滤：原生直通端点（messages/responses/gemini）只挑同协议模型；
 	// completions 端点走适配器转换，任意协议模型都可承接。
-	if e := snap.Route.Endpoint; e == "messages" || e == "responses" {
+	if e := snap.Route.Endpoint; e == "messages" || e == "responses" || e == "gemini" {
 		if m.Protocol != e {
 			return false
 		}

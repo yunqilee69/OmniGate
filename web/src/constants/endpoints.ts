@@ -2,6 +2,7 @@ export const ENDPOINT_META: Record<string, { path: string; hint?: string }> = {
   completions: { path: '/v1/chat/completions', hint: 'OpenAI' },
   messages: { path: '/v1/messages', hint: 'Anthropic' },
   responses: { path: '/v1/responses', hint: 'OpenAI' },
+  gemini: { path: '/v1/gemini:generateContent', hint: 'Google Gemini' },
   embedding: { path: '/v1/embeddings', hint: '向量化' },
   rerank: { path: '/v1/rerank', hint: '重排' },
   image: { path: '/v1/images/generations', hint: '生图' },
@@ -14,7 +15,7 @@ export const ENDPOINT_META: Record<string, { path: string; hint?: string }> = {
 export const ENDPOINT_ORDER = Object.keys(ENDPOINT_META)
 
 export const FAMILY_TABS: { key: string; label: string; endpoints: string[] }[] = [
-  { key: 'chat', label: '对话', endpoints: ['completions', 'messages', 'responses'] },
+  { key: 'chat', label: '对话', endpoints: ['completions', 'messages', 'responses', 'gemini'] },
   { key: 'embedding', label: '向量', endpoints: ['embedding'] },
   { key: 'rerank', label: '重排', endpoints: ['rerank'] },
   { key: 'image', label: '生图', endpoints: ['image'] },

@@ -448,7 +448,7 @@ export default function RoutesPage() {
               const ep = getFieldValue('endpoint') || 'completions'
               if (ep === 'mcp') return null
               // 与后端 validateFallbackModel 同口径：协议匹配端点 + 类型匹配端点家族。
-              const requiredProtocol = ep === 'messages' ? 'messages' : ep === 'responses' ? 'responses' : 'completions'
+              const requiredProtocol = ep === 'messages' || ep === 'responses' || ep === 'gemini' ? ep : 'completions'
               const fbModels = models.filter((m) => {
                 if (m.protocol !== requiredProtocol) return false
                 if (ep === 'embedding') return m.type === 'embedding'
@@ -565,7 +565,7 @@ export default function RoutesPage() {
                       <Form.Item noStyle shouldUpdate={(prev, cur) => prev.endpoint !== cur.endpoint || prev.targets !== cur.targets}>
                         {({ getFieldValue }) => {
                           const endpoint = getFieldValue('endpoint') || 'completions'
-                          const requiredProtocol = endpoint === 'messages' ? 'messages' : endpoint === 'responses' ? 'responses' : 'completions'
+                          const requiredProtocol = endpoint === 'messages' || endpoint === 'responses' || endpoint === 'gemini' ? endpoint : 'completions'
                           const targets = getFieldValue('targets') || []
                           const selectedModelIds = new Set(targets.map((t: any) => t?.model_id).filter(Boolean))
                           const filteredModels = models.filter((m) => {

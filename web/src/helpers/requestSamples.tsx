@@ -29,6 +29,10 @@ export function sampleBody(model: string, endpoint: string, stream = false, maxT
     body.messages = [{ role: 'user', content: '你好' }]
   } else if (endpoint === 'responses') {
     body.input = '你好'
+  } else if (endpoint === 'gemini') {
+    // Gemini 原生 generateContent：流式由路径动作决定，body 不带 stream。
+    delete body.stream
+    body.contents = [{ role: 'user', parts: [{ text: '你好' }] }]
   } else if (endpoint === 'tts') {
     body.input = '你好'
     body.voice = 'alloy'
@@ -73,6 +77,13 @@ function curlBodyLines(model: string, endpoint: string, stream: boolean, maxToke
       `    "input": "你好"`,
     ]
   }
+  if (endpoint === 'gemini') {
+    // Gemini 流式由路径 :streamGenerateContent 决定，body 里没有 stream 字段。
+    return [
+      `    "model": "${model}",`,
+      `    "contents": [{"role": "user", "parts": [{"text": "你好"}]}]`,
+    ]
+  }
   if (endpoint === 'tts') {
     return [
       `    "model": "${model}",`,
@@ -103,12 +114,15 @@ function curlBodyJson(model: string, endpoint: string, stream: boolean, maxToken
 }
 
 /** 示例命令里的实际路径：mcp 的 {route_name} 占位要用模型别名替换，否则照抄必 404。 */
-function samplePath(model: string, endpoint: string): string {
-  return endpoint === 'mcp' ? routePath({ name: model, endpoint }) : endpointPath(endpoint)
+function samplePath(model: string, endpoint: string, stream = false): string {
+  if (endpoint === 'mcp') return routePath({ name: model, endpoint })
+  // Gemini 的流式动作在路径上（:streamGenerateContent），body 无 stream 字段。
+  if (endpoint === 'gemini' && stream) return '/v1/gemini:streamGenerateContent'
+  return endpointPath(endpoint)
 }
 
 export function buildCurl(base: string, model: string, endpoint: string, stream = false, maxTokens?: number): string {
-  const path = samplePath(model, endpoint)
+  const path = samplePath(model, endpoint, stream)
   if (endpoint === 'stt') {
     return [
       `curl ${base}${path} \\`,
@@ -146,7 +160,7 @@ export function buildCurl(base: string, model: string, endpoint: string, stream 
 }
 
 export function buildCurlCmd(base: string, model: string, endpoint: string, stream = false, maxTokens?: number): string {
-  const path = samplePath(model, endpoint)
+  const path = samplePath(model, endpoint, stream)
   if (endpoint === 'stt') {
     return [
       `rem 中文内容需 UTF-8 编码：先执行 chcp 65001`,
@@ -213,6 +227,19 @@ export function buildPython(base: string, model: string, endpoint: string): stri
       `    input="你好",`,
       `)`,
       `print(resp.output_text)`,
+    ].join('\n')
+  }
+  if (endpoint === 'gemini') {
+    return [
+      `import requests`,
+      ``,
+      `# Gemini 原生格式：流式把路径换成 /v1/gemini:streamGenerateContent?alt=sse`,
+      `resp = requests.post(`,
+      `    "${base}/v1/gemini:generateContent",`,
+      `    headers={"Authorization": "Bearer ${VK_KEY}"},`,
+      `    json={"model": "${model}", "contents": [{"role": "user", "parts": [{"text": "你好"}]}]},`,
+      `)`,
+      `print(resp.json()["candidates"][0]["content"]["parts"][0]["text"])`,
     ].join('\n')
   }
   if (endpoint === 'mcp') {

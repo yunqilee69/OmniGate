@@ -18,7 +18,7 @@ OmniGate 把多个模型提供方聚合成一个 OpenAI 兼容端点,提供加�
 | | |
 |---|---|
 | **OpenAI 兼容代理** | `/v1/chat/completions`(SSE 流式)、`/v1/embeddings`、`/v1/rerank`、`/v1/images/generations`、`/v1/audio/speech`、`/v1/audio/transcriptions`、`/v1/videos`(异步视频生成)、`/v1/models` |
-| **混合协议端点** | `/v1/messages`(Anthropic 原生)、`/v1/responses`(OpenAI Responses 原生) — 直通模式,零损耗;跨协议转换时 `thinking` 以 `reasoning_content` 透出 |
+| **混合协议端点** | `/v1/messages`(Anthropic 原生)、`/v1/responses`(OpenAI Responses 原生)、`/v1/gemini:generateContent`(Google Gemini 原生) — 直通模式,零损耗;跨协议转换时 `thinking` 以 `reasoning_content` 透出 |
 | **MCP 工具网关** | `/v1/mcp/<路由>` 聚合多个 MCP Server:一个会话集中管理,tools/list 自动汇总,tools/call 按工具路由到后端;对话测试页可把 MCP 工具直接注入模型自动调用 |
 | **虚拟密钥** | 消费者凭证体系:RPM 限流、美元预算与用量累计、按路由授权;管理台独立用量统计与预算重置 |
 | **密钥门户** | 把密钥交给使用者后,他们访问 `/portal` 用密钥登录自助查看:用量仪表盘、模型广场(可调用的路由与模型、加权价格、curl 示例与一键测试)、MCP(可调用的 MCP 路由与工具清单)、自己的请求日志;全站只读 |
@@ -160,6 +160,7 @@ OmniGate 提供三种协议端点，满足不同使用场景：
 | **`/v1/chat/completions`** | OpenAI | **推荐：日常使用** | 统一接口，自动转换，可路由到任意协议的模型 |
 | **`/v1/messages`** | Anthropic | 需要 `thinking` 等特性 | 直通模式，保留厂商独有参数，仅路由到 `protocol=messages` 的模型 |
 | **`/v1/responses`** | OpenAI Responses | 需要 `reasoning_content` | 直通模式，保留推理过程，仅路由到 `protocol=responses` 的模型 |
+| **`/v1/gemini:generateContent`** | Gemini 原生 | 需要 Gemini 独有参数（thinkingConfig 等） | 直通模式，仅路由到 `protocol=gemini` 的模型 |
 
 **推荐用法**：
 - **80% 场景**：使用 `/v1/chat/completions` — 简单、统一、负载均衡灵活
@@ -315,7 +316,7 @@ go test ./...
 - [x] **Anthropic 原生协议** — `/v1/messages` 直通 + `thinking` 思考过程跨协议贯通
 - [x] **虚拟密钥** — RPM 限流、美元预算配额、按路由授权、独立用量统计
 - [x] **生图 / Embedding / Rerank / 语音 / 视频端点** — `/v1/images/generations`、`/v1/audio/*`、`/v1/videos`(异步提交→轮询→下载) 等类型化端点族
-- [ ] **Gemini 原生协议** — 适配 Google AI 端点
+- [x] **Gemini 原生协议** — `/v1/gemini:*` 直通 + OpenAI ↔ generateContent 双向转换（工具调用/thinking/图像）
 - [x] **软配额告警** — 用量跨阈值通知（通用 Webhook + 飞书/钉钉/企业微信/Slack），管理台内同步展示预警档位
 - [x] **通知中心** — 站内系统通知（模型被禁用/恢复、配额预警/超限、告警外发失败），已读/未读/删除
 - [ ] **多实例集群模式** — 读写分离、配置共享

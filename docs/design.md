@@ -28,7 +28,7 @@
 
 - 多实例集群 / 高可用（单机单进程）
 - 多用户 / RBAC / 多租户组织层级（v1 仅单管理员 + 虚拟密钥凭证体系：RPM 限流、美元预算、按路由授权）
-- 协议转换仅覆盖 chat/completions（openai ↔ responses ↔ anthropic，见 `model.protocol`）；embeddings/rerank/images/tts/stt 按业界事实格式**直通**（仅重写 model 字段），不做跨厂商转换；完整字段映射与限制见 [`protocol-conversion.md`](./protocol-conversion.md)
+- 协议转换仅覆盖 chat/completions（openai ↔ responses ↔ anthropic ↔ gemini，见 `model.protocol`）；embeddings/rerank/images/tts/stt 按业界事实格式**直通**（仅重写 model 字段），不做跨厂商转换；完整字段映射与限制见 [`protocol-conversion.md`](./protocol-conversion.md)
 - 虚拟密钥仅 RPM 限流（进程内分钟窗口）与总预算；无 TPM、模型级限流与周期自动重置
 
 ---
@@ -123,7 +123,7 @@ CREATE TABLE model (
   provider_id    INTEGER NOT NULL REFERENCES provider(id) ON DELETE CASCADE,
   name           TEXT NOT NULL,                   -- 真实模型名，如 glm-4.6
   type           TEXT NOT NULL DEFAULT 'chat',    -- chat | embedding | rerank | image | tts | stt | video；非 chat 仅支持 completions 协议
-  protocol       TEXT NOT NULL DEFAULT 'completions', -- completions(/chat/completions) | responses(/responses) | messages(/v1/messages)
+  protocol       TEXT NOT NULL DEFAULT 'completions', -- completions(/chat/completions) | responses(/responses) | messages(/v1/messages) | gemini(generateContent)
   input_price    REAL NOT NULL DEFAULT 0,         -- 每 1M prompt token 价格（billing_mode=token）
   cached_price   REAL NOT NULL DEFAULT 0,         -- 每 1M 命中缓存输入 token 价格；<=0 回退输入价
   output_price   REAL NOT NULL DEFAULT 0,         -- 每 1M completion token 价格（billing_mode=token）
