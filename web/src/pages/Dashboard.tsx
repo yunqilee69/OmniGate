@@ -5,6 +5,7 @@ import dayjs from 'dayjs'
 import { api } from '../api'
 import Chart from '../components/Chart'
 import StatusTag from '../components/StatusTag'
+import { ModelDimCell, modelDimRowKey } from '../helpers/modelDim'
 import { formatNumber, formatCost } from '../utils/format'
 
 interface Overview {
@@ -40,6 +41,8 @@ interface HealthModel {
 
 interface TopModelRow {
   dim: string
+  /** 仅「未选中后端」的行非空：provider/model 都是空串，值为后端按路由拆开回传的路由名。 */
+  unresolved_route?: string
   total: number
   success: number
   prompt_tokens: number
@@ -336,14 +339,14 @@ export default function Dashboard() {
           <Empty description={`${rangeLabel}暂无调用`} image={Empty.PRESENTED_IMAGE_SIMPLE} />
         ) : (
           <Table<TopModelRow>
-            rowKey="dim"
+            rowKey={modelDimRowKey}
             dataSource={topModels}
             size="small"
             pagination={false}
             tableLayout="fixed"
             rowClassName={() => 'log-row-clean'}
           >
-            <Table.Column title="提供商/模型" dataIndex="dim" width={220} ellipsis />
+            <Table.Column title="提供商/模型" width={220} ellipsis={{ showTitle: false }} render={(_, r: TopModelRow) => <ModelDimCell item={r} />} />
             <Table.Column title="请求数" dataIndex="total" width={90} sorter={(a, b) => a.total - b.total} render={(v) => formatNumber(+v)} />
             <Table.Column title="平均 Tokens" width={120} sorter={(a, b) => ((b.prompt_tokens + b.completion_tokens) / Math.max(b.total, 1)) - ((a.prompt_tokens + a.completion_tokens) / Math.max(a.total, 1))} render={(_, r) => formatNumber(Math.round((r.prompt_tokens + r.completion_tokens) / Math.max(r.total, 1)))} />
             <Table.Column title="总 Tokens" width={120} sorter={(a, b) => (b.prompt_tokens + b.completion_tokens) - (a.prompt_tokens + a.completion_tokens)} render={(_, r) => formatNumber(r.prompt_tokens + r.completion_tokens)} />

@@ -396,24 +396,30 @@ func (s *Server) writeStatsBreakdown(w http.ResponseWriter, dim string, from, to
 // breakdownFromRollup 走预聚合：GROUP BY 维度键，扫描 O(天×维度组合)。
 func (s *Server) breakdownFromRollup(w http.ResponseWriter, col string, dayFrom, dayTo int64, f statsFilter) {
 	type item struct {
-		Dim        string  `json:"dim"`
-		Total      int64   `json:"total"`
-		Success    int64   `json:"success"`
-		Errors     int64   `json:"errors"`
-		PromptTok  int64   `json:"prompt_tokens"`
-		ComplTok   int64   `json:"completion_tokens"`
-		Cost       float64 `json:"cost"`
-		AvgTTFT    float64 `json:"avg_ttft_ms"`
-		AvgTotal   float64 `json:"avg_total_ms"`
-		AvgTPS     float64 `json:"avg_tps"`
-		AvgRetries float64 `json:"avg_retries"`
+		Dim string `json:"dim"`
+		// UnresolvedRoute 只在 dim=model 且 provider/model 均为空时非空：请求在选出任何
+		// 上游模型之前就失败了（全部后端不可用 / 进程中断），没有落点模型可填，按路由拆开
+		// 回传路由名，否则多条不同路由会合并成一行 "/"，无法判断是哪个路由出了问题。
+		UnresolvedRoute string  `json:"unresolved_route,omitempty"`
+		Total           int64   `json:"total"`
+		Success         int64   `json:"success"`
+		Errors          int64   `json:"errors"`
+		PromptTok       int64   `json:"prompt_tokens"`
+		ComplTok        int64   `json:"completion_tokens"`
+		Cost            float64 `json:"cost"`
+		AvgTTFT         float64 `json:"avg_ttft_ms"`
+		AvgTotal        float64 `json:"avg_total_ms"`
+		AvgTPS          float64 `json:"avg_tps"`
+		AvgRetries      float64 `json:"avg_retries"`
 	}
 
 	// 直方桶只在成功行累加（见 store.UpsertDaily），跨 status 求和即成功口径。
 	where, filterArgs := f.where("day BETWEEN ? AND ?")
 	args := append([]any{dayFrom, dayTo}, filterArgs...)
 
-	// model 维度特殊处理：按 provider, model 分组后拼接为 provider/model
+	// model 维度特殊处理：按 provider, model 分组后拼接为 provider/model。
+	// provider/model 均为空的行（未选中后端）没有落点模型，再按 route 拆开并回传路由名，
+	// 否则跨路由的失败会被合并成一行 "/"；其余维度不需要这个附加列，补空值保持 Scan 列序一致。
 	aggCols := `
 			SUM(total) AS total,
 			SUM(success) AS success,
@@ -430,11 +436,13 @@ func (s *Server) breakdownFromRollup(w http.ResponseWriter, col string, dayFrom,
 			SUM(retries_sum) AS retries_sum`
 	var q string
 	if col == "model" {
-		q = `SELECT provider || '/' || model AS dim,` + aggCols + `
+		q = `SELECT provider || '/' || model AS dim,
+			CASE WHEN provider = '' AND model = '' THEN route ELSE '' END AS unresolved_route,` + aggCols + `
 			FROM request_log_daily WHERE ` + where + `
-			GROUP BY provider, model ORDER BY total DESC LIMIT 200`
+			GROUP BY provider, model, CASE WHEN provider = '' AND model = '' THEN route ELSE '' END
+			ORDER BY total DESC LIMIT 200`
 	} else {
-		q = `SELECT ` + col + ` AS dim,` + aggCols + `
+		q = `SELECT ` + col + ` AS dim, '' AS unresolved_route,` + aggCols + `
 			FROM request_log_daily WHERE ` + where + `
 			GROUP BY dim ORDER BY total DESC LIMIT 200`
 	}
@@ -449,11 +457,12 @@ func (s *Server) breakdownFromRollup(w http.ResponseWriter, col string, dayFrom,
 	for rows.Next() {
 		var it item
 		var dim sql.NullString
+		var unresolvedRoute sql.NullString
 		var t [10]int64
 		var o [10]int64
 		var p [10]int64
 		var retriesSum int64
-		if err := rows.Scan(&dim, &it.Total, &it.Success, &it.Errors, &it.PromptTok, &it.ComplTok,
+		if err := rows.Scan(&dim, &unresolvedRoute, &it.Total, &it.Success, &it.Errors, &it.PromptTok, &it.ComplTok,
 			&it.Cost,
 			&t[0], &t[1], &t[2], &t[3], &t[4], &t[5], &t[6], &t[7], &t[8], &t[9],
 			&o[0], &o[1], &o[2], &o[3], &o[4], &o[5], &o[6], &o[7], &o[8], &o[9],
@@ -463,6 +472,7 @@ func (s *Server) breakdownFromRollup(w http.ResponseWriter, col string, dayFrom,
 			return
 		}
 		it.Dim = dim.String
+		it.UnresolvedRoute = unresolvedRoute.String
 		it.AvgTTFT = avgFromBuckets(t, store.TTFTBucketBounds)
 		it.AvgTotal = avgFromBuckets(o, store.TotalBucketBounds)
 		it.AvgTPS = avgFromBuckets(p, store.TPSBucketBounds)
@@ -490,14 +500,17 @@ func (s *Server) breakdownFromRaw(w http.ResponseWriter, col string, from, to in
 			AVG(CASE WHEN tps > 0 THEN tps END) AS avg_tps,
 			COALESCE(AVG(retries),0) AS avg_retries`
 
-	// model 维度特殊处理：按 provider, model 分组后拼接为 provider/model
+	// model 维度特殊处理：按 provider, model 分组后拼接为 provider/model。
+	// provider/model 均为空（未选中后端）时再按 route 拆开并回传路由名，见 breakdownFromRollup。
 	var q string
 	if col == "model" {
-		q = `SELECT provider || '/' || model AS dim,` + aggCols + `
+		q = `SELECT provider || '/' || model AS dim,
+			CASE WHEN provider = '' AND model = '' THEN route ELSE '' END AS unresolved_route,` + aggCols + `
 			FROM request_log WHERE ` + where + `
-			GROUP BY provider, model ORDER BY total DESC LIMIT 200`
+			GROUP BY provider, model, CASE WHEN provider = '' AND model = '' THEN route ELSE '' END
+			ORDER BY total DESC LIMIT 200`
 	} else {
-		q = `SELECT ` + col + ` AS dim,` + aggCols + `
+		q = `SELECT ` + col + ` AS dim, '' AS unresolved_route,` + aggCols + `
 			FROM request_log WHERE ` + where + `
 			GROUP BY dim ORDER BY total DESC LIMIT 200`
 	}
@@ -509,19 +522,20 @@ func (s *Server) breakdownFromRaw(w http.ResponseWriter, col string, from, to in
 	}
 	defer rows.Close()
 	type item struct {
-		Dim        string  `json:"dim"`
-		Total      int64   `json:"total"`
-		Success    int64   `json:"success"`
-		Errors     int64   `json:"errors"`
-		PromptTok  int64   `json:"prompt_tokens"`
-		ComplTok   int64   `json:"completion_tokens"`
-		Cost       float64 `json:"cost"`
-		AvgTTFT    float64 `json:"avg_ttft_ms"`
-		AvgTotal   float64 `json:"avg_total_ms"`
-		AvgTPS     float64 `json:"avg_tps"`
-		AvgRetries float64 `json:"avg_retries"`
-		KeyMasked  string  `json:"key_masked,omitempty"`
-		KeyName    string  `json:"key_name,omitempty"`
+		Dim             string  `json:"dim"`
+		UnresolvedRoute string  `json:"unresolved_route,omitempty"`
+		Total           int64   `json:"total"`
+		Success         int64   `json:"success"`
+		Errors          int64   `json:"errors"`
+		PromptTok       int64   `json:"prompt_tokens"`
+		ComplTok        int64   `json:"completion_tokens"`
+		Cost            float64 `json:"cost"`
+		AvgTTFT         float64 `json:"avg_ttft_ms"`
+		AvgTotal        float64 `json:"avg_total_ms"`
+		AvgTPS          float64 `json:"avg_tps"`
+		AvgRetries      float64 `json:"avg_retries"`
+		KeyMasked       string  `json:"key_masked,omitempty"`
+		KeyName         string  `json:"key_name,omitempty"`
 	}
 	items := []item{}
 	for rows.Next() {
@@ -529,12 +543,14 @@ func (s *Server) breakdownFromRaw(w http.ResponseWriter, col string, from, to in
 		var ttft, total sql.NullFloat64
 		var tps sql.NullFloat64
 		var dim sql.NullString
-		if err := rows.Scan(&dim, &it.Total, &it.Success, &it.Errors, &it.PromptTok, &it.ComplTok,
+		var unresolvedRoute sql.NullString
+		if err := rows.Scan(&dim, &unresolvedRoute, &it.Total, &it.Success, &it.Errors, &it.PromptTok, &it.ComplTok,
 			&it.Cost, &ttft, &total, &tps, &it.AvgRetries); err != nil {
 			writeErr(w, http.StatusInternalServerError, "db_error", err.Error())
 			return
 		}
 		it.Dim = dim.String
+		it.UnresolvedRoute = unresolvedRoute.String
 		it.AvgTTFT, it.AvgTotal = ttft.Float64, total.Float64
 		it.AvgTPS = tps.Float64
 		items = append(items, it)

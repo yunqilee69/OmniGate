@@ -19,6 +19,7 @@ import {
 import { ReloadOutlined } from '@ant-design/icons'
 import dayjs from 'dayjs'
 import Chart from '../components/Chart'
+import { ModelDimCell, modelDimRowKey, modelDimText } from '../helpers/modelDim'
 import { requestTrendOption, costTokenOption, distributionOption } from '../helpers/statsChartOptions'
 import type { Item, Overview, TimeseriesPoint } from '../fixtures/statsFixtures'
 import { formatCost, formatNumber } from '../utils/format'
@@ -295,7 +296,7 @@ export default function PortalDashboard() {
               <Empty description="暂无调用" image={Empty.PRESENTED_IMAGE_SIMPLE} />
             ) : (
               <Chart
-                option={distributionOption(models.map((m) => ({ name: m.dim, value: m.total })))}
+                option={distributionOption(models.map((m) => ({ name: modelDimText(m), value: m.total })))}
                 height={300}
               />
             )}
@@ -307,14 +308,14 @@ export default function PortalDashboard() {
               <Empty description="暂无调用" image={Empty.PRESENTED_IMAGE_SIMPLE} />
             ) : (
               <Table<Item>
-                rowKey="dim"
+                rowKey={modelDimRowKey}
                 dataSource={models}
                 size="small"
                 pagination={false}
                 tableLayout="fixed"
                 rowClassName={() => 'log-row-clean'}
               >
-                <Table.Column title="提供商/模型" dataIndex="dim" ellipsis />
+                <Table.Column title="提供商/模型" ellipsis={{ showTitle: false }} render={(_, r: Item) => <ModelDimCell item={r} />} />
                 <Table.Column title="请求数" dataIndex="total" width={90} sorter={(a, b) => a.total - b.total} render={(v) => formatNumber(+v)} />
                 <Table.Column title="失败" dataIndex="errors" width={80} render={(v) => formatNumber(+v)} />
                 <Table.Column

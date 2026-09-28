@@ -42,6 +42,11 @@ export interface Overview {
 
 export interface Item {
   dim: string
+  /**
+   * 仅 dim=model 且 provider/model 均为空时非空：请求在选出任何上游模型之前就失败了，
+   * 没有落点模型。后端按路由拆开分组并把路由名回传到这里，界面据此显示可读标签。
+   */
+  unresolved_route?: string
   key_masked?: string
   key_name?: string
   total: number

@@ -3,6 +3,7 @@ import { Card, Col, DatePicker, Empty, Radio, Row, Select, Space, Statistic, Tab
 import dayjs, { Dayjs } from 'dayjs'
 import { api } from '../api'
 import Chart from '../components/Chart'
+import { ModelDimCell, isUnresolvedModel, modelDimRowKey, modelDimText } from '../helpers/modelDim'
 import { formatNumber, formatCost } from '../utils/format'
 import {
   type BucketSize, type FixtureRequest, type Item, type Overview, makeStatsFixture,
@@ -134,7 +135,11 @@ export default function Stats() {
     .filter((item) => item.total > 0)
     .map((item) => ({ name: item.dim === 'success' ? '成功' : item.dim === 'error' ? '错误' : item.dim, value: item.total }))
   const errorDistribution = errorItems.filter((item) => item.total > 0).slice(0, 8).map((item) => ({ name: item.dim, value: item.total }))
-  const filterOptions = (key: 'route' | 'model' | 'provider') => filterItems[key].map((item) => ({ value: item.dim, label: item.dim }))
+  const filterOptions = (key: 'route' | 'model' | 'provider') =>
+    filterItems[key]
+      // 「未选中后端」没有落点模型，dim 恒为 '/'，进模型筛选只会给出一个选了也筛不到的选项
+      .filter((item) => !(key === 'model' && isUnresolvedModel(item)))
+      .map((item) => ({ value: item.dim, label: item.dim }))
   const rankingLabel = dimensions.find((entry) => entry.value === dim)?.label ?? '维度'
 
   return (
@@ -169,15 +174,15 @@ export default function Stats() {
       </Row>
 
       <Row gutter={[16, 16]} style={{ marginBottom: 16 }}>
-        <Col xs={24} lg={14}><Card title={`${rankingLabel} Top 8`}>{items.length ? <Chart option={rankingOption(items)} height={300} /> : <Empty description="暂无排行数据" image={Empty.PRESENTED_IMAGE_SIMPLE} />}</Card></Col>
+        <Col xs={24} lg={14}><Card title={`${rankingLabel} Top 8`}>{items.length ? <Chart option={rankingOption(items, dim === 'model' ? modelDimText : undefined)} height={300} /> : <Empty description="暂无排行数据" image={Empty.PRESENTED_IMAGE_SIMPLE} />}</Card></Col>
         <Col xs={24} lg={10}><Card title="兜底使用趋势">{(ov?.fallback_count ?? 0) > 0 ? <ChartOrEmpty option={fallbackOption(points, bucket)} points={points} /> : <Empty description="当前时间范围未使用兜底" image={Empty.PRESENTED_IMAGE_SIMPLE} />}</Card></Col>
       </Row>
 
       {errorDistribution.length > 0 && <Card title="错误码分布" style={{ marginBottom: 16 }}><Chart option={distributionOption(errorDistribution, ['#c50000', '#ee0000', '#ab570a', '#7928ca'])} height={300} /></Card>}
 
       <Card title="维度明细">
-        <Table<Item> rowKey="dim" dataSource={items} size="small" tableLayout="fixed" scroll={{ x: 1270 }} pagination={{ pageSize: 20 }}>
-          <Table.Column title="维度值" dataIndex="dim" render={(_, item: Item) => dim === 'key' ? <code style={{ fontSize: 12 }}>{item.key_name || item.key_masked || `key#${item.dim}`}</code> : dim === 'virtual_key' ? <code style={{ fontSize: 12 }}>{item.key_name || `vk#${item.dim}`}</code> : item.dim} />
+        <Table<Item> rowKey={modelDimRowKey} dataSource={items} size="small" tableLayout="fixed" scroll={{ x: 1270 }} pagination={{ pageSize: 20 }}>
+          <Table.Column title="维度值" dataIndex="dim" render={(_, item: Item) => dim === 'key' ? <code style={{ fontSize: 12 }}>{item.key_name || item.key_masked || `key#${item.dim}`}</code> : dim === 'virtual_key' ? <code style={{ fontSize: 12 }}>{item.key_name || `vk#${item.dim}`}</code> : dim === 'model' ? <ModelDimCell item={item} /> : item.dim} />
           <Table.Column title="请求" dataIndex="total" sorter={(a: Item, b: Item) => a.total - b.total} render={(value) => formatNumber(Number(value))} />
           <Table.Column title="成功" dataIndex="success" render={(value) => formatNumber(Number(value))} />
           <Table.Column title="错误" dataIndex="errors" render={(value) => formatNumber(Number(value))} />

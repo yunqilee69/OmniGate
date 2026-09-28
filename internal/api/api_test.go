@@ -1044,6 +1044,54 @@ func TestLogsProviderFilterAndModelBreakdown(t *testing.T) {
 	}
 }
 
+// TestModelBreakdownSplitsUnresolvedByRoute 回归：provider/model 均为空的失败行
+// （all_backends_unavailable / interrupted）在选出任何上游模型之前就失败了，没有落点模型。
+// 这类行必须按 route 拆开并回传 unresolved_route，否则多条路由被合并成一行 "/"，
+// 界面上根本看不出是哪个路由出了问题。原始表与日聚合两条取数路径口径必须一致。
+func TestModelBreakdownSplitsUnresolvedByRoute(t *testing.T) {
+	h, st, _ := newTestServerWithStore(t)
+	now := time.Now().Unix()
+	rows := []store.RequestLog{
+		{RequestID: "u1", Route: "deepseek", Status: "error", ErrorCode: "all_backends_unavailable", CreatedAt: now},
+		{RequestID: "u2", Route: "deepseek", Status: "error", ErrorCode: "all_backends_unavailable", CreatedAt: now},
+		{RequestID: "u3", Route: "glm", Status: "error", ErrorCode: "interrupted", CreatedAt: now},
+		{RequestID: "ok1", Route: "glm", Provider: "Zhipu", Model: "glm-5", Status: "success", CreatedAt: now},
+	}
+	for i := range rows {
+		if err := st.DB.Create(&rows[i]).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	assertRows := func(t *testing.T) {
+		t.Helper()
+		got := map[string]float64{}
+		for _, it := range decodeArr(t, do(t, h, "GET", "/api/stats/breakdown?dim=model&"+todayQuery(), nil, "test-token")) {
+			row := it.(map[string]any)
+			route, _ := row["unresolved_route"].(string)
+			got[row["dim"].(string)+"|"+route] = row["total"].(float64)
+		}
+		// 未选中后端按路由拆成两行（deepseek 2 条、glm 1 条），正常模型行不受影响
+		want := map[string]float64{"/|deepseek": 2, "/|glm": 1, "Zhipu/glm-5|": 1}
+		if len(got) != len(want) {
+			t.Fatalf("model breakdown rows = %d, want %d: %v", len(got), len(want), got)
+		}
+		for k, v := range want {
+			if got[k] != v {
+				t.Fatalf("row %q total = %v, want %v (all: %v)", k, got[k], v, got)
+			}
+		}
+	}
+
+	// 日聚合表尚空，rollupHasData 为假：同一 URL 走原始表路径
+	t.Run("raw", assertRows)
+	// 回填日聚合后改走聚合路径，两条路径必须给出同一份分组
+	for i := range rows {
+		store.UpsertDaily(st.DB, &rows[i])
+	}
+	t.Run("rollup", assertRows)
+}
+
 func TestStatsTimeseriesAvgTotal(t *testing.T) {
 	h, st, _ := newTestServerWithStore(t)
 	now := time.Now().Unix()

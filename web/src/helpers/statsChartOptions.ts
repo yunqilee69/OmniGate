@@ -99,14 +99,15 @@ export function distributionOption(data: readonly { name: string; value: number 
   }
 }
 
-export function rankingOption(items: Item[]): EChartsOption {
+// label 可覆盖坐标轴文案：dim=model 时「未选中后端」的行 dim 是 '/'，需要换成可读标签。
+export function rankingOption(items: Item[], label: (item: Item) => string = (item) => item.dim): EChartsOption {
   const rows = [...items].sort((a, b) => b.total - a.total).slice(0, 8).reverse()
   return {
     color: [colors.ink],
     tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
     grid: { left: 112, right: 28, top: 16, bottom: 24, containLabel: true },
     xAxis: { type: 'value', minInterval: 1, axisLabel: axisStyle.axisLabel, splitLine: { lineStyle: { color: colors.hairline } } },
-    yAxis: { type: 'category', data: rows.map((item) => item.dim), axisLabel: { color: colors.body }, axisTick: { show: false } },
+    yAxis: { type: 'category', data: rows.map(label), axisLabel: { color: colors.body }, axisTick: { show: false } },
     series: [{ type: 'bar', data: rows.map((item) => item.total), barMaxWidth: 18, label: { show: true, position: 'right', color: colors.body } }],
   }
 }
