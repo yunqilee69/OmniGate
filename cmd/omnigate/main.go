@@ -27,6 +27,7 @@ import (
 	"github.com/cloudomni/omnigate/internal/notify"
 	"github.com/cloudomni/omnigate/internal/proxy"
 	"github.com/cloudomni/omnigate/internal/store"
+	"github.com/cloudomni/omnigate/internal/update"
 )
 
 // 以下变量由 goreleaser 在构建时通过 -ldflags -X 注入。
@@ -126,6 +127,9 @@ func main() {
 		case "status":
 			statusCommand()
 			return
+		case "update":
+			updateCommand()
+			return
 		case "autostart":
 			autostartMain()
 			return
@@ -152,6 +156,7 @@ func printHelp() {
 	fmt.Println("  start        启动服务（默认后台模式）")
 	fmt.Println("  stop         停止运行中的服务")
 	fmt.Println("  status       查看服务状态")
+	fmt.Println("  update       检查并更新到最新版本")
 	fmt.Println("  autostart    安装/卸载/查看开机自启 (install | uninstall | status)")
 	fmt.Println("  help         显示帮助信息")
 	fmt.Println()
@@ -163,6 +168,9 @@ func printHelp() {
 	fmt.Println("  --port <n>          监听端口 (覆盖 config.yaml server.port)")
 	fmt.Println("  --foreground        前台运行模式")
 	fmt.Println("  --version           显示版本信息")
+	fmt.Println()
+	fmt.Println("update 命令标志:")
+	fmt.Println("  --check             只检查是否有新版本，不下载安装")
 	fmt.Println()
 	fmt.Println("stop/status 命令标志:")
 	fmt.Println("  --db <path>         目标实例的数据库路径 (PID 文件与其同目录)")
@@ -271,6 +279,124 @@ func stopCommand() {
 	os.Exit(1)
 }
 
+// waitForExit 轮询等待指定进程退出，供自更新重启助手使用：旧进程必须先释放端口。
+func waitForExit(pid int, timeout time.Duration) error {
+	if pid <= 0 || pid == os.Getpid() {
+		return nil
+	}
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if !isProcessRunning(pid) {
+			// 进程退出与端口释放之间有窗口，稍等再绑定，避免 bind: address already in use
+			time.Sleep(300 * time.Millisecond)
+			return nil
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	return fmt.Errorf("等待进程 %d 退出超时（%s）", pid, timeout)
+}
+
+// appendLog 直接向日志文件追加一行。重启助手的 stdout/stderr 是关闭的，
+// 它自己的诊断信息只能落到日志文件里，否则"重启失败"会静默无声。
+func appendLog(logPath, msg string) {
+	if logPath == "" || isLogToken(logPath) {
+		return
+	}
+	f, err := os.OpenFile(expandHome(logPath), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	fmt.Fprintf(f, "%s [omnigate] %s\n", time.Now().Format(time.RFC3339), msg)
+}
+
+// restartArgs 复用本次启动的参数拼出自更新后的重启命令（可执行文件路径由 update 包补上）。
+//
+// 日志走流/关闭语义（--log stdout|off）时故意不带 --log：后台子进程的 stdout 是关的，
+// 沿用会让重启后的服务彻底没有日志，改为回落到 config.yaml / 默认日志文件。
+func restartArgs(dbPath, cfgPath, logPath, hostOverride string, portOverride int) []string {
+	args := []string{"start", "--db", dbPath, "--config", cfgPath}
+	if !isLogToken(logPath) {
+		args = append(args, "--log", logPath)
+	}
+	if hostOverride != "" {
+		args = append(args, "--host", hostOverride)
+	}
+	if portOverride != 0 {
+		args = append(args, "--port", strconv.Itoa(portOverride))
+	}
+	return args
+}
+
+// updateCommand 检查并安装最新版本。CLI 不自带重启：前台/手动启动的实例由用户自行
+// 重启，后台守护进程则可以从管理台一键更新（这时才会自动重启）。
+func updateCommand() {
+	fs := flag.NewFlagSet("update", flag.ExitOnError)
+	checkOnly := fs.Bool("check", false, "仅检查是否有新版本，不下载安装")
+	fs.Parse(os.Args[2:])
+
+	exePath, err := os.Executable()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "✗ 无法定位当前可执行文件: %v\n", err)
+		os.Exit(1)
+	}
+	chk := update.New(update.Options{Version: version, Commit: commit, BuildDate: date, ExecPath: exePath})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	if *checkOnly {
+		info := chk.Info(ctx, true)
+		printVersionInfo(info)
+		if info.Latest == "" {
+			fmt.Fprintf(os.Stderr, "✗ 检查更新失败: %s\n", info.Error)
+			os.Exit(1)
+		}
+		if info.UpdateAvailable {
+			fmt.Println("\n  运行 'omnigate update' 升级到最新版本")
+		} else if info.CanApply {
+			// dev / 不可解析的本地版本：比较不出"谁更新"，但有可安装的目标版本
+			fmt.Printf("\n  当前为开发构建（%s），运行 'omnigate update' 安装最新发布版\n", info.Current)
+		} else {
+			fmt.Println("\n✓ 已是最新版本")
+		}
+		return
+	}
+
+	fmt.Printf("当前版本 %s，正在检查更新…\n", version)
+	res, err := chk.Apply(ctx)
+	switch {
+	case errors.Is(err, update.ErrNoUpdate):
+		printVersionInfo(chk.Info(ctx, false)) // 命中缓存，不再触网
+		fmt.Println("\n✓ 已是最新版本")
+		return
+	case err != nil:
+		fmt.Fprintf(os.Stderr, "✗ 更新失败: %v\n", err)
+		os.Exit(1)
+	}
+
+	fmt.Printf("✓ %s\n", res.Message)
+	fmt.Println("  重启服务以生效: omnigate stop && omnigate start")
+}
+
+func printVersionInfo(info update.Info) {
+	fmt.Println("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+	fmt.Printf("  当前版本: %s\n", info.Current)
+	if info.Latest != "" {
+		fmt.Printf("  最新版本: %s\n", info.Latest)
+	}
+	if info.PublishedAt != "" {
+		fmt.Printf("  发布时间: %s\n", info.PublishedAt)
+	}
+	if info.ReleaseURL != "" {
+		fmt.Printf("  发布页:   %s\n", info.ReleaseURL)
+	}
+	if info.Error != "" {
+		fmt.Printf("  检查失败: %s\n", info.Error)
+	}
+	fmt.Println("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+}
+
 func statusCommand() {
 	fs := flag.NewFlagSet("status", flag.ExitOnError)
 	dbPath := fs.String("db", filepath.Join(appHomeDir(), "omnigate.db"),
@@ -319,6 +445,7 @@ func startCommand() {
 		showVersion  bool
 		foreground   bool
 		isChild      bool
+		waitPid      int
 	)
 
 	fs := flag.NewFlagSet("start", flag.ExitOnError)
@@ -338,6 +465,8 @@ func startCommand() {
 		"run in foreground mode with verbose logging (default: false, background mode)")
 	fs.BoolVar(&isChild, "child", false,
 		"internal flag: marks this process as background child (do not use manually)")
+	fs.IntVar(&waitPid, "wait-pid", 0,
+		"internal flag: wait for this PID to exit before starting (used by self-update restart)")
 
 	// 跳过 "start" 子命令解析标志
 	args := os.Args[1:]
@@ -377,6 +506,18 @@ func startCommand() {
 	listen := resolveListen(boot, hostOverride, portOverride)
 	if !dbExplicit && boot.Database.Path != "" {
 		dbPath = expandHome(boot.Database.Path)
+	}
+
+	// 自更新重启助手：先等旧进程退出，再走正常启动流程（它已释放端口，PID 文件可能还在，
+	// 但里面的 PID 已不在运行，下面的"已在运行"检查会放行）。--child 是助手随后派生出的
+	// 真正守护进程，它会原样继承本参数，那时旧进程早已退出，无需也不该再等一遍。
+	if waitPid > 0 && !isChild {
+		if err := waitForExit(waitPid, 60*time.Second); err != nil {
+			appendLog(logPath, "restart helper: "+err.Error())
+			fmt.Fprintf(os.Stderr, "✗ %v\n", err)
+			os.Exit(1)
+		}
+		appendLog(logPath, fmt.Sprintf("restart helper: 旧进程 %d 已退出，重新启动服务", waitPid))
 	}
 
 	// 检查是否已有实例运行
@@ -502,16 +643,35 @@ func startCommand() {
 		Username: boot.Admin.Username,
 		Password: boot.Admin.Password,
 	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	// 自更新：后台守护进程可直接替换二进制并拉起重启助手；前台/手动启动的实例
+	// 由用户自己重启（stop 只关掉本进程，没人会把它拉起来）。
+	exePath := ""
+	if p, err := os.Executable(); err == nil {
+		exePath = p
+	} else {
+		slog.Warn("resolve executable path failed, self-update restart disabled", "err", err)
+	}
+	upd := update.New(update.Options{
+		Version:    version,
+		Commit:     commit,
+		BuildDate:  date,
+		ExecPath:   exePath,
+		Background: isChild && !foreground,
+		StartArgs:  restartArgs(dbPath, cfgPath, logPath, hostOverride, portOverride),
+		Shutdown:   stop,
+	})
+
 	plane := proxy.New(st, rt)
-	srv := api.New(st, rt, auth, plane, plane)
+	srv := api.New(st, rt, auth, plane, plane, api.WithUpdater(upd))
 	httpSrv := &http.Server{
 		Addr:              listen,
 		Handler:           srv.Router(),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	// 等待 HTTP 服务器启动
 	serverReady := make(chan struct{})

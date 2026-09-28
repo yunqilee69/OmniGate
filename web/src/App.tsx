@@ -28,6 +28,7 @@ import LogDetail from './pages/LogDetail'
 import Settings from './pages/Settings'
 import Login from './pages/Login'
 import NotificationBell from './components/NotificationBell'
+import UpdateChecker from './components/UpdateChecker'
 
 // title 供侧边栏折叠态作 tooltip：折叠时菜单只留图标，label 是 <Link> 不能被 antd 直接当提示文案用
 const items = [
@@ -147,6 +148,7 @@ export default function App() {
             zIndex: 100,
           }}
         >
+          <UpdateChecker />
           <NotificationBell />
           {authMode === 'password' && (
             <LogoutOutlined

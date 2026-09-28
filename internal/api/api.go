@@ -14,6 +14,7 @@ import (
 
 	"github.com/cloudomni/omnigate/internal/config"
 	"github.com/cloudomni/omnigate/internal/store"
+	"github.com/cloudomni/omnigate/internal/update"
 	"github.com/cloudomni/omnigate/internal/webui"
 )
 
@@ -27,6 +28,7 @@ type Server struct {
 	typed     TypedPlane
 	vkHandler *VirtualKeyHandler
 	vkLimiter *vkRateLimiter
+	upd       *update.Checker
 }
 
 // ChatPlane chat 端点族（/v1/chat/completions、/v1/messages、/v1/responses）+ MCP 的代理处理器集合。
@@ -49,12 +51,24 @@ type TypedPlane interface {
 	DownloadVideo(w http.ResponseWriter, r *http.Request)
 }
 
+// Option 注入可选依赖。用可选参数而非必填参数，是为了不让既有调用点（测试辅助函数等）
+// 为了新增能力全部改签名。
+type Option func(*Server)
+
+// WithUpdater 注入版本更新检查器。不注入时 /api/version 只返回本机版本、更新接口返回 503
+// （测试与只关心代理面的场景无需构造网络依赖）。
+func WithUpdater(u *update.Checker) Option { return func(s *Server) { s.upd = u } }
+
 // New 构造管理面服务。auth 为启动层静态鉴权配置（详见 AdminAuth）；
 // chat 为 chat 端点族处理器，typed 为 embeddings/rerank/images/audio/video 处理器（均可为 nil，测试场景）。
-func New(st *store.Store, rt *config.RuntimeManager, auth AdminAuth, chat ChatPlane, typed TypedPlane) *Server {
-	return &Server{store: st, rt: rt, auth: auth, sessions: newSessionStore(), chat: chat, typed: typed,
+func New(st *store.Store, rt *config.RuntimeManager, auth AdminAuth, chat ChatPlane, typed TypedPlane, opts ...Option) *Server {
+	s := &Server{store: st, rt: rt, auth: auth, sessions: newSessionStore(), chat: chat, typed: typed,
 		vkHandler: NewVirtualKeyHandler(st, func() int { return rt.Snapshot().QuotaWarnPct }),
 		vkLimiter: newVKRateLimiter()}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
 }
 
 // Router 组装全部 HTTP 路由。
@@ -70,6 +84,8 @@ func (s *Server) Router() http.Handler {
 	r.Route("/api", func(ar chi.Router) {
 		ar.Use(s.authMW)
 		ar.Get("/health", s.getHealth)
+		ar.Get("/version", s.getVersion)
+		ar.Post("/update/apply", s.postUpdateApply)
 		ar.Get("/settings", s.getSettings)
 		ar.Put("/settings", s.putSettings)
 		ar.Get("/settings/autostart", s.getAutostart)

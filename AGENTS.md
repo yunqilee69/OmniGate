@@ -40,7 +40,8 @@
 | **Store** | `internal/store/` | GORM 模型、迁移、SQLite 访问（纯 Go `modernc.org/sqlite`，无 CGO）|
 | **Config** | `internal/config/` | 两层配置：启动层（YAML）+ 运行层（SQLite，`atomic.Pointer` 热更新）|
 | **Notify** | `internal/notify/` | 软配额告警 + 站内通知中心：Webhook/IM 报文适配（飞书/钉钉/企业微信/Slack）、周期扫描（配额档位 + 模型健康）、站内通知渲染 |
-| **API** | `internal/api/` | 管理 REST（实体 CRUD、统计聚合、健康检查）、鉴权中间件 |
+| **Update** | `internal/update/` | 版本自检与自更新：查询 GitHub 最新 Release（API + 302 双通道）、semver 比较、下载归档校验 sha256 后原地替换可执行文件（npm 安装则走 npm 全局升级）、后台模式重启助手 |
+| **API** | `internal/api/` | 管理 REST（实体 CRUD、统计聚合、健康检查、版本与更新）、鉴权中间件 |
 
 ### 数据流
 
@@ -74,7 +75,7 @@ internal/
 web/                   # React 18 + Ant Design 5 + ECharts 前端
   ├── src/
   │   ├── pages/       # Dashboard、Stats、Routes、Models、Keys、Logs、Settings
-  │   ├── components/  # StatusTag、Chart、ModelTestModal、NotifyChannelsPanel、NotificationBell
+  │   ├── components/  # StatusTag、Chart、ModelTestModal、NotifyChannelsPanel、NotificationBell、UpdateChecker
   │   └── utils/       # format.ts（数字、费用、计数）
   └── vite.config.ts   # 构建到 internal/webui/dist/，代理 /api、/v1 到 :27777
 docs/
@@ -164,6 +165,10 @@ go vet ./...
 ./omnigate start
 ./omnigate status
 ./omnigate stop
+
+# 检查并更新到最新版本（--check 只看不装；更新后需重启服务）
+./omnigate update
+./omnigate update --check
 
 # 自定义 config/db/log 路径
 ./omnigate start --config ./my-config.yaml --db ./data/test.db --log stdout
@@ -264,6 +269,10 @@ go vet ./...
 - `internal/store/notification.go` – 站内通知读写（列表/已读/未读/剪枝）
 - `internal/store/model_health.go` – 模型健康派生判定（`ModelHealth`，与 `/api/health` 共用）
 - `internal/api/notifications.go` – 通知中心 REST（只读 + 标记/删除，无创建入口）
+- `internal/update/update.go` – 最新版本查询（GitHub API → 302 双通道）+ 结果缓存 + 安装方式判定
+- `internal/update/apply.go` – 一键更新：下载归档 → 校验 sha256 → `rename` 原子替换（旧版留 `.bak`）、npm 全局升级、重启助手
+- `internal/api/update.go` – `GET /api/version`、`POST /api/update/apply`
+- `web/src/components/UpdateChecker.tsx` – 顶栏版本区（当前版本 + 新版本红点）+ 版本弹窗
 
 ### 构建与发布
 
@@ -456,6 +465,18 @@ go test -race ./...
 
 配额类事件受 `quota.alert_enabled` 管（关掉后站内与外发一起停）；模型类受 `notify.model_health_enabled` 管。通知表按 `store.NotificationKeepRows`（500 条）在每小时清理循环里剪枝，不单独开保留期配置。
 
+### 版本自检与自更新
+
+顶栏版本区显示当前版本，发现新版本打红点；弹窗里可看更新说明、一键更新或跳 GitHub 发布页。CLI 侧对应 `omnigate update [--check]`。
+
+三条容易踩的设计约束：
+
+- **一键更新是"替换运行中的可执行文件"，安全性靠 fail-closed 校验**。顺序固定为：下载归档 → 校 sha256 → 解压 → 写同目录临时文件 → 旧版改名 `.bak` → `rename` 上位（同文件系统内原子，运行中的进程仍持有旧 inode）。校验条目缺失或哈希不符一律拒绝写入，绝不"先装上再说"。Windows 直接不提供（运行中的 exe 不可替换），`update.Info.ApplyHint` 给替代命令。
+- **自动重启只能由后台守护进程做**。做法是拉一个 `start --wait-pid <旧PID>` 的助手进程，等旧进程释放端口后再起服务；`--child` 派生出的真正守护进程会继承该参数，所以那个等待必须用 `!isChild` 关掉，否则会白等一轮。前台模式（`--foreground`，含 `start.sh` 开发实例）不做自动重启——没人会把它拉起来，只提示用户自己重启。
+- **本地构建的 `dev` 版本不可比，因此不亮红点**。semver 解析失败的当前版本一律 `UpdateAvailable=false`，否则开发期会被常驻红点骚扰；但 `CanApply` 仍为 true，保留"手动装最新发布版"的能力。同号预发布（`v1.1.0-rc.1` vs `1.1.0-rc.1`）也不视为升级目标。
+
+查询结果在服务端缓存（成功 1 小时、失败 5 分钟），因为未认证的 GitHub API 只有 60 次/小时；GitHub API 与 `github.com/releases/latest` 的 302 是两条独立通道，API 被限流时靠后者拿 tag（拿不到说明）。默认会自动查询，受 `update.auto_check` 约束（本工具唯一默认开启的出站"打卡"请求）；管理台的「重新检查」按钮用 `?force=1`，不受该开关限制。归档下载沿用 npm postinstall 的双源策略（GitHub ↔ `cdn.yunke.icu` R2，`OMNIGATE_USE_CDN=1` / `OMNIGATE_GH_PROXY` 可控），checksums 始终以官方源为准。
+
 ---
 
 ## 快速参考
@@ -500,6 +521,13 @@ go fmt ./...
 - `ADMIN_PASSWORD` – 管理登录密码
 - `DATABASE_PATH` – SQLite 文件路径
 - `LOG_PATH` – 日志输出路径（或 `stdout`、`stderr`、`off`）
+
+更新检查相关的环境变量（与 npm postinstall 同名同义，便于内网自建镜像）：
+- `OMNIGATE_UPDATE_API_BASE` – GitHub API 基址（默认 `https://api.github.com`）
+- `OMNIGATE_UPDATE_GITHUB_BASE` – GitHub 网页基址（默认 `https://github.com`）
+- `OMNIGATE_UPDATE_CDN_BASE` – R2 镜像基址（默认 `https://cdn.yunke.icu/omnigate`）
+- `OMNIGATE_USE_CDN` – `1` 时归档优先走 CDN（中国大陆推荐）
+- `OMNIGATE_GH_PROXY` – GitHub 加速前缀（只作用于归档地址，格式 `https://镜像前缀`）
 
 ### 实用技巧
 

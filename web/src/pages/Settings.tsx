@@ -42,6 +42,7 @@ type Section =
   | 'quota'
   | 'notification'
   | 'autostart'
+  | 'update'
   | 'danger'
 
 const sectionLabels: Record<Section, string> = {
@@ -54,6 +55,7 @@ const sectionLabels: Record<Section, string> = {
   quota: '配额告警',
   notification: '通知中心',
   autostart: '开机自启',
+  update: '版本更新',
   danger: '危险操作',
 }
 
@@ -198,7 +200,7 @@ export default function Settings() {
           }}>
             <div className="eyebrow">配置分组</div>
           </div>
-          {(['breaker', 'retry', 'stream', 'capture', 'affinity', 'audio', 'quota', 'notification', 'autostart'] as Section[]).map(sec => (
+          {(['breaker', 'retry', 'stream', 'capture', 'affinity', 'audio', 'quota', 'notification', 'autostart', 'update'] as Section[]).map(sec => (
             <div
               key={sec}
               onClick={() => setActiveSection(sec)}
@@ -445,6 +447,24 @@ export default function Settings() {
                   checkedChildren="已开启" unCheckedChildren="已关闭"
                   onChange={toggleAutostart} />
               </div>
+            )}
+
+            {/* 版本更新：唯一的出站"打卡"请求，给个总开关 */}
+            {activeSection === 'update' && (
+              <>
+                <Form.Item
+                  label={<span>进入管理台时自动检查更新<HelpIcon tip="开启后页面加载会查询一次 GitHub 最新版本（服务端缓存 1 小时，不会反复请求）。关闭后不再自动查询，顶栏的「重新检查」按钮仍可手动触发" /></span>}
+                  name="update.auto_check"
+                  valuePropName="checked"
+                >
+                  <Switch />
+                </Form.Item>
+                <div style={{ color: '#8f8f8f', fontSize: 13, lineHeight: '20px' }}>
+                  顶栏版本区显示当前版本，发现新版本时打红点；点开可看更新说明、一键更新，或跳到
+                  GitHub 发布页。一键更新会校验 sha256 后替换程序文件（npm 安装则走 npm 全局升级），
+                  后台运行的实例更新完会自动重启。
+                </div>
+              </>
             )}
 
 

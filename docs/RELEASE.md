@@ -55,6 +55,22 @@
 
 **当前版本线:** `v0.7.2` (v1.0 设计已定稿,但生产实战前先以 0.x 迭代)
 
+### 3.1 应用内更新对发布产物的依赖
+
+管理台顶栏的版本区(以及 `omnigate update`)会自己查询最新版本、下载归档并原地替换可执行文件
+(`internal/update`)。它按**约定**拼 URL,不读 Release 的 assets 列表,因此下面这些名字一旦改动,
+更新功能会静默失效(表现为"校验和文件里没有该文件条目,已拒绝更新"):
+
+| 依赖 | 约定值 | 出处 |
+|---|---|---|
+| 归档名 | `omnigate-<ver>-<os>-<arch>.tar.gz`(ver 不带 `v`) | `.goreleaser.yaml` `archives.name_template` + `project_name: omnigate` |
+| 校验和名 | `omnigate_<ver>_checksums.txt`,行内格式 `<sha256>  <文件名>` | `.goreleaser.yaml` `checksum.name_template` |
+| 归档内可执行文件 | 根目录下的 `omnigate`(`windows` 为 `omnigate.exe`),不嵌套子目录 | `archives.wrap_in_directory: false` |
+| npm 包版本 | 与 GitHub tag 一致(postinstall 按版本号拼下载地址) | `npm/scripts/postinstall.js` |
+
+版本比较用 semver:本地构建的 `dev` 不具备可比性,因此**不会**显示"有新版本"红点(避免开发期常驻),
+但仍可通过 `omnigate update` 手动安装最新发布版。`v1.1.0-rc.1` 这类预发布同号时不视为升级目标。
+
 ---
 
 ## 4. 发布流程

@@ -43,6 +43,9 @@ type Runtime struct {
 
 	// 站内通知中心
 	NotifyModelHealthEnabled bool // 模型健康（全部密钥被禁用/恢复）是否记入通知中心
+
+	// 版本更新自检
+	UpdateAutoCheck bool // 管理台进入页面时是否自动查询最新版本（关闭后只有「检查更新」按钮会查）
 }
 
 type settingSpec struct {
@@ -204,6 +207,9 @@ var settingSpecs = []settingSpec{
 	{key: "quota.repeat_interval_h", def: `0`, validate: intRange(0, 720)},
 	// 站内通知中心：模型健康事件的开关。站内通知只写本地库，不外发，故默认开。
 	{key: "notify.model_health_enabled", def: `true`, validate: boolVal},
+	// 版本更新自检：管理台进入页面时查询 GitHub 最新版本。这是本工具唯一默认开启的
+	// 出站"打卡"请求，故给一个总开关；关掉后仅「检查更新」按钮（用户显式点击）会查询。
+	{key: "update.auto_check", def: `true`, validate: boolVal},
 }
 
 // RuntimeManager 管理运行层配置：DB 为事实来源，内存快照 atomic 替换（保存即热生效）。
@@ -373,6 +379,7 @@ func (m *RuntimeManager) rebuild() error {
 	}
 	rt.QuotaRepeatIntervalH = getInt("quota.repeat_interval_h")
 	rt.NotifyModelHealthEnabled = getBool("notify.model_health_enabled")
+	rt.UpdateAutoCheck = getBool("update.auto_check")
 
 	m.snap.Store(rt)
 	return nil
