@@ -148,12 +148,15 @@ func (c *Checker) CheckOnce(ctx context.Context) error {
 	return nil
 }
 
-// CheckModelHealth 派生每个模型的健康态，只在「全部密钥被禁用」及其恢复这两个跃迁上
-// 记站内通知。
+// CheckModelHealth 派生每个模型的健康态，只在「全部密钥被禁用」及其真正恢复（active）
+// 这两个跃迁上记站内通知。
 //
 // cooldown（30s→1m→3m 自愈阶梯）与 no_key（未绑定、或全部冷却中）刻意不发：前者会自愈，
 // 后者与「全禁用」混在一起会刷屏。跃迁判定用 model.notified_status，与通知表无关——
 // 用户删掉通知不会让它复活。
+//
+// 恢复只在 status=="active" 时宣告：从 disabled 走到 no_key/cooldown 只是换了一种不可用，
+// 若一并算作恢复，会发出「模型已恢复……0 个密钥可用」这种自相矛盾的通知。
 func (c *Checker) CheckModelHealth() error {
 	if !c.rt.Snapshot().NotifyModelHealthEnabled {
 		return nil
@@ -170,7 +173,7 @@ func (c *Checker) CheckModelHealth() error {
 		switch {
 		case status == "disabled" && m.NotifiedStatus != "disabled":
 			c.announceModel(snap, m, status, stats, lastError, "disabled", now)
-		case status != "disabled" && m.NotifiedStatus == "disabled":
+		case status == "active" && m.NotifiedStatus == "disabled":
 			c.announceModel(snap, m, status, stats, lastError, "", now)
 		}
 	}

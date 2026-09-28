@@ -7,6 +7,9 @@ import (
 )
 
 func (s *Server) autostartCommand() (autostart.Command, error) {
+	if s.autostartCmd != nil {
+		return s.autostartCmd()
+	}
 	return autostart.CurrentCommand(s.store.Path)
 }
 

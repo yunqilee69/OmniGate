@@ -125,6 +125,48 @@ func TestCheckModelHealthIgnoresTransientStates(t *testing.T) {
 	}
 }
 
+// TestCheckModelHealthRecoveryRequiresActive 从 disabled 转到 cooldown/no_key 只是换了一种
+// 不可用，不能宣告「已恢复」——否则会发出「模型已恢复……0 个密钥可用」这种自相矛盾的通知。
+func TestCheckModelHealthRecoveryRequiresActive(t *testing.T) {
+	h := newHarness(t)
+	m, keys := h.seedModel("m", "k1", "k2")
+	h.banKey(m.ID, keys[0].ID, "perm_banned", 0, 3, "401")
+	h.banKey(m.ID, keys[1].ID, "perm_banned", 0, 3, "401")
+	h.checkHealth()
+	if rows := h.ofType(store.NotifyTypeModelDisabled); len(rows) != 1 {
+		t.Fatalf("全禁用应报 1 条，实际 %d", len(rows))
+	}
+	if got := h.modelNotifiedStatus(m.ID); got != "disabled" {
+		t.Fatalf("notified_status = %q, want disabled", got)
+	}
+
+	// 换成「全部冷却中」：模型仍不可用，不该宣告恢复。
+	// 注意 LoadModelHealth 用的是真实时钟（非 harness 注入时间），冷却截止必须取未来的真实时间。
+	future := time.Now().Unix() + 3600
+	h.unbanKey(m.ID, keys[0].ID)
+	h.unbanKey(m.ID, keys[1].ID)
+	h.banKey(m.ID, keys[0].ID, "temp_banned", future, 1, "timeout")
+	h.banKey(m.ID, keys[1].ID, "temp_banned", future, 1, "timeout")
+	h.checkHealth()
+	if rows := h.ofType(store.NotifyTypeModelRecovered); len(rows) != 0 {
+		t.Fatalf("cooldown 不是恢复，不该通知，实际 %d 条: %+v", len(rows), rows[0])
+	}
+	if got := h.modelNotifiedStatus(m.ID); got != "disabled" {
+		t.Fatalf("去重态应保持 disabled 以便真正恢复时再报，got %q", got)
+	}
+
+	// 真正恢复（有可用密钥）才宣告，并清空去重态。
+	h.unbanKey(m.ID, keys[0].ID)
+	h.unbanKey(m.ID, keys[1].ID)
+	h.checkHealth()
+	if rows := h.ofType(store.NotifyTypeModelRecovered); len(rows) != 1 {
+		t.Fatalf("active 应报 1 条恢复，实际 %d", len(rows))
+	}
+	if got := h.modelNotifiedStatus(m.ID); got != "" {
+		t.Fatalf("恢复后应清空去重态，got %q", got)
+	}
+}
+
 // TestCheckModelHealthSwitchOff 关掉开关后不再产生模型类通知，且不写去重态
 // （重新打开时会补记当前异常，而不是静默漏掉）。
 func TestCheckModelHealthSwitchOff(t *testing.T) {

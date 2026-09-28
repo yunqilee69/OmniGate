@@ -53,6 +53,10 @@ func launchdPlistContent(c Command) string {
     <key>RunAtLoad</key><true/>
     <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
     <key>ProcessType</key><string>Background</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>` + SupervisedEnv + `</key><string>launchd</string>
+    </dict>
 </dict>
 </plist>
 `)

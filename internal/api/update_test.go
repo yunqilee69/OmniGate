@@ -46,10 +46,11 @@ func newFakeGitHub(t *testing.T, f *fakeGitHub) *httptest.Server {
 	})
 	if f.archive != nil {
 		sum := sha256.Sum256(f.archive)
-		mux.HandleFunc("/yunqilee69/OmniGate/releases/download/"+ver+"/"+asset, func(w http.ResponseWriter, _ *http.Request) {
+		// 发布路径段用带 v 的 tag 原文（与真实 GitHub 一致）；归档文件名才是去 v 的版本号。
+		mux.HandleFunc("/yunqilee69/OmniGate/releases/download/"+f.tag+"/"+asset, func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = w.Write(f.archive)
 		})
-		mux.HandleFunc("/yunqilee69/OmniGate/releases/download/"+ver+"/omnigate_"+ver+"_checksums.txt", func(w http.ResponseWriter, _ *http.Request) {
+		mux.HandleFunc("/yunqilee69/OmniGate/releases/download/"+f.tag+"/omnigate_"+ver+"_checksums.txt", func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = w.Write([]byte(hex.EncodeToString(sum[:]) + "  " + asset + "\n"))
 		})
 	}
@@ -147,6 +148,10 @@ func TestGetVersionAutoCheckDisabled(t *testing.T) {
 	}
 	if info.Latest != "" {
 		t.Errorf("Latest = %q, want empty when auto check is off", info.Latest)
+	}
+	if info.CanApply {
+		// 目标版本未知时不能声称可一键更新，否则管理台会显示一个点了必然失败的按钮。
+		t.Errorf("CanApply = true without a known target version: %+v", info)
 	}
 	if gh.hits != 0 {
 		t.Errorf("github hits = %d, want 0 — auto check must stay silent", gh.hits)

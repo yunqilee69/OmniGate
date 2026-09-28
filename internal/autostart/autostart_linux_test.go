@@ -35,6 +35,8 @@ func TestSystemdUnitContent(t *testing.T) {
 		"WantedBy=default.target",
 		"Type=simple",
 		`ExecStart=/usr/local/bin/omnigate start --foreground --db "/tmp/my dir/x.db"`,
+		// 托管标记：更新后非零退出才能让 Restart 拉起新二进制，撞 PID 时按 0 退出免于重启风暴。
+		"Environment=OMNIGATE_SUPERVISED=systemd",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("unit missing %q\n%s", want, got)

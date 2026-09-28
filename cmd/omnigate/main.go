@@ -310,8 +310,7 @@ func appendLog(logPath, msg string) {
 	fmt.Fprintf(f, "%s [omnigate] %s\n", time.Now().Format(time.RFC3339), msg)
 }
 
-// restartArgs 复用本次启动的参数拼出自更新后的重启命令（可执行文件路径由 update 包补上）。
-//
+// restartArgs 复刻本次启动的参数，供自更新重启助手复用（可执行文件路径由 update 包补上）。
 // 日志走流/关闭语义（--log stdout|off）时故意不带 --log：后台子进程的 stdout 是关的，
 // 沿用会让重启后的服务彻底没有日志，改为回落到 config.yaml / 默认日志文件。
 func restartArgs(dbPath, cfgPath, logPath, hostOverride string, portOverride int) []string {
@@ -326,6 +325,26 @@ func restartArgs(dbPath, cfgPath, logPath, hostOverride string, portOverride int
 		args = append(args, "--port", strconv.Itoa(portOverride))
 	}
 	return args
+}
+
+// exitCodeRestart 是自启托管进程「请管理器重启我」的退出码。非零即可触发
+// systemd 的 Restart=on-failure 与 launchd 的 KeepAlive(SuccessfulExit=false)。
+const exitCodeRestart = 3
+
+// restartUnderSupervisor 让开机自启管理器用新二进制重启本服务。原地替换已完成，
+// 只需结束自己：os.Exit 不跑 defer，先手动清掉 PID 文件，避免残留误导下一轮启动检查。
+func restartUnderSupervisor(dbPath string) {
+	_ = removePidFile(dbPath)
+	os.Exit(exitCodeRestart)
+}
+
+// autostartLogPath 决定日志路径是否写进自启注册：流/关闭语义（stdout/stderr/off）不能当
+// 文件路径用，返回空串表示不嵌入 --log。
+func autostartLogPath(logPath string) string {
+	if isLogToken(logPath) {
+		return ""
+	}
+	return logPath
 }
 
 // updateCommand 检查并安装最新版本。CLI 不自带重启：前台/手动启动的实例由用户自行
@@ -475,6 +494,10 @@ func startCommand() {
 	}
 	fs.Parse(args)
 
+	// 由开机自启管理器（systemd/launchd）拉起时，其单元会注入本环境变量（见 internal/autostart）。
+	// 托管的 --foreground 进程语义与手动前台不同：更新后可以非零退出让管理器重启。
+	supervised := os.Getenv(autostart.SupervisedEnv) != ""
+
 	// 检测 --db / --log 是否显式指定（决定 config.yaml / 环境变量能否回退覆盖）
 	dbExplicit := false
 	logExplicit := false
@@ -523,6 +546,14 @@ func startCommand() {
 	// 检查是否已有实例运行
 	if !isChild {
 		if pid, err := readPidFile(dbPath); err == nil && isProcessRunning(pid) {
+			// 自启管理器（systemd/launchd）托管的进程撞上已有实例时，这是「无事可做」而非
+			// 失败：退出码必须为 0，否则 Restart=on-failure / KeepAlive 会每几秒重拉一次，
+			// 与在服务运行中点「开启自启」形成重启风暴。手动启动仍按错误退出（脚本据此判断）。
+			if supervised {
+				fmt.Printf("已有实例在运行 (PID: %d)，本次由开机自启管理器拉起的进程直接退出\n", pid)
+				fmt.Println("  开机自启已注册，当前实例继续服务；下次登录/重启由管理器接管")
+				os.Exit(0)
+			}
 			fmt.Printf("✗ 服务已在运行 (PID: %d)\n", pid)
 			fmt.Printf("  监听地址: %s\n", listen)
 			fmt.Printf("  管理台: %s\n", manageURL(listen))
@@ -663,10 +694,22 @@ func startCommand() {
 		Background: isChild && !foreground,
 		StartArgs:  restartArgs(dbPath, cfgPath, logPath, hostOverride, portOverride),
 		Shutdown:   stop,
+		// 自启管理器托管的前台进程：更新后可非零退出交给管理器重启（见 restartUnderSupervisor）。
+		Supervised: supervised && foreground,
+		Restart:    func() { restartUnderSupervisor(dbPath) },
 	})
 
 	plane := proxy.New(st, rt)
-	srv := api.New(st, rt, auth, plane, plane, api.WithUpdater(upd))
+	srv := api.New(st, rt, auth, plane, plane, api.WithUpdater(upd),
+		api.WithAutostartCommand(func() (autostart.Command, error) {
+			return autostart.NewCommand(autostart.Params{
+				DBPath:  dbPath,
+				CfgPath: cfgPath,
+				LogPath: autostartLogPath(logPath),
+				Host:    hostOverride,
+				Port:    portOverride,
+			})
+		}))
 	httpSrv := &http.Server{
 		Addr:              listen,
 		Handler:           srv.Router(),

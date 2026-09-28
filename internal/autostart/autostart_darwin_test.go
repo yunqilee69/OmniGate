@@ -23,6 +23,10 @@ func TestLaunchdPlistContent(t *testing.T) {
 	if !strings.Contains(raw, "<string>com.cloudomni.omnigate</string>") {
 		t.Fatalf("missing Label:\n%s", raw)
 	}
+	// 托管标记：更新后非零退出才能让 KeepAlive 拉起新二进制。
+	if !strings.Contains(raw, "<key>OMNIGATE_SUPERVISED</key><string>launchd</string>") {
+		t.Fatalf("missing supervised env:\n%s", raw)
+	}
 
 	var doc struct {
 		XMLName xml.Name `xml:"plist"`

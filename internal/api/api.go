@@ -12,6 +12,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/cloudomni/omnigate/internal/autostart"
 	"github.com/cloudomni/omnigate/internal/config"
 	"github.com/cloudomni/omnigate/internal/store"
 	"github.com/cloudomni/omnigate/internal/update"
@@ -20,15 +21,16 @@ import (
 
 // Server 管理面 HTTP 服务。
 type Server struct {
-	store     *store.Store
-	rt        *config.RuntimeManager
-	auth      AdminAuth
-	sessions  *sessionStore
-	chat      ChatPlane
-	typed     TypedPlane
-	vkHandler *VirtualKeyHandler
-	vkLimiter *vkRateLimiter
-	upd       *update.Checker
+	store        *store.Store
+	rt           *config.RuntimeManager
+	auth         AdminAuth
+	sessions     *sessionStore
+	chat         ChatPlane
+	typed        TypedPlane
+	vkHandler    *VirtualKeyHandler
+	vkLimiter    *vkRateLimiter
+	upd          *update.Checker
+	autostartCmd func() (autostart.Command, error)
 }
 
 // ChatPlane chat 端点族（/v1/chat/completions、/v1/messages、/v1/responses）+ MCP 的代理处理器集合。
@@ -58,6 +60,13 @@ type Option func(*Server)
 // WithUpdater 注入版本更新检查器。不注入时 /api/version 只返回本机版本、更新接口返回 503
 // （测试与只关心代理面的场景无需构造网络依赖）。
 func WithUpdater(u *update.Checker) Option { return func(s *Server) { s.upd = u } }
+
+// WithAutostartCommand 注入自启命令构造器。main 注入时会带上本实例真实生效的
+// --db/--config/--log（API 通道与 CLI 通道据此产出一致的 ExecStart）；不注入时退化为
+// 只带数据库路径的默认构造，供测试使用。
+func WithAutostartCommand(fn func() (autostart.Command, error)) Option {
+	return func(s *Server) { s.autostartCmd = fn }
+}
 
 // New 构造管理面服务。auth 为启动层静态鉴权配置（详见 AdminAuth）；
 // chat 为 chat 端点族处理器，typed 为 embeddings/rerank/images/audio/video 处理器（均可为 nil，测试场景）。

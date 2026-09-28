@@ -44,6 +44,8 @@ func runAutostart(sub string) {
 	var (
 		dbPath       string
 		cfgPath      string
+		logPath      string
+		hostOverride string
 		portOverride int
 	)
 	fs := flag.NewFlagSet("autostart", flag.ExitOnError)
@@ -51,45 +53,36 @@ func runAutostart(sub string) {
 		"SQLite database file path (selects which instance)")
 	fs.StringVar(&cfgPath, "config", filepath.Join(appHome, "config.yaml"),
 		"bootstrap config file path")
-	fs.String("log", filepath.Join(appHome, "omnigate.log"),
-		"log output path embedded into autostart command when explicit")
-	fs.String("host", "",
-		"override server.host embedded into autostart command when explicit")
+	fs.StringVar(&logPath, "log", filepath.Join(appHome, "omnigate.log"),
+		"log output path embedded into autostart command")
+	fs.StringVar(&hostOverride, "host", "",
+		"override server.host embedded into autostart command")
 	fs.IntVar(&portOverride, "port", 0,
-		"override server.port embedded into autostart command when explicit")
+		"override server.port embedded into autostart command")
 	_ = fs.Parse(os.Args[3:])
 
-	var extra []string
-	fs.Visit(func(f *flag.Flag) {
-		switch f.Name {
-		case "db":
-			extra = append(extra, "--db", f.Value.String())
-		case "config":
-			extra = append(extra, "--config", f.Value.String())
-		case "log":
-			extra = append(extra, "--log", f.Value.String())
-		case "host":
-			extra = append(extra, "--host", f.Value.String())
-		case "port":
-			extra = append(extra, "--port", f.Value.String())
-		}
-	})
+	explicit := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
 
-	boot, err := config.LoadBootstrap(expandHome(cfgPath))
+	cfgPath = expandHome(cfgPath)
+	boot, err := config.LoadBootstrap(cfgPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "✗ 加载配置失败: %v\n", err)
 		os.Exit(1)
 	}
-	dbExplicit := false
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "db" {
-			dbExplicit = true
-		}
-	})
-	if !dbExplicit && boot.Database.Path != "" {
+	if !explicit["db"] && boot.Database.Path != "" {
 		dbPath = expandHome(boot.Database.Path)
 	} else {
 		dbPath = expandHome(dbPath)
+	}
+	if !explicit["log"] && boot.Log.Path != "" {
+		logPath = expandHome(boot.Log.Path)
+	} else {
+		logPath = expandHome(logPath)
+	}
+	// 流/关闭语义（stdout/stderr/off）不能作为文件路径写进注册。
+	if isLogToken(logPath) {
+		logPath = ""
 	}
 
 	if portOverride != 0 && (portOverride < 1 || portOverride > 65535) {
@@ -97,12 +90,19 @@ func runAutostart(sub string) {
 		os.Exit(1)
 	}
 
-	cmd, err := autostart.CurrentCommand(dbPath)
+	// 与 API 通道共用同一构造：ExecStart 里始终带上本实例的 db/config/log 绝对路径，
+	// 避免自启进程在不同工作目录下打开另一个数据库、跑成另一个实例。
+	cmd, err := autostart.NewCommand(autostart.Params{
+		DBPath:  dbPath,
+		CfgPath: cfgPath,
+		LogPath: logPath,
+		Host:    hostOverride,
+		Port:    portOverride,
+	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "✗ %v\n", err)
 		os.Exit(1)
 	}
-	cmd.Argv = autostart.BuildArgv(cmd.Argv[0], runtime.GOOS != "windows", extra)
 
 	switch sub {
 	case "install":

@@ -8,10 +8,16 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 )
 
 const defaultInstance = "omnigate"
+
+// SupervisedEnv 是写入自启注册的环境变量名。管理器拉起的进程据此知道自己是托管的：
+// 更新后可以以非零码退出交给管理器重启，且与已有实例的 PID 互斥时按「无事可做」退出
+// （退出码 0）而不是失败退出——后者会让 Restart=on-failure / KeepAlive 每几秒重拉一次。
+const SupervisedEnv = "OMNIGATE_SUPERVISED"
 
 // Info 自启状态汇总（API 与 CLI 共用，JSON 字段即 wire 契约）。
 type Info struct {
@@ -25,7 +31,19 @@ type Info struct {
 // Command 一次自启注册的完整信息。
 type Command struct {
 	Name string   // 实例名（InstanceName 结果）
-	Argv []string // [exe, "start", "--foreground", 显式flag...]；Windows 无 --foreground
+	Argv []string // [exe, "start", "--foreground", 实例参数...]；Windows 无 --foreground
+}
+
+// Params 描述一次注册要嵌入的实例参数。路径由调用方给出（CLI 的 flag，或运行中实例的
+// 真实生效路径），本包一律转成绝对路径再写入——systemd/launchd/Windows Run 的启动工作
+// 目录各不相同（$HOME / / / System32），相对路径会在开机时解析到别处，打开另一个数据库。
+type Params struct {
+	Exe     string // 可执行文件；空则取 os.Executable()
+	DBPath  string // 数据文件路径，决定实例名与 PID 文件位置
+	CfgPath string // 启动层配置文件
+	LogPath string // 日志文件（仅接受真实文件路径，stdout/stderr/off 等流语义请留空）
+	Host    string // 仅在显式覆盖 config.yaml 时非空
+	Port    int    // 仅在显式覆盖 config.yaml 时非零
 }
 
 // InstanceName 实例名：默认 db → "omnigate"；自定义 → "omnigate-" + sha256(db 绝对路径) 前 8 位十六进制。
@@ -74,25 +92,58 @@ func BuildArgv(exe string, foreground bool, extra []string) []string {
 	return argv
 }
 
-// CurrentCommand 当前运行实例（API 与无显式 flag 的 CLI 用）。
-//
-// exe=os.Executable()（/proc/self/exe 已解析符号链接，npm shim → vendor 真实二进制）。
-// exe 落在 go run 的临时目录（TempDir 下 go-build）→ 报错提示先安装到固定路径。
-func CurrentCommand(dbPath string) (Command, error) {
-	exe, err := os.Executable()
+// NewCommand 组装一次注册所需的自启命令。API 与 CLI 共用，保证两条通道产出的 ExecStart
+// 完全一致：可执行文件 + start + 实例参数，路径一律绝对化。
+func NewCommand(p Params) (Command, error) {
+	exe, err := resolveExe(p.Exe)
 	if err != nil {
-		return Command{}, fmt.Errorf("resolve executable: %w", err)
+		return Command{}, err
+	}
+	extra := make([]string, 0, 10)
+	if p.DBPath != "" {
+		extra = append(extra, "--db", absPath(p.DBPath))
+	}
+	if p.CfgPath != "" {
+		extra = append(extra, "--config", absPath(p.CfgPath))
+	}
+	if p.LogPath != "" {
+		extra = append(extra, "--log", absPath(p.LogPath))
+	}
+	if p.Host != "" {
+		extra = append(extra, "--host", p.Host)
+	}
+	if p.Port != 0 {
+		extra = append(extra, "--port", strconv.Itoa(p.Port))
+	}
+	return Command{
+		Name: InstanceName(p.DBPath),
+		Argv: BuildArgv(exe, runtime.GOOS != "windows", extra),
+	}, nil
+}
+
+// CurrentCommand 当前运行实例的自启命令，只带可执行文件与数据库路径。
+// 供不掌握完整启动参数的调用方使用（测试、旧调用点）；main 走 NewCommand 带上全部参数。
+func CurrentCommand(dbPath string) (Command, error) {
+	return NewCommand(Params{DBPath: dbPath})
+}
+
+// resolveExe 解析并规范化可执行文件路径：/proc/self/exe 已解析符号链接，npm shim →
+// vendor 真实二进制；go run 的临时目录会被拒绝（那个路径重启后不存在）。
+func resolveExe(exe string) (string, error) {
+	if exe == "" {
+		p, err := os.Executable()
+		if err != nil {
+			return "", fmt.Errorf("resolve executable: %w", err)
+		}
+		exe = p
 	}
 	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
 		exe = resolved
 	}
 	if isGoRunExe(exe) {
-		return Command{}, fmt.Errorf("请先安装二进制（npm install -g 或 go build 到固定路径）再配置自启")
+		return "", fmt.Errorf("请先安装二进制（npm install -g 或 go build 到固定路径）再配置自启")
 	}
-	return Command{
-		Name: InstanceName(dbPath),
-		Argv: BuildArgv(exe, runtime.GOOS != "windows", nil),
-	}, nil
+	return exe, nil
 }
 
 func isGoRunExe(exe string) bool {

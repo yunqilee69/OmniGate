@@ -465,10 +465,11 @@ go test -race ./...
 
 顶栏铃铛 + 未读角标，抽屉内查看/标记/删除。事件类型：`model.disabled`、`model.recovered`、`quota.warn`、`quota.exceeded`、`quota.delivery_failed`（`type` 是自由字符串，新增类型不用改表）。
 
-两条容易踩的设计约束：
+三条容易踩的设计约束：
 
 - **告警去重状态不能放在通知表里**。通知行可由用户删除；若靠「查最近一条同 subject 的通知」判断是否需要再通知，删掉即复活、永远删不干净。去重态一律落在被监控实体自己的列上（`virtual_key.notified_level`、`model.notified_status`），通知表只存事实。
-- **模型级 `disabled` 是派生结论**，没有单一写入点：熔断粒度是 模型×密钥 组合，模型不可用 = 绑定密钥全部 `perm_banned`（`store.ModelHealth`，与 `/api/health` 共用）。所以检测放在周期扫描里，只在 `disabled` 与其恢复两个跃迁上记通知；`cooldown`/`no_key` 会自愈或无需处理，记了只会刷屏。
+- **模型级 `disabled` 是派生结论**，没有单一写入点：熔断粒度是 模型×密钥 组合，模型不可用 = 绑定密钥全部 `perm_banned`（`store.ModelHealth`，与 `/api/health` 共用）。所以检测放在周期扫描里，只在 `disabled` 与其**真正恢复（`active`）**两个跃迁上记通知；`cooldown`/`no_key` 会自愈或无需处理，记了只会刷屏。恢复判定必须收窄到 `active`——`disabled → cooldown/no_key` 只是换了一种不可用，算作恢复会发出「模型已恢复……0 个密钥可用」这种自相矛盾的通知。
+- **全局 `quota.warn_pct` 也是档位输入，改它要重新武装**。重新武装（`notified_level` 归零）发生在三处写路径：`UpdateVirtualKey`（该密钥配额/阈值实际变化）、`ResetVirtualKeyBudget`、以及 `PUT /api/settings` 里全局阈值**上调**时（`store.RearmInheritedQuotaAlerts`，只清继承全局阈值的密钥）。阈值上调会让派生档位下降且刻意不落库，漏掉这一处，继承全局阈值的密钥再次越线时会永久静默；下调不需要（档位只会上升，会自然通知）。
 
 配额类事件受 `quota.alert_enabled` 管（关掉后站内与外发一起停）；模型类受 `notify.model_health_enabled` 管。通知表按 `store.NotificationKeepRows`（500 条）在每小时清理循环里剪枝，不单独开保留期配置。
 
@@ -479,10 +480,23 @@ go test -race ./...
 三条容易踩的设计约束：
 
 - **一键更新是"替换运行中的可执行文件"，安全性靠 fail-closed 校验**。顺序固定为：下载归档 → 校 sha256 → 解压 → 写同目录临时文件 → 旧版改名 `.bak` → `rename` 上位（同文件系统内原子，运行中的进程仍持有旧 inode）。校验条目缺失或哈希不符一律拒绝写入，绝不"先装上再说"。Windows 直接不提供（运行中的 exe 不可替换），`update.Info.ApplyHint` 给替代命令。
-- **自动重启只能由后台守护进程做**。做法是拉一个 `start --wait-pid <旧PID>` 的助手进程，等旧进程释放端口后再起服务；`--child` 派生出的真正守护进程会继承该参数，所以那个等待必须用 `!isChild` 关掉，否则会白等一轮。前台模式（`--foreground`，含 `start.sh` 开发实例）不做自动重启——没人会把它拉起来，只提示用户自己重启。
+- **自动重启分两种运行方式**。后台守护进程拉一个 `start --wait-pid <旧PID>` 的助手进程，等旧进程释放端口后再起服务；`--child` 派生出的真正守护进程会继承该参数，所以那个等待必须用 `!isChild` 关掉，否则会白等一轮。开机自启托管的进程走另一条：单元文件注入 `OMNIGATE_SUPERVISED`（见下），更新后以非零码退出，由 systemd `Restart=on-failure` / launchd `KeepAlive(SuccessfulExit=false)` 拉起新二进制。两者都不是的手动前台进程（`start.sh` 开发实例）不做自动重启，只提示用户自己重启。
 - **本地构建的 `dev` 版本不可比，因此不亮红点**。semver 解析失败的当前版本一律 `UpdateAvailable=false`，否则开发期会被常驻红点骚扰；但 `CanApply` 仍为 true，保留"手动装最新发布版"的能力。同号预发布（`v1.1.0-rc.1` vs `1.1.0-rc.1`）也不视为升级目标。
 
-查询结果在服务端缓存（成功 1 小时、失败 5 分钟），因为未认证的 GitHub API 只有 60 次/小时；GitHub API 与 `github.com/releases/latest` 的 302 是两条独立通道，API 被限流时靠后者拿 tag（拿不到说明）。默认会自动查询，受 `update.auto_check` 约束（本工具唯一默认开启的出站"打卡"请求）；管理台的「重新检查」按钮用 `?force=1`，不受该开关限制。归档下载沿用 npm postinstall 的双源策略（GitHub ↔ `cdn.yunke.icu` R2，`OMNIGATE_USE_CDN=1` / `OMNIGATE_GH_PROXY` 可控），checksums 始终以官方源为准。
+查询结果在服务端缓存（成功 1 小时、失败 5 分钟），因为未认证的 GitHub API 只有 60 次/小时；GitHub API 与 `github.com/releases/latest` 的 302 是两条独立通道，API 被限流时靠后者拿 tag（拿不到说明）。默认会自动查询，受 `update.auto_check` 约束（本工具唯一默认开启的出站"打卡"请求）；管理台的「重新检查」按钮用 `?force=1`，不受该开关限制。归档下载沿用 npm postinstall 的双源策略（GitHub ↔ `cdn.yunke.icu` R2，`OMNIGATE_USE_CDN=1` / `OMNIGATE_GH_PROXY` 可控）；**校验和只认官方源、不回退镜像**——归档与哈希若同出一个镜像，sha256 只挡传输损坏、挡不住镜像投毒，所以官方不可达时宁可更新失败。
+
+三条容易踩的细节：
+
+- **发布路径段必须用带 `v` 的 tag 原文**。归档文件名里的版本号要去 `v`（`assetName` 走 `normVersion`），但 GitHub 的 `/releases/download/<tag>/` 与 `/releases/tag/<tag>` 要求与 tag 完全一致（本仓库一律 `v0.7.2`），拼 URL 要用 `tagSegment`。写错会 404，而双源回退会把它悄悄掩盖成「CDN 能用」。
+- **归档下载不能用查询用的 8s 客户端**。`requestTimeout` 只给 API/302 元数据查询，几十 MB 的归档走 `downloadClient`（`downloadTimeout`），最终上限是 API 层的 `applyTimeout`（5 分钟）。
+- **`Local()` 不声称 `CanApply`**。它不触网、不知道目标版本，若返回 true，关掉 `update.auto_check` 时管理台会凭空出现一个点了必然失败的「一键更新」按钮。`CanApply` 只在 `Info` 拿到 `Latest` 后置位。
+
+### 开机自启（三端用户级）
+
+`omnigate autostart <install|uninstall|status>` 与管理台「设置 → 开机自启」两条通道共用 `internal/autostart`：Linux 写 systemd user unit，macOS 写 LaunchAgent plist，Windows 写 HKCU Run 键。两条容易踩的设计约束：
+
+- **注册内容必须带本实例的真实参数（绝对路径）**。自启进程的工作目录由管理器决定（`$HOME` / `/` / `System32`），所以 `--db/--config/--log` 一律 `filepath.Abs` 后嵌入，否则开机时会解析到别处、打开另一个数据库；实例名由 db 路径派生，参数缺失会让「注册的单元」与「实际运行的实例」对不上。API 通道通过 `api.WithAutostartCommand` 拿到 main 注入的构造器，与 CLI 产出一致的 ExecStart。
+- **托管的进程与已有实例撞 PID 时必须以退出码 0 结束**。单元带 `Restart=on-failure`（launchd 是 `KeepAlive(SuccessfulExit=false)`），若在服务运行中点「开启自启」，被拉起的进程发现 PID 已被占用后按错误退出，会被管理器每 3 秒重拉一次，形成重启风暴。因此单元注入 `OMNIGATE_SUPERVISED`，`main` 据此在这个分支 `os.Exit(0)`（手动 `omnigate start` 仍非零退出，脚本可据此判断）；同一个标记也让更新后能非零退出交给管理器重启。
 
 ### 密钥门户（只读）
 

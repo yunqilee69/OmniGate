@@ -87,6 +87,17 @@ func normVersion(tag string) string {
 	return strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(tag), "v"), "V")
 }
 
+// tagSegment 还原成发布路径要用的 tag 原文（0.7.2 → v0.7.2）。
+// 与 normVersion 相对：归档文件名用不带 v 的版本号，GitHub /releases/download/<tag>/
+// 与 /releases/tag/<tag> 则必须用带 v 的 tag 原文（本仓库 tag 一律 v 前缀）。
+// 空串原样返回，便于调用方保留"未解析出 tag"的语义。
+func tagSegment(tag string) string {
+	if strings.TrimSpace(tag) == "" {
+		return ""
+	}
+	return "v" + normVersion(tag)
+}
+
 // assetName 拼出当前平台的归档名，必须与 .goreleaser.yaml 的 name_template 一致：
 // omnigate-<ver>-<os>-<arch>.tar.gz（ver 不带 v，ProjectName 固定小写）。
 func assetName(tag, goos, goarch string) string {

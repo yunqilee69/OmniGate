@@ -116,6 +116,20 @@ func (s *Store) SetVKNotifiedLevel(id int64, level int, at int64) error {
 	}).Error
 }
 
+// RearmInheritedQuotaAlerts 把「继承全局阈值」的密钥的告警去重态归零（重新武装）。
+//
+// 全局 quota.warn_pct 与密钥自身的 warn_threshold_pct 都是档位判定的输入，但重新武装
+// 原本只发生在 UpdateVirtualKey（单密钥配额/阈值变化）与重置预算两处。全局阈值上调会让
+// 派生档位下降，且这个下降刻意不写库——不在此处归零，已通知档位就会继续压制后续通知，
+// 该密钥再次爬过阈值时永久静默。只上调需要处理：下调时派生档位上升，会自然触发通知。
+//
+// 带自身阈值的密钥不受全局影响，跳过以免白白重发一次。
+func (s *Store) RearmInheritedQuotaAlerts() error {
+	return s.DB.Model(&VirtualKey{}).
+		Where("warn_threshold_pct <= 0 AND notified_level > 0").
+		Updates(map[string]any{"notified_level": 0, "notified_at": 0}).Error
+}
+
 // DeleteVirtualKey 删除虚拟 key。
 func (s *Store) DeleteVirtualKey(id int64) error {
 	return s.DB.Delete(&VirtualKey{}, id).Error

@@ -164,7 +164,7 @@ func TestInfoFallsBackToRedirect(t *testing.T) {
 	if info.Notes != "" {
 		t.Error("redirect fallback carries no notes")
 	}
-	if !strings.HasSuffix(info.ReleaseURL, "/tag/0.8.0") {
+	if !strings.HasSuffix(info.ReleaseURL, "/tag/v0.8.0") {
 		t.Errorf("ReleaseURL = %q", info.ReleaseURL)
 	}
 }
@@ -280,10 +280,23 @@ func TestLocalNeverHitsNetwork(t *testing.T) {
 	}
 }
 
+// Local 不触网，也就无从得知目标版本，不能声称可一键更新——否则关掉自动检查时
+// 管理台会凭空多出一个点了必然失败的按钮。平台可替换能力仍由 Info/ApplyHint 透出。
+func TestLocalDoesNotClaimCanApply(t *testing.T) {
+	c := New(Options{Version: "0.7.2", ExecPath: filepath.Join("tmp", "omnigate")})
+	if info := c.Local(); info.CanApply {
+		t.Errorf("Local() 不应声称可更新: %+v", info)
+	}
+	if supported, _ := c.applySupport("binary"); !supported {
+		t.Error("独立二进制在非 Windows 平台应可一键更新（经 Info 判断）")
+	}
+}
+
 func TestArchiveURLs(t *testing.T) {
 	c := New(Options{Version: "0.7.2", ExecPath: "/tmp/omnigate", GitHubBase: "https://gh.test", CDNBase: "https://cdn.test"})
 	primary, fallback := c.archiveURLs("v0.7.3")
-	if !strings.HasPrefix(primary, "https://gh.test/yunqilee69/OmniGate/releases/download/0.7.3/") {
+	// GitHub 路径段必须用带 v 的 tag 原文：本仓库 tag 是 v0.7.3，写成 0.7.3 会 404。
+	if !strings.HasPrefix(primary, "https://gh.test/yunqilee69/OmniGate/releases/download/v0.7.3/") {
 		t.Errorf("primary = %q", primary)
 	}
 	if !strings.HasPrefix(fallback, "https://cdn.test/v0.7.3/") {
@@ -305,6 +318,27 @@ func TestArchiveURLs(t *testing.T) {
 	t.Setenv("OMNIGATE_USE_CDN", "0")
 	if primary, _ = c.archiveURLs("v0.7.3"); !strings.HasPrefix(primary, "https://proxy.test/https://gh.test/") {
 		t.Errorf("OMNIGATE_GH_PROXY not applied: %q", primary)
+	}
+}
+
+// 校验和只认官方源：镜像投毒挡不住，宁可失败也不接受无法自证的哈希。
+func TestChecksumURLIsOfficialOnly(t *testing.T) {
+	c := New(Options{Version: "0.7.2", ExecPath: "/tmp/omnigate", GitHubBase: "https://gh.test", CDNBase: "https://cdn.test"})
+	t.Setenv("OMNIGATE_USE_CDN", "1") // 即便归档走 CDN，校验和仍必须来自官方
+	got := c.checksumURL("v0.7.3")
+	if !strings.HasPrefix(got, "https://gh.test/yunqilee69/OmniGate/releases/download/v0.7.3/omnigate_0.7.3_checksums.txt") {
+		t.Errorf("checksumURL = %q", got)
+	}
+	if strings.Contains(got, "cdn.test") {
+		t.Errorf("checksum must not come from the CDN: %q", got)
+	}
+}
+
+// releaseURL 同样要用带 v 的 tag 原文。
+func TestReleaseURLKeepsVPrefix(t *testing.T) {
+	c := New(Options{Version: "0.7.2", ExecPath: "/tmp/omnigate", GitHubBase: "https://gh.test"})
+	if got := c.releaseURL("v0.7.3"); got != "https://gh.test/yunqilee69/OmniGate/releases/tag/v0.7.3" {
+		t.Errorf("releaseURL = %q", got)
 	}
 }
 

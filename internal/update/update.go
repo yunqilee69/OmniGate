@@ -28,10 +28,11 @@ const (
 
 	npmPackage = "@cloudomni/omnigate"
 
-	defaultCacheTTL = time.Hour       // 成功结果的缓存时长
-	errorCacheTTL   = 5 * time.Minute // 失败结果的缓存时长：别让每次翻页都去敲 GitHub
-	requestTimeout  = 8 * time.Second // 单次查询超时
-	maxNotesBytes   = 16 << 10        // Release 说明截断上限，避免响应体过大
+	defaultCacheTTL = time.Hour        // 成功结果的缓存时长
+	errorCacheTTL   = 5 * time.Minute  // 失败结果的缓存时长：别让每次翻页都去敲 GitHub
+	requestTimeout  = 8 * time.Second  // 元数据查询（API / 302）超时
+	downloadTimeout = 10 * time.Minute // 归档下载超时：几十 MB，绝不能用查询的 8s
+	maxNotesBytes   = 16 << 10         // Release 说明截断上限，避免响应体过大
 )
 
 // Info 是「当前版本 + 最新版本」的完整视图，直接作为 GET /api/version 的响应。
@@ -73,6 +74,13 @@ type Options struct {
 	// Shutdown 触发本进程优雅退出（通常是 signal.NotifyContext 的 stop）。
 	Shutdown func()
 
+	// Supervised 表示本进程由开机自启管理器（systemd user / launchd）托管，
+	// 但不是自派生守护进程（即 --foreground）。此时更新后由 Restart 以非零退出码
+	// 结束自己，交给管理器的 Restart 策略拉起新二进制——原地替换已生效，无需重启助手。
+	Supervised bool
+	// Restart 由 main 提供：Supervised 模式下更新完成后调用，清理 PID 文件并非零退出。
+	Restart func()
+
 	// CacheTTL 版本查询结果缓存时长，<=0 用 defaultCacheTTL（测试可调小）。
 	CacheTTL time.Duration
 	// HTTPClient 为 nil 时使用默认客户端（走环境代理，8s 超时）。
@@ -98,10 +106,11 @@ type cachedRelease struct {
 // Checker 负责查询最新版本并执行更新。零值不可用，请用 New 构造。
 // 结果带缓存：自动检查在页面加载时触发，没有缓存会每次翻页都打 GitHub（未认证 60 次/小时）。
 type Checker struct {
-	opts    Options
-	client  *http.Client
-	noRedir *http.Client // 不跟随重定向：用 /releases/latest 的 Location 兜底拿 tag
-	now     func() time.Time
+	opts           Options
+	client         *http.Client // 元数据查询：8s 超时
+	downloadClient *http.Client // 归档下载：长超时（见 downloadTimeout）
+	noRedir        *http.Client // 不跟随重定向：用 /releases/latest 的 Location 兜底拿 tag
+	now            func() time.Time
 
 	mu     sync.Mutex
 	cached *cachedRelease
@@ -109,7 +118,20 @@ type Checker struct {
 	// applyMu 串行化更新：两次同时点"一键更新"会写同一个临时文件（按 pid 命名），
 	// 交织写出的文件虽然能通过归档校验，却已是损坏的可执行文件。
 	applyMu sync.Mutex
+
+	// afterApply 记录 Apply 选定的重启方式，供 AfterResponse 在响应写出后执行。
+	// 仅在持有 applyMu 时写入，且在 Apply 返回后由同一请求线程读取，无需额外同步。
+	afterApply restartKind
 }
+
+// restartKind 更新后如何让新版本生效。
+type restartKind int
+
+const (
+	restartNone       restartKind = iota // 不自动重启（非托管前台进程）
+	restartDaemon                        // 后台守护进程：拉起 --wait-pid 助手进程
+	restartSupervised                    // 自启管理器托管：以非零码退出，由 systemd/launchd 拉起
+)
 
 // New 构造 Checker。
 func New(opts Options) *Checker {
@@ -125,12 +147,13 @@ func New(opts Options) *Checker {
 
 	c := &Checker{opts: opts, now: opts.Now}
 	if opts.HTTPClient != nil {
+		// 测试注入的客户端同时用于查询与下载，便于用 httptest 覆盖两条路径。
 		c.client = opts.HTTPClient
+		c.downloadClient = opts.HTTPClient
 	} else {
-		c.client = &http.Client{
-			Timeout:   requestTimeout,
-			Transport: &http.Transport{Proxy: http.ProxyFromEnvironment},
-		}
+		tr := &http.Transport{Proxy: http.ProxyFromEnvironment}
+		c.client = &http.Client{Timeout: requestTimeout, Transport: tr}
+		c.downloadClient = &http.Client{Timeout: downloadTimeout, Transport: tr}
 	}
 	c.noRedir = &http.Client{
 		Timeout:       requestTimeout,
@@ -151,18 +174,30 @@ func firstNonEmpty(vals ...string) string {
 
 // Local 返回不触网的本机信息：当前版本、安装方式、能否一键更新。
 // 用于「自动检查」被关掉时仍能展示当前版本，也用于网络失败时的兜底响应。
+//
+// CanApply 恒为 false：一键更新的前提是「拿得到目标版本」，而本函数刻意不触网，
+// 无从得知目标版本。把平台可替换能力放进 ApplyHint，等 Info 拿到 Latest 后再决定
+// CanApply——否则关掉自动检查时管理台会凭空出现一个点了必然失败的「一键更新」按钮。
 func (c *Checker) Local() Info {
 	kind := c.InstallKind()
-	supported, hint := c.applySupport(kind)
+	_, hint := c.applySupport(kind)
 	return Info{
 		Current:     c.opts.Version,
 		Commit:      c.opts.Commit,
 		BuildDate:   c.opts.BuildDate,
 		InstallKind: kind,
-		CanApply:    supported,
+		CanApply:    false,
 		ApplyHint:   hint,
-		AutoRestart: c.opts.Background && c.opts.Shutdown != nil,
+		AutoRestart: c.autoRestart(),
 	}
+}
+
+// autoRestart 报告更新后能否自动重启服务。
+func (c *Checker) autoRestart() bool {
+	if c.opts.Background && c.opts.Shutdown != nil {
+		return true
+	}
+	return c.opts.Supervised && c.opts.Restart != nil
 }
 
 // InstallKind 判定当前是怎样装上的：可执行文件位于 node_modules 下即视为 npm 安装。
@@ -202,19 +237,29 @@ func (c *Checker) Info(ctx context.Context, force bool) Info {
 	} else if _, ok := parseSemver(c.opts.Version); ok && !info.UpdateAvailable {
 		// 本地版本比最新发布还新（例如自建 tag），不提供"降级更新"
 		info.CanApply = false
+	} else if supported, _ := c.applySupport(info.InstallKind); supported {
+		info.CanApply = true
 	}
 	return info
 }
 
-// AfterResponse 在「一键更新」的 HTTP 响应写出后调用：稍等片刻再触发优雅退出，
-// 让浏览器先收到结果，随后交给等待中的重启助手接管。
+// AfterResponse 在「一键更新」的 HTTP 响应写出后调用：稍等片刻再触发重启，
+// 让浏览器先收到结果。后台守护进程走优雅退出（等它拉起助手进程），
+// 管理器托管的前台进程则非零退出，由 systemd/launchd 拉起新二进制。
 func (c *Checker) AfterResponse() {
-	if c.opts.Shutdown == nil {
+	var fn func()
+	switch c.afterApply {
+	case restartDaemon:
+		fn = c.opts.Shutdown
+	case restartSupervised:
+		fn = c.opts.Restart
+	}
+	if fn == nil {
 		return
 	}
 	go func() {
 		time.Sleep(500 * time.Millisecond)
-		c.opts.Shutdown()
+		fn()
 	}()
 }
 
@@ -349,31 +394,41 @@ func (c *Checker) releaseURL(tag string) string {
 	if tag == "" {
 		return c.releasesURL()
 	}
-	return c.releasesURL() + "/tag/" + normVersion(tag)
+	return c.releasesURL() + "/tag/" + tagSegment(tag)
 }
 
 // archiveURLs 返回归档下载地址，顺序即尝试顺序：默认 GitHub 优先，OMNIGATE_USE_CDN=1 翻转为
 // CDN 优先（与 npm postinstall 的双源策略一致）。OMNIGATE_GH_PROXY 只作用于 GitHub 地址。
 func (c *Checker) archiveURLs(tag string) (primary, fallback string) {
 	name := assetName(tag, runtime.GOOS, runtime.GOARCH)
-	gh := fmt.Sprintf("%s/%s/%s/releases/download/%s/%s", strings.TrimRight(c.opts.GitHubBase, "/"), repoOwner, repoName, normVersion(tag), name)
-	if p := strings.TrimRight(os.Getenv("OMNIGATE_GH_PROXY"), "/"); p != "" {
-		gh = p + "/" + gh
-	}
-	cdn := fmt.Sprintf("%s/v%s/%s", strings.TrimRight(c.opts.CDNBase, "/"), normVersion(tag), name)
+	gh := c.githubDownloadURL(tag, name)
+	cdn := fmt.Sprintf("%s/%s/%s", strings.TrimRight(c.opts.CDNBase, "/"), tagSegment(tag), name)
 	if os.Getenv("OMNIGATE_USE_CDN") == "1" {
 		return cdn, gh
 	}
 	return gh, cdn
 }
 
-// checksumURLs 返回校验和文件地址。优先官方源（镜像投毒由 sha256 兜住，但校验和本身
-// 仍以官方为准），仅当官方不可达时回退镜像。
-func (c *Checker) checksumURLs(tag string) (primary, fallback string) {
-	name := checksumName(tag)
-	gh := fmt.Sprintf("%s/%s/%s/releases/download/%s/%s", strings.TrimRight(c.opts.GitHubBase, "/"), repoOwner, repoName, normVersion(tag), name)
-	cdn := fmt.Sprintf("%s/v%s/%s", strings.TrimRight(c.opts.CDNBase, "/"), normVersion(tag), name)
-	return gh, cdn
+// checksumURL 返回校验和文件地址，只给官方源。
+//
+// 刻意不回退 CDN：若归档与校验和都取自同一镜像，sha256 只能证明"没传坏"，挡不住镜像
+// 同时投毒归档与哈希。校验和的真实性必须由官方源背书，所以官方不可达时宁可失败，
+// 也不接受一份无法验证来源的哈希。中国大陆可配 OMNIGATE_GH_PROXY 让官方地址走加速。
+func (c *Checker) checksumURL(tag string) string {
+	return c.githubDownloadURL(tag, checksumName(tag))
+}
+
+// githubDownloadURL 拼官方 GitHub 发布资源地址。
+//
+// 路径段必须用带 v 前缀的 tag 原文（tagSegment）：GitHub 的 /releases/download/<tag>/
+// 要求与 tag 完全一致，而本仓库的 tag 形如 v0.7.2；archivename 里的版本号才去掉 v。
+func (c *Checker) githubDownloadURL(tag, asset string) string {
+	gh := fmt.Sprintf("%s/%s/%s/releases/download/%s/%s",
+		strings.TrimRight(c.opts.GitHubBase, "/"), repoOwner, repoName, tagSegment(tag), asset)
+	if p := strings.TrimRight(os.Getenv("OMNIGATE_GH_PROXY"), "/"); p != "" {
+		gh = p + "/" + gh
+	}
+	return gh
 }
 
 // truncate 按字节截断并标注，避免超长 Release 说明灌满管理台。

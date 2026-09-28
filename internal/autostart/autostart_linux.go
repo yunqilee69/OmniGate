@@ -47,6 +47,9 @@ Type=simple
 ExecStart=` + strings.Join(parts, " ") + `
 Restart=on-failure
 RestartSec=3
+# 标记本进程由 systemd 托管：更新后以非零码退出即可让上面的 Restart 策略拉起新二进制；
+# 与已有实例撞 PID 时则按「无事可做」退出（0），不会被 Restart 反复重拉。
+Environment=` + SupervisedEnv + `=systemd
 
 [Install]
 WantedBy=default.target

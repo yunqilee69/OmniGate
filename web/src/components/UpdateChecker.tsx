@@ -78,18 +78,21 @@ export default function UpdateChecker() {
   // 进入页面即查一次：服务端有缓存，重复刷新不会反复打 GitHub
   useEffect(() => { void check(false) }, [check])
 
-  // 重启后轮询健康检查，服务回来就整页刷新（前端资源也随新版本一起换掉）
+  // 重启后探测服务是否回来。刻意不用 api()：服务重启会让进程内会话失效，
+  // /api/health 会回 401，而 api() 遇到 401 会清 token 并整页跳登录（返回永不 settle 的
+  // Promise），把「等待重启」变成「被弹回登录页」。这里只要拿到任何 HTTP 响应就说明
+  // 服务已起来——401 也算——再整页刷新加载新前端资源。
   const waitForRestart = async () => {
     setRestarting(true)
     const deadline = Date.now() + RESTART_TIMEOUT_MS
     while (Date.now() < deadline) {
       await sleep(RESTART_POLL_MS)
       try {
-        await api('GET', '/api/health')
+        await fetch('/api/health', { method: 'GET' })
         window.location.reload()
         return
       } catch {
-        /* 还没起来，继续等 */
+        /* 还没起来（网络错误），继续等 */
       }
     }
     setRestarting(false)
@@ -138,10 +141,13 @@ export default function UpdateChecker() {
       ? `发现新版本 ${info.latest}（当前 ${info.current}）`
       : info.error
         ? '检查更新失败，点此查看详情'
-        : canApply
-          // dev 等不可比的本地版本：拿不到"谁更新"，但有可安装的发布版
-          ? `当前为开发构建（${info.current}），最新发布 ${info.latest}，点此可安装发布版`
-          : `当前 v${info.current}，已是最新版本`
+        : !info.latest
+          // 尚未拿到目标版本（自动检查关闭或还没查过）：不能断言"已是最新"
+          ? '检查更新'
+          : canApply
+            // dev 等不可比的本地版本：拿不到"谁更新"，但有可安装的发布版
+            ? `当前为开发构建（${info.current}），最新发布 ${info.latest}，点此可安装发布版`
+            : `当前 v${info.current}，已是最新版本`
 
   return (
     <>
@@ -281,7 +287,7 @@ export default function UpdateChecker() {
             showIcon
             style={{ marginTop: 16 }}
             message="服务正在重启…"
-            description="服务恢复后页面会自动刷新。若长时间无响应，请查看日志或手动执行 omnigate start。"
+            description="服务恢复后页面会自动刷新。重启会失效登录会话，刷新后请重新登录。若长时间无响应，请查看日志。"
           />
         )}
       </Modal>

@@ -313,6 +313,34 @@ func TestApplySpawnRestartInBackground(t *testing.T) {
 	}
 }
 
+// 自启管理器托管（--foreground）时不该拉重启助手：更新成功后标记 Restarting，
+// AfterResponse 调用 Restart 钩子（main 里以非零码退出，由 systemd/launchd 拉起新二进制）。
+func TestApplySupervisedRestart(t *testing.T) {
+	exe := fakeInstall(t, "OLD-BINARY")
+	c, _, _, _ := newApplyChecker(t, exe, "v0.7.3")
+
+	restarted := make(chan struct{}, 1)
+	c.opts.Supervised = true
+	c.opts.Restart = func() { restarted <- struct{}{} }
+
+	if !c.autoRestart() {
+		t.Error("托管的更新应当可以自动重启")
+	}
+	res, err := c.Apply(context.Background())
+	if err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if !res.Restarting {
+		t.Fatalf("Restarting = false, message: %q", res.Message)
+	}
+	c.AfterResponse()
+	select {
+	case <-restarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("supervised restart hook not called")
+	}
+}
+
 // 并发点两次「一键更新」：Apply 内部串行化，最终文件必须是完整的新二进制。
 func TestApplyConcurrentCallsStayConsistent(t *testing.T) {
 	exe := fakeInstall(t, "OLD-BINARY")

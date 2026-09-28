@@ -71,3 +71,47 @@ func TestBuildArgv(t *testing.T) {
 		}
 	}
 }
+
+// NewCommand 把实例参数绝对化后嵌入注册：管理器的工作目录各不相同，相对路径会在开机时
+// 解析到别处、打开另一个数据库。这一条同时锁住 CLI 与 API 两条通道产出一致。
+func TestNewCommandAbsolutizesPaths(t *testing.T) {
+	c, err := NewCommand(Params{
+		Exe:     "/usr/local/bin/omnigate",
+		DBPath:  "data/omnigate.db",
+		CfgPath: "./config.yaml",
+		LogPath: "logs/omnigate.log",
+		Port:    9000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Name != InstanceName("data/omnigate.db") {
+		t.Fatalf("实例名应由 db 路径派生，got %q", c.Name)
+	}
+	joined := strings.Join(c.Argv, " ")
+	for _, want := range []string{
+		"--db " + absPath("data/omnigate.db"),
+		"--config " + absPath("./config.yaml"),
+		"--log " + absPath("logs/omnigate.log"),
+		"--port 9000",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("argv missing %q: %v", want, c.Argv)
+		}
+	}
+	if strings.Contains(joined, "--host") {
+		t.Errorf("未覆盖 host 时不应嵌入 --host: %v", c.Argv)
+	}
+	if filepath.IsAbs(c.Argv[0]) == false {
+		t.Errorf("exe 应为绝对路径: %v", c.Argv)
+	}
+
+	// 流语义日志（stdout/off）由调用方转为空串：不嵌入 --log。
+	c, err = NewCommand(Params{Exe: "/usr/local/bin/omnigate", DBPath: "/tmp/x.db"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if joined := strings.Join(c.Argv, " "); strings.Contains(joined, "--log") {
+		t.Errorf("空日志路径不应嵌入 --log: %v", c.Argv)
+	}
+}

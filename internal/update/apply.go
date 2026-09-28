@@ -37,12 +37,14 @@ type ApplyResult struct {
 }
 
 // Apply 执行更新：先强制刷新最新版本，再按安装方式分派（独立二进制自替换 / npm 全局升级），
-// 后台守护进程模式下最后拉起重启助手并触发优雅退出。
+// 最后按运行方式决定如何让新版本生效：后台守护进程拉起重启助手，自启托管的进程非零退出
+// 交给 systemd/launchd，其余只提示用户手动重启。
 //
 // 任何一步失败都返回 error 且不改动磁盘上的可执行文件（校验和不符尤其如此）。
 func (c *Checker) Apply(ctx context.Context) (*ApplyResult, error) {
 	c.applyMu.Lock()
 	defer c.applyMu.Unlock()
+	c.afterApply = restartNone
 
 	info := c.Info(ctx, true)
 	if info.Latest == "" {
@@ -82,9 +84,15 @@ func (c *Checker) Apply(ctx context.Context) (*ApplyResult, error) {
 		if err := c.spawnRestart(); err != nil {
 			res.Message += fmt.Sprintf("。自动重启失败（%v），请手动执行：omnigate stop && omnigate start", err)
 		} else {
+			c.afterApply = restartDaemon
 			res.Restarting = true
 			res.Message += "。服务正在重启，页面稍后自动刷新"
 		}
+	case c.opts.Supervised && c.opts.Restart != nil:
+		// 开机自启托管的实例：替换已生效，非零退出即可让 systemd/launchd 拉起新二进制。
+		c.afterApply = restartSupervised
+		res.Restarting = true
+		res.Message += "。服务正在重启，页面稍后自动刷新"
 	default:
 		res.Message += "。重启服务后生效（前台运行请 Ctrl+C 后重新启动）"
 	}
@@ -117,10 +125,10 @@ func (c *Checker) applyBinary(ctx context.Context, tag string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	sumPrimary, sumFallback := c.checksumURLs(tag)
-	checksums, err := c.fetchWithFallback(ctx, sumPrimary, sumFallback, "校验和")
+	// 校验和只取官方源，失败即中止：镜像无法自证其哈希（见 checksumURL 注释）。
+	checksums, err := c.getBytes(ctx, c.checksumURL(tag))
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("校验和下载失败（需能访问官方源，可用 OMNIGATE_GH_PROXY 加速）：%w", err)
 	}
 
 	// fail closed：校验条目缺失或哈希不符都拒绝写入
@@ -214,7 +222,8 @@ func (c *Checker) getBytes(ctx context.Context, url string) ([]byte, error) {
 	}
 	req.Header.Set("User-Agent", "omnigate-updater/"+normVersion(c.opts.Version))
 
-	resp, err := c.client.Do(req)
+	// 归档几十 MB，必须用长超时的客户端；ctx（API 层的 5 分钟）仍是最终上限。
+	resp, err := c.downloadClient.Do(req)
 	if err != nil {
 		return nil, err
 	}

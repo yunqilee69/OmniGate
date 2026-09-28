@@ -359,3 +359,42 @@ CREATE TABLE virtual_key (
 		t.Errorf("new columns must default to 0: %+v", vk)
 	}
 }
+
+// TestRearmInheritedQuotaAlerts 全局阈值上调后，只有「继承全局」的密钥需要重新武装：
+// 带自身阈值的密钥不受影响，不该被白白清掉去重态（会重复提醒）。
+func TestRearmInheritedQuotaAlerts(t *testing.T) {
+	db := setupTestDB(t)
+	defer db.Close()
+
+	inherited := &VirtualKey{Name: "inherited", TotalBudgetUSD: 10, WarnThresholdPct: 0}
+	own := &VirtualKey{Name: "own", TotalBudgetUSD: 10, WarnThresholdPct: 50}
+	clean := &VirtualKey{Name: "clean", TotalBudgetUSD: 10, WarnThresholdPct: 0}
+	for _, vk := range []*VirtualKey{inherited, own, clean} {
+		if err := db.CreateVirtualKey(vk); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.SetVKNotifiedLevel(inherited.ID, AlertLevelWarn, 1700000000); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetVKNotifiedLevel(own.ID, AlertLevelWarn, 1700000000); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := db.RearmInheritedQuotaAlerts(); err != nil {
+		t.Fatal(err)
+	}
+
+	got, _ := db.GetVirtualKey(inherited.ID)
+	if got.NotifiedLevel != 0 || got.NotifiedAt != 0 {
+		t.Errorf("继承全局阈值的密钥应被重新武装: %+v", got)
+	}
+	got, _ = db.GetVirtualKey(own.ID)
+	if got.NotifiedLevel != AlertLevelWarn {
+		t.Errorf("自带阈值的密钥不该被清（会重复提醒）: %+v", got)
+	}
+	got, _ = db.GetVirtualKey(clean.ID)
+	if got.NotifiedLevel != 0 {
+		t.Errorf("从未通知过的密钥保持 0: %+v", got)
+	}
+}
