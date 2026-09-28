@@ -51,10 +51,17 @@ export const geistTheme: ThemeConfig = {
       headerSplitColor: 'transparent',
     },
     Layout: { headerBg: '#fafafa', headerHeight: 56, bodyBg: '#fafafa' },
+    // 侧边栏为唯一的菜单载体（inline 模式）：hover 只上一层最浅灰，选中再深一档 + 墨色字，
+    // 两档必须拉开，#f2f2f2 与 hover 的 #fafafa 之间才看得出「选中」而非「划过」
     Menu: {
-      itemSelectedBg: 'transparent',
+      itemColor: '#4d4d4d',
+      itemHoverBg: '#fafafa',
+      itemHoverColor: '#171717',
+      itemSelectedBg: '#f2f2f2',
       itemSelectedColor: '#171717',
-      horizontalItemSelectedColor: '#171717',
+      itemBorderRadius: 6,
+      itemMarginInline: 8,
+      itemHeight: 40,
       activeBarBorderWidth: 0,
     },
     Tabs: {

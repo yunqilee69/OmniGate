@@ -62,6 +62,57 @@ code,
   color: #8f8f8f;
 }
 
+/* 侧边栏三段式布局：品牌 / 菜单 / 折叠开关。侧边栏定高 100vh（见 App.tsx 内联样式），
+   antd 已给 .ant-layout-sider-children 高度 100%，这里补成纵向 flex，让菜单成为唯一可滚动段。
+   菜单项再多也只是菜单内滚动，品牌与折叠开关始终留在视野内。 */
+.app-sider .ant-layout-sider-children {
+  display: flex;
+  flex-direction: column;
+}
+
+/* 品牌整体（标记 + 文字）在栏内居中，展开与折叠态一致 */
+.app-sider-brand {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  height: 56px;
+  padding: 0 16px;
+  flex-shrink: 0;
+}
+
+.app-sider-menu {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 4px 0;
+  /* inline 菜单自带的右侧竖线会与侧边栏自身的 hairline 重叠成双线 */
+  border-inline-end: none;
+}
+
+/* 细滚动条：默认宽度在 56px 折叠栏里会压住图标 */
+.app-sider-menu {
+  scrollbar-width: thin;
+}
+.app-sider-menu::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.app-sider-menu::-webkit-scrollbar-thumb {
+  background: #e0e0e0;
+  border-radius: 3px;
+}
+.app-sider-menu::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.app-sider-footer {
+  flex-shrink: 0;
+  padding: 8px;
+  border-top: 1px solid #f2f2f2;
+}
+
 /* 错误行浅红底必须用不透明色：sticky 首列靠背景盖住横向滚动内容。
    半透明 rgba + !important 会把 ant-table 固定列的白底打穿，时间列与后列叠在一起。 */
 .log-row-error > td {
