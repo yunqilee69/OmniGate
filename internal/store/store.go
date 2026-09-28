@@ -86,12 +86,20 @@ func OpenWith(cfg Config) (*Store, error) {
 	}
 
 	// 初始化 SQL 先于迁移：它要负责的正是「迁移之前就该存在的东西」（库、扩展、Schema）。
+	// 失败路径必须显式关闭连接池：Windows 上残留的 SQLite 句柄会锁住数据库文件，
+	// 任何后续清理（测试 TempDir、用户删库重试）都会报「文件被占用」。
 	if err := runInitSQL(db, d, cfg.InitSQLFiles, cfg.InitSQLInline); err != nil {
+		if sqlDB, cerr := db.DB(); cerr == nil {
+			sqlDB.Close()
+		}
 		return nil, err
 	}
 	// content_log 走手工建表：GORM AutoMigrate 对 SQLite 改列会整表重建，
 	// 正文表 + 大 WAL 会把启动卡死（start.sh 15s 健康检查失败）。
 	if err := migrateContentLog(db, d); err != nil {
+		if sqlDB, cerr := db.DB(); cerr == nil {
+			sqlDB.Close()
+		}
 		return nil, fmt.Errorf("migrate content_log: %w", err)
 	}
 	if err := db.AutoMigrate(
@@ -102,6 +110,9 @@ func OpenWith(cfg Config) (*Store, error) {
 		&MCPBackend{}, &RouteMcpTarget{},
 		&NotifyChannel{}, &Notification{},
 	); err != nil {
+		if sqlDB, cerr := db.DB(); cerr == nil {
+			sqlDB.Close()
+		}
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
 

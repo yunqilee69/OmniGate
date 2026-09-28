@@ -4,7 +4,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 )
@@ -168,12 +167,10 @@ func TestRunInitSQLFailFast(t *testing.T) {
 	if !strings.Contains(err.Error(), "初始化 SQL") {
 		t.Fatalf("error should point at init sql, got %v", err)
 	}
-	// OpenWith 失败后未关闭的 SQLite 句柄在 Windows 上要等 finalizer 才释放，
-	// TempDir 清理会报「文件被占用」；文件存在性断言在类 Unix 平台才可靠。
-	if runtime.GOOS != "windows" {
-		if _, err := os.Stat(filepath.Join(dir, "bad.db")); err != nil {
-			t.Fatalf("db file should exist (open happened before init sql): %v", err)
-		}
+	// OpenWith 失败路径会显式关闭连接池（Windows 上残留句柄会锁住库文件），
+	// 因此 TempDir 清理能通过；文件存在性断言验证「打开先于初始化 SQL」。
+	if _, err := os.Stat(filepath.Join(dir, "bad.db")); err != nil {
+		t.Fatalf("db file should exist (open happened before init sql): %v", err)
 	}
 }
 
