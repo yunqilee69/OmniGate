@@ -87,3 +87,18 @@ export const geistTheme: ThemeConfig = {
     Tooltip: { borderRadius: 6 },
   },
 }
+
+// 门户横向导航菜单的局部主题。全局 Menu 分量 token 是按管理台 inline 侧边栏调的
+// （选中态是灰底圆角块、activeBarBorderWidth=0），套到 horizontal 模式下会变成一块灰饼、
+// 看不出横向导航惯用的下划线指示条。这里只覆盖横向模式真正冲突的几项，就近包在门户的
+// Menu 外，不写回全局——否则会反过来影响管理台 Dropdown 等内部菜单的观感。
+export const portalMenuTheme: ThemeConfig = {
+  components: {
+    Menu: {
+      itemSelectedBg: 'transparent',
+      itemBorderRadius: 0,
+      itemMarginInline: 0,
+      activeBarBorderWidth: 2,
+    },
+  },
+}

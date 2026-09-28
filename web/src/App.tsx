@@ -16,6 +16,7 @@ import {
 } from '@ant-design/icons'
 import { Routes, Route, Navigate, useLocation, Link } from 'react-router-dom'
 import { api, clearToken, uiPath } from './api'
+import { readLocal, writeLocal } from './utils/storage'
 import McpBackends from './pages/McpBackends'
 import Dashboard from './pages/Dashboard'
 import ConfigCenter from './pages/ConfigCenter'
@@ -52,13 +53,18 @@ export default function App() {
   const loc = useLocation()
   const [gate, setGate] = useState<Gate>('checking')
   const [authMode, setAuthMode] = useState<'' | 'open' | 'password'>('')
-  const [collapsed, setCollapsed] = useState(() => localStorage.getItem(SIDER_COLLAPSED_KEY) === '1')
+  const [collapsed, setCollapsed] = useState(() => {
+    const stored = readLocal(SIDER_COLLAPSED_KEY)
+    // 没存过偏好时按视口宽度给默认值：208px 的侧边栏在窄屏下会把内容挤成一条。
+    // 存过就完全听用户的，不因为窗口大小覆盖他的选择。
+    return stored === null ? window.innerWidth < 992 : stored === '1'
+  })
   const selected = '/' + (loc.pathname.split('/')[1] || 'dashboard')
 
   const toggleCollapsed = () => {
     const next = !collapsed
     setCollapsed(next)
-    localStorage.setItem(SIDER_COLLAPSED_KEY, next ? '1' : '0')
+    writeLocal(SIDER_COLLAPSED_KEY, next ? '1' : '0')
   }
 
   useEffect(() => {
@@ -104,6 +110,11 @@ export default function App() {
         collapsed={collapsed}
         collapsible
         trigger={null}
+        // 视口变窄时自动收到图标栏；变宽不自动展开，避免覆盖用户手动的选择
+        breakpoint="lg"
+        onBreakpoint={(broken) => {
+          if (broken) setCollapsed(true)
+        }}
         style={{
           position: 'sticky',
           top: 0,
@@ -151,11 +162,16 @@ export default function App() {
           <UpdateChecker />
           <NotificationBell />
           {authMode === 'password' && (
-            <LogoutOutlined
-              title="退出登录"
-              onClick={logout}
-              style={{ fontSize: 16, color: '#4d4d4d', cursor: 'pointer', flexShrink: 0 }}
-            />
+            // 用 Button 而不是裸图标：裸图标不可聚焦、键盘用户点不到，也没有可读名称
+            <Tooltip title="退出登录">
+              <Button
+                type="text"
+                size="small"
+                icon={<LogoutOutlined />}
+                onClick={logout}
+                aria-label="退出登录"
+              />
+            </Tooltip>
           )}
         </Layout.Header>
         <Layout.Content style={{ padding: 24 }}>

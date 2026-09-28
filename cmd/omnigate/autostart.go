@@ -33,7 +33,7 @@ func printAutostartUsage() {
 	fmt.Println("用法: omnigate autostart <install|uninstall|status> [--db --config --log --host --port]")
 	fmt.Println()
 	fmt.Println("  install     注册开机自启（幂等；未运行时尝试立即启动）")
-	fmt.Println("  uninstall   移除开机自启注册（运行中的实例保持运行；macOS launchd bootout 会停进程）")
+	fmt.Println("  uninstall   移除开机自启注册（运行中的实例保持运行）")
 	fmt.Println("  status      查看当前实例的自启注册状态")
 	fmt.Println()
 	fmt.Println("标志与 start 一致，用于选择目标实例；显式传入的 flag 会嵌入自启命令。")
@@ -65,7 +65,9 @@ func runAutostart(sub string) {
 	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
 
 	cfgPath = expandHome(cfgPath)
-	boot, err := config.LoadBootstrap(cfgPath)
+	// 本命令只读配置里的 db/log 路径，不落盘：install/uninstall/status 都不该因为
+	// 「查一眼状态」在用户主目录里生成 config.yaml 及其目录。
+	boot, err := config.LoadBootstrapExisting(cfgPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "✗ 加载配置失败: %v\n", err)
 		os.Exit(1)
@@ -122,11 +124,7 @@ func runAutostart(sub string) {
 			os.Exit(1)
 		}
 		fmt.Println("✓ 已移除开机自启注册")
-		if runtime.GOOS == "darwin" {
-			fmt.Println("  注意: macOS launchd bootout 会停止当前运行实例")
-		} else {
-			fmt.Println("  运行中的实例保持运行")
-		}
+		fmt.Println("  运行中的实例保持运行")
 	case "status":
 		printAutostartState(cmd.Name, autostart.State(cmd.Name))
 	}

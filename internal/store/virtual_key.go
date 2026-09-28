@@ -116,6 +116,25 @@ func (s *Store) SetVKNotifiedLevel(id int64, level int, at int64) error {
 	}).Error
 }
 
+// SetVKNotifiedLevelIf 记录去重档位，但只在库里的值仍等于扫描开始时读到的那份
+// （expectLevel/expectAt）时才写。
+//
+// 存在的理由是一次真实的丢更新：扫描读到 notified_level=2 → 管理员在此期间提额，
+// 重新武装把它归零 → 扫描回写 2，该密钥再次越线时被这枚陈旧的 2 永久压住、永不通知。
+// 用「读到什么就只覆盖什么」做 CAS，就不需要给表加版本列：三条重新武装路径
+// （UpdateVirtualKey / ResetVirtualKeyBudget / RearmInheritedQuotaAlerts）都会把
+// 这一对值改掉，任何一种都足以让这里的写入落空。返回 false 表示已被并发改写（本次
+// 通知仍已落库，只是不推进去重态，下轮按需重发）。
+func (s *Store) SetVKNotifiedLevelIf(id int64, expectLevel int, expectAt int64, level int, at int64) (bool, error) {
+	res := s.DB.Model(&VirtualKey{}).
+		Where("id = ? AND notified_level = ? AND notified_at = ?", id, expectLevel, expectAt).
+		Updates(map[string]any{"notified_level": level, "notified_at": at})
+	if res.Error != nil {
+		return false, res.Error
+	}
+	return res.RowsAffected > 0, nil
+}
+
 // RearmInheritedQuotaAlerts 把「继承全局阈值」的密钥的告警去重态归零（重新武装）。
 //
 // 全局 quota.warn_pct 与密钥自身的 warn_threshold_pct 都是档位判定的输入，但重新武装

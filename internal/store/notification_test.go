@@ -223,3 +223,58 @@ func TestSetModelNotifiedStatus(t *testing.T) {
 		t.Fatalf("notified_status = %q, want ''", got.NotifiedStatus)
 	}
 }
+
+// TestPruneNotificationsKeepsUnread 锁定剪枝不会吞掉未读：2 条较早的未读后面跟 4 条已读，
+// keep=3 时按总行数一刀切会把两条未读全挤出去，用户还没打开抽屉就没了。
+func TestPruneNotificationsKeepsUnread(t *testing.T) {
+	st := setupTestDB(t)
+	defer st.Close()
+
+	for _, title := range []string{"unread-1", "unread-2"} {
+		seedNotification(t, st, NotifyTypeQuotaWarn, NotifyLevelWarning, title)
+	}
+	for _, title := range []string{"read-1", "read-2", "read-3", "read-4"} {
+		n := seedNotification(t, st, NotifyTypeQuotaWarn, NotifyLevelWarning, title)
+		if _, err := st.MarkNotificationRead(n.ID, 1700000000); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := st.PruneNotifications(3); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := st.CountUnreadNotifications(); got != 2 {
+		t.Errorf("剪枝后未读 = %d, want 2", got)
+	}
+	var read int64
+	if err := st.DB.Model(&Notification{}).Where("read_at > 0").Count(&read).Error; err != nil {
+		t.Fatal(err)
+	}
+	if read != 3 {
+		t.Errorf("已读剩 %d 条, want 3", read)
+	}
+}
+
+// TestPruneNotificationsBoundsUnread 未读也受同一个上限约束：长期不读不会让表无限增长，
+// 丢的只是最旧的那几条。
+func TestPruneNotificationsBoundsUnread(t *testing.T) {
+	st := setupTestDB(t)
+	defer st.Close()
+
+	for _, title := range []string{"u1", "u2", "u3", "u4", "u5"} {
+		seedNotification(t, st, NotifyTypeQuotaWarn, NotifyLevelWarning, title)
+	}
+	if _, err := st.PruneNotifications(2); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := st.CountUnreadNotifications(); got != 2 {
+		t.Fatalf("未读 = %d, want 2", got)
+	}
+	var titles []string
+	if err := st.DB.Model(&Notification{}).Order("id").Pluck("title", &titles).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(titles) != 2 || titles[0] != "u4" || titles[1] != "u5" {
+		t.Errorf("保留的应是最新两条，实际 %v", titles)
+	}
+}

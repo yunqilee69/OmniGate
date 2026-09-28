@@ -201,6 +201,59 @@ func TestPortalStatsScopedToVK(t *testing.T) {
 	}
 }
 
+// TestPortalStatsIgnoresQueryVKID 锁两件靠代码阅读看不出来的事：
+//
+//  1. 按密钥过滤只能由鉴权上下文注入——查询串里的 vk_id 一律不生效，否则任何持钥人
+//     都能塞上别人的 id 去查别人的用量；
+//  2. 按密钥统计必须绕开日聚合表（request_log_daily 没有 vk_id 列）。区间覆盖整天且
+//     聚合表有数据时若误走 rollup，会把全部密钥的用量算到当前密钥头上。
+//
+// 做法是在聚合表里放一个明显偏大的 Total：管理面同一区间必须读到它（证明 rollup 通道
+// 确实可用、本用例不是空转），门户则必须读到原始表里自己的 2 条。
+func TestPortalStatsIgnoresQueryVKID(t *testing.T) {
+	h, st, vkAToken := newTestServerWithStore(t)
+	var vkA store.VirtualKey
+	if err := st.DB.Where("key_value = ?", vkAToken).First(&vkA).Error; err != nil {
+		t.Fatal(err)
+	}
+	vkB := &store.VirtualKey{Name: "B", Status: "active", AllowedRoutes: "[]", KeyValue: "vk-bbbb"}
+	if err := st.CreateVirtualKey(vkB); err != nil {
+		t.Fatal(err)
+	}
+	seedPortalLog(t, st, vkA.ID, "m1", "req-a1")
+	seedPortalLog(t, st, vkA.ID, "m1", "req-a2")
+	seedPortalLog(t, st, vkB.ID, "m2", "req-b1")
+
+	if err := st.DB.Create(&store.RequestLogDaily{
+		Day: store.DayKey(time.Now().Unix()), Route: "rt1", Model: "prov1/m1",
+		Provider: "prov1", Status: "success", Total: 99,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	q := "?" + todayQuery()
+	admin := decodeObj(t, do(t, h, "GET", "/api/stats/overview"+q, nil, "test-token"))
+	if total, _ := admin["total"].(float64); total != 99 {
+		t.Fatalf("管理面 total = %v, want 99——rollup 通道没生效，本用例证明不了任何事", admin["total"])
+	}
+
+	stolen := fmt.Sprintf("&vk_id=%d", vkB.ID)
+	rec := doV1(t, h, "GET", "/portal/api/stats/overview"+q+stolen, nil, vkAToken)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("portal overview: %d %s", rec.Code, rec.Body.String())
+	}
+	if total, _ := decodeObj(t, rec)["total"].(float64); total != 2 {
+		t.Errorf("门户 total = %v, want 2（既不可被 vk_id 参数改写，也不可走 rollup）", total)
+	}
+
+	rec = doV1(t, h, "GET", "/portal/api/stats/breakdown"+q+stolen+"&dim=route", nil, vkAToken)
+	for _, it := range decodeArr(t, rec) {
+		if n, _ := it.(map[string]any)["total"].(float64); n == 99 {
+			t.Errorf("按密钥的 breakdown 走了 rollup：%v", it)
+		}
+	}
+}
+
 func TestPortalLogsScopedAndProjected(t *testing.T) {
 	h, st, vkAToken := newTestServerWithStore(t)
 	var vkA store.VirtualKey

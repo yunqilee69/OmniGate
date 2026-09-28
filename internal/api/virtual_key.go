@@ -3,8 +3,10 @@ package api
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/cloudomni/omnigate/internal/store"
 	"github.com/go-chi/chi/v5"
@@ -58,15 +60,35 @@ type VirtualKeyResponse struct {
 	EffectiveWarnPct int `json:"effective_warn_pct"`
 	NotifiedLevel    int `json:"notified_level"`
 	AlertLevel       int `json:"alert_level"`
+
+	// AllowedRoutesInvalid 表示库里的 allowed_routes 无法解析。此时响应不能把空白的
+	// AllowedRoutes 当成「不限路由」——/v1 上 CheckVKRouteAccess 解析失败是直接拒绝该密钥
+	// 的全部逻辑路由，显示成「全部路由」正好说反了。前端据此显式提示配置异常。
+	AllowedRoutesInvalid bool `json:"allowed_routes_invalid,omitempty"`
+}
+
+// maskVKValue 密钥值脱敏。短密钥不能走「截断加省略号」——值本身不足截断长度时会原样输出，
+// 脱敏就失效了；不足 13 位一律全遮，不做长度泄漏之外的任何揭示。
+func maskVKValue(v string) string {
+	if v == "" {
+		return ""
+	}
+	if len(v) > 12 {
+		return v[:12] + "..."
+	}
+	return strings.Repeat("*", len(v))
 }
 
 // toVKResponse 转换为响应体。API 契约为路由名：DB 存 ID 数组，响应还原为名称
 // （已删除的路由 ID 跳过）。
 func (h *VirtualKeyHandler) toVKResponse(vk *store.VirtualKey, includeFullKey bool) VirtualKeyResponse {
 	var allowed []string
+	routesInvalid := false
 	if vk.AllowedRoutes != "" && vk.AllowedRoutes != "[]" {
 		var ids []int64
-		if json.Unmarshal([]byte(vk.AllowedRoutes), &ids) == nil && len(ids) > 0 {
+		if err := json.Unmarshal([]byte(vk.AllowedRoutes), &ids); err != nil {
+			routesInvalid = true
+		} else if len(ids) > 0 {
 			byID := h.routeNameMap()
 			allowed = make([]string, 0, len(ids))
 			for _, id := range ids {
@@ -78,29 +100,30 @@ func (h *VirtualKeyHandler) toVKResponse(vk *store.VirtualKey, includeFullKey bo
 	}
 
 	keyValue := vk.KeyValue
-	if !includeFullKey && len(keyValue) > 12 {
-		keyValue = keyValue[:12] + "..." // 脱敏显示
+	if !includeFullKey {
+		keyValue = maskVKValue(keyValue)
 	}
 
 	warnPct := store.EffectiveWarnPct(vk, h.warnPct())
 
 	return VirtualKeyResponse{
-		ID:               vk.ID,
-		KeyValue:         keyValue,
-		Name:             vk.Name,
-		Status:           vk.Status,
-		RPMLimit:         vk.RPMLimit,
-		TotalBudget:      vk.TotalBudgetUSD,
-		UsedUSD:          vk.UsedUSD,
-		AllowedRoutes:    allowed,
-		TotalRequests:    vk.TotalRequests,
-		LastUsedAt:       vk.LastUsedAt,
-		CreatedAt:        vk.CreatedAt,
-		UpdatedAt:        vk.UpdatedAt,
-		WarnThresholdPct: vk.WarnThresholdPct,
-		EffectiveWarnPct: warnPct,
-		NotifiedLevel:    vk.NotifiedLevel,
-		AlertLevel:       store.AlertLevelOf(vk, warnPct),
+		ID:                   vk.ID,
+		KeyValue:             keyValue,
+		Name:                 vk.Name,
+		Status:               vk.Status,
+		RPMLimit:             vk.RPMLimit,
+		TotalBudget:          vk.TotalBudgetUSD,
+		UsedUSD:              vk.UsedUSD,
+		AllowedRoutes:        allowed,
+		AllowedRoutesInvalid: routesInvalid,
+		TotalRequests:        vk.TotalRequests,
+		LastUsedAt:           vk.LastUsedAt,
+		CreatedAt:            vk.CreatedAt,
+		UpdatedAt:            vk.UpdatedAt,
+		WarnThresholdPct:     vk.WarnThresholdPct,
+		EffectiveWarnPct:     warnPct,
+		NotifiedLevel:        vk.NotifiedLevel,
+		AlertLevel:           store.AlertLevelOf(vk, warnPct),
 	}
 }
 
@@ -109,6 +132,19 @@ func (h *VirtualKeyHandler) toVKResponse(vk *store.VirtualKey, includeFullKey bo
 func validateWarnThresholdPct(pct int) error {
 	if pct < 0 || pct > 99 {
 		return fmt.Errorf("warn_threshold_pct must be 0 (inherit) or between 1 and 99")
+	}
+	return nil
+}
+
+// validateTotalBudget 校验总额度：0=不限额；负数会让硬限（CheckVKBudget 的
+// used >= total）恒成立——该密钥的每个请求都 402，而告警侧却因 total<=0 判为「无限制」
+// 永远不提醒，两边结论相反且都无提示。NaN/Inf 同样拒绝，它们写进库后比较全为假值行为。
+func validateTotalBudget(v float64) error {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return fmt.Errorf("total_budget must be a finite number")
+	}
+	if v < 0 {
+		return fmt.Errorf("total_budget must be >= 0 (0 means unlimited)")
 	}
 	return nil
 }
@@ -160,6 +196,10 @@ func (h *VirtualKeyHandler) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := validateWarnThresholdPct(req.WarnThresholdPct); err != nil {
+		writeErr(w, 400, "invalid_request", err.Error())
+		return
+	}
+	if err := validateTotalBudget(req.TotalBudget); err != nil {
 		writeErr(w, 400, "invalid_request", err.Error())
 		return
 	}
@@ -264,6 +304,10 @@ func (h *VirtualKeyHandler) Update(w http.ResponseWriter, r *http.Request) {
 		vk.RPMLimit = *req.RPMLimit
 	}
 	if req.TotalBudget != nil {
+		if err := validateTotalBudget(*req.TotalBudget); err != nil {
+			writeErr(w, 400, "invalid_request", err.Error())
+			return
+		}
 		vk.TotalBudgetUSD = *req.TotalBudget
 	}
 	if req.WarnThresholdPct != nil {

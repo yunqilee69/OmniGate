@@ -103,9 +103,14 @@ func nonempty(s, fallback string) string {
 	return fallback
 }
 
-// Uninstall bootout 并删除 plist。bootout 会停止当前运行实例（launchd 语义）。
+// Uninstall 停用（disable）并删除 plist，刻意不 bootout。
+//
+// launchd 的 bootout 会立刻终止该 label 下的进程，而在服务里点「关闭自启」时，那个进程正是
+// 当前应答请求的进程——响应还没写完就被自己杀掉，前端只看到网络错误，状态也无从刷新。
+// disable 写入 launchd 的持久禁用记录（下次登录不再加载），当前实例保持运行，与 Linux 侧
+// 语义一致（删除单元也不 --now）。代价是作业仍留在本次登录的 launchd 里，直到注销。
 func Uninstall(name string) error {
-	_, _ = runLaunchctl("bootout", guiTarget(name))
+	_, _ = runLaunchctl("disable", guiTarget(name))
 	if err := os.Remove(plistPath(name)); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove plist: %w", err)
 	}
@@ -118,8 +123,10 @@ func State(name string) Info {
 	_, err := os.Stat(plistPath(name))
 	info.Installed = err == nil
 
+	// plist 是「下次登录是否会被加载」的唯一依据：uninstall 只 disable 不 bootout，
+	// 作业仍留在本次登录的 launchd 里（print 成功），但 plist 已删——不能据此报「已启用」。
 	out, printErr := runLaunchctl("print", guiTarget(name))
-	if printErr == nil {
+	if printErr == nil && info.Installed {
 		info.Enabled = true
 		info.Running = strings.Contains(out, "state = running")
 	}
@@ -142,6 +149,9 @@ func Installed(dbPath string) (bool, string) {
 	info := State(InstanceName(dbPath))
 	if !info.Installed {
 		return false, "未安装"
+	}
+	if info.Enabled {
+		return true, "已启用（launchd）"
 	}
 	return true, "已安装（launchd）"
 }

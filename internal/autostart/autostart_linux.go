@@ -24,12 +24,17 @@ func unitPath(name string) string {
 	return filepath.Join(unitDir(), name+".service")
 }
 
+// systemdEscape 把参数转成可写进 ExecStart 的形式。两层问题要分开处理：
+//   - 分词：含空格/制表符/引号/反斜杠的参数必须整体加引号，引号与反斜杠再自行转义；
+//   - systemd 自身语法：% 是说明符前缀（%i/%h…）、$ 触发变量展开，二者在引号内同样生效，
+//     字面量只能翻倍写。漏掉这层，路径里带 % 或 $ 的实例会让 ExecStart 解析成别的东西——
+//     单元能加载，但开机起不来。
 func systemdEscape(arg string) string {
-	if !strings.ContainsAny(arg, " \t\"\\") {
-		return arg
+	s := strings.NewReplacer(`\`, `\\`, `"`, `\"`, `%`, `%%`, `$`, `$$`).Replace(arg)
+	if strings.ContainsAny(s, " \t\"\\") {
+		return `"` + s + `"`
 	}
-	r := strings.NewReplacer(`\`, `\\`, `"`, `\"`)
-	return `"` + r.Replace(arg) + `"`
+	return s
 }
 
 func systemdUnitContent(c Command) string {

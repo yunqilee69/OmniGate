@@ -79,7 +79,7 @@ web/                   # React 18 + Ant Design 5 + ECharts 前端
   │   ├── pages/       # 管理台：Dashboard、Stats、Routes、Models、Keys、Logs、Settings
   │   ├── portal/      # 只读门户：PortalApp 外壳 + Login/Dashboard/Models/KeyInfo/Logs
   │   ├── components/  # StatusTag、Chart、ModelTestModal、NotifyChannelsPanel、NotificationBell、UpdateChecker
-  │   └── utils/       # format.ts（数字、费用、计数）
+  │   └── utils/       # format.ts（数字、费用、计数）、storage.ts（localStorage 容错封装）
   └── vite.config.ts   # 构建到 internal/webui/dist/，代理 /api、/v1 到 :27777
 docs/
   ├── design.md        # 实体模型、熔断器 FSM、重试策略、schema DDL
@@ -458,6 +458,7 @@ go test -race ./...
 
 - **当前档位不落库**。`alert_level` 由 `used_usd / total_budget_usd + 生效阈值` 实时推导（`store.AlertLevelOf`），落库的 `notified_level` 只表示「已通知到哪一档」，用于抑制重复通知。因此改配额后管理台立刻正确，不需要后台补偿。
 - **超限必须用 `used >= total` 直接比较**，不能按百分比判 100%——费用是浮点累加，`CheckVKBudget` 用的也是 `>=`，两处口径不一致会导致通知文案与实际放行行为打架（`TestAlertLevelMatchesBudgetGate` 锁定该性质）。
+- **额度必须 ≥ 0，0 表示不限额**。`POST/PUT /api/virtual-keys` 走 `validateTotalBudget` 拒绝负数与 NaN/Inf：硬限是 `used >= total`，负额度会让该密钥的每个请求都 402，而告警侧把 `total <= 0` 当「无限制」永不提醒——两边结论相反，且都不给提示。
 
 重新武装（`notified_level` 归零）只发生在 `UpdateVirtualKey`（配额或阈值**实际变化**时）与 `ResetVirtualKeyBudget` 两处写路径；派生档位下降时**不写库**。
 
@@ -468,10 +469,16 @@ go test -race ./...
 三条容易踩的设计约束：
 
 - **告警去重状态不能放在通知表里**。通知行可由用户删除；若靠「查最近一条同 subject 的通知」判断是否需要再通知，删掉即复活、永远删不干净。去重态一律落在被监控实体自己的列上（`virtual_key.notified_level`、`model.notified_status`），通知表只存事实。
-- **模型级 `disabled` 是派生结论**，没有单一写入点：熔断粒度是 模型×密钥 组合，模型不可用 = 绑定密钥全部 `perm_banned`（`store.ModelHealth`，与 `/api/health` 共用）。所以检测放在周期扫描里，只在 `disabled` 与其**真正恢复（`active`）**两个跃迁上记通知；`cooldown`/`no_key` 会自愈或无需处理，记了只会刷屏。恢复判定必须收窄到 `active`——`disabled → cooldown/no_key` 只是换了一种不可用，算作恢复会发出「模型已恢复……0 个密钥可用」这种自相矛盾的通知。
+- **模型级 `disabled` 是派生结论**，没有单一写入点：熔断粒度是 模型×密钥 组合，模型不可用 = 绑定密钥全部 `perm_banned`（`store.ModelHealth`，与 `/api/health` 共用）。所以检测放在周期扫描里，只在 `disabled` 与其**真正恢复（`active`）**两个跃迁上记通知；`cooldown`/`no_key` 会自愈或无需处理，记了只会刷屏。恢复判定必须收窄到 `active`——`disabled → cooldown/no_key` 只是换了一种不可用，算作恢复会发出「模型已恢复……0 个密钥可用」这种自相矛盾的通知。绑定关系还要按 `key.ProviderID == model.ProviderID` 过滤（`LoadModelHealthAt`），与 `router.Selector` 同口径：跨提供商的 `model_key` 行路由那边根本不收，这里若收了就会得出「模型可用」而实际一个密钥都选不出来。
 - **全局 `quota.warn_pct` 也是档位输入，改它要重新武装**。重新武装（`notified_level` 归零）发生在三处写路径：`UpdateVirtualKey`（该密钥配额/阈值实际变化）、`ResetVirtualKeyBudget`、以及 `PUT /api/settings` 里全局阈值**上调**时（`store.RearmInheritedQuotaAlerts`，只清继承全局阈值的密钥）。阈值上调会让派生档位下降且刻意不落库，漏掉这一处，继承全局阈值的密钥再次越线时会永久静默；下调不需要（档位只会上升，会自然通知）。
 
 配额类事件受 `quota.alert_enabled` 管（关掉后站内与外发一起停）；模型类受 `notify.model_health_enabled` 管。通知表按 `store.NotificationKeepRows`（500 条）在每小时清理循环里剪枝，不单独开保留期配置。
+
+三处容易踩的细节：
+
+- **去重态的写入是 CAS，不是覆盖**。扫描器用 `SetVKNotifiedLevelIf(id, 读到的档位, 读到的时刻, 新档位, 新时刻)`（`WHERE notified_level=? AND notified_at=?`）：扫描读到 `notified_level=2` 后、回写之前，管理员提额触发的重新武装可能已经把它归零，无条件回写等于用一份陈旧读数把刚归零的密钥重新压住、此后永不通知。三条重新武装路径都会改这一对值，所以 CAS 不需要给表加版本列；写入落空只跳过推进（通知已落库），下轮按需重发。
+- **剪枝按已读/未读分别计数**。按总行数一刀切时，较早的未读通知会被较新的已读通知挤出窗口，用户还没打开抽屉就没了；分开后未读只有在自身积压超过 keep 时才丢最旧的，总量上限 2×keep。
+- **停机中断的投递不算失败**。`notify.Checker.deliver` 在 `ctx.Err() != nil` 时直接返回，不写渠道结果、也不记 `quota.delivery_failed`——否则每次正常重启都会留下一批假告警，渠道行的「最近一次结果」也被无端涂成失败。
 
 ### 版本自检与自更新
 
@@ -479,7 +486,7 @@ go test -race ./...
 
 三条容易踩的设计约束：
 
-- **一键更新是"替换运行中的可执行文件"，安全性靠 fail-closed 校验**。顺序固定为：下载归档 → 校 sha256 → 解压 → 写同目录临时文件 → 旧版改名 `.bak` → `rename` 上位（同文件系统内原子，运行中的进程仍持有旧 inode）。校验条目缺失或哈希不符一律拒绝写入，绝不"先装上再说"。Windows 直接不提供（运行中的 exe 不可替换），`update.Info.ApplyHint` 给替代命令。
+- **一键更新是"替换运行中的可执行文件"，安全性靠 fail-closed 校验**。顺序固定为：下载归档 → 校 sha256 → 解压 → 写同目录临时文件 → 旧版改名 `.bak` → `rename` 上位（同文件系统内原子，运行中的进程仍持有旧 inode）。校验条目缺失或哈希不符一律拒绝写入，绝不"先装上再说"。临时文件走 `writeFileSync`：先 `fsync` 再让 rename 上位（否则断电后可能改名已生效而内容还在页缓存），任一步失败都删掉半成品，并顺手清理 1 小时以上、进程被杀的残留 `.new-*`（同目录可能另有实例在更新，新的不动）。Windows 直接不提供（运行中的 exe 不可替换），`update.Info.ApplyHint` 给替代命令。
 - **自动重启分两种运行方式**。后台守护进程拉一个 `start --wait-pid <旧PID>` 的助手进程，等旧进程释放端口后再起服务；`--child` 派生出的真正守护进程会继承该参数，所以那个等待必须用 `!isChild` 关掉，否则会白等一轮。开机自启托管的进程走另一条：单元文件注入 `OMNIGATE_SUPERVISED`（见下），更新后以非零码退出，由 systemd `Restart=on-failure` / launchd `KeepAlive(SuccessfulExit=false)` 拉起新二进制。两者都不是的手动前台进程（`start.sh` 开发实例）不做自动重启，只提示用户自己重启。
 - **本地构建的 `dev` 版本不可比，因此不亮红点**。semver 解析失败的当前版本一律 `UpdateAvailable=false`，否则开发期会被常驻红点骚扰；但 `CanApply` 仍为 true，保留"手动装最新发布版"的能力。同号预发布（`v1.1.0-rc.1` vs `1.1.0-rc.1`）也不视为升级目标。
 
@@ -493,20 +500,27 @@ go test -race ./...
 
 ### 开机自启（三端用户级）
 
-`omnigate autostart <install|uninstall|status>` 与管理台「设置 → 开机自启」两条通道共用 `internal/autostart`：Linux 写 systemd user unit，macOS 写 LaunchAgent plist，Windows 写 HKCU Run 键。两条容易踩的设计约束：
+`omnigate autostart <install|uninstall|status>` 与管理台「设置 → 开机自启」两条通道共用 `internal/autostart`：Linux 写 systemd user unit，macOS 写 LaunchAgent plist，Windows 写 HKCU Run 键。三条容易踩的设计约束：
 
 - **注册内容必须带本实例的真实参数（绝对路径）**。自启进程的工作目录由管理器决定（`$HOME` / `/` / `System32`），所以 `--db/--config/--log` 一律 `filepath.Abs` 后嵌入，否则开机时会解析到别处、打开另一个数据库；实例名由 db 路径派生，参数缺失会让「注册的单元」与「实际运行的实例」对不上。API 通道通过 `api.WithAutostartCommand` 拿到 main 注入的构造器，与 CLI 产出一致的 ExecStart。
 - **托管的进程与已有实例撞 PID 时必须以退出码 0 结束**。单元带 `Restart=on-failure`（launchd 是 `KeepAlive(SuccessfulExit=false)`），若在服务运行中点「开启自启」，被拉起的进程发现 PID 已被占用后按错误退出，会被管理器每 3 秒重拉一次，形成重启风暴。因此单元注入 `OMNIGATE_SUPERVISED`，`main` 据此在这个分支 `os.Exit(0)`（手动 `omnigate start` 仍非零退出，脚本可据此判断）；同一个标记也让更新后能非零退出交给管理器重启。
+- **写进单元的每一个参数都要过 systemd 自己的语法**。路径里的空格只是分词问题，引号能解决；`%`（说明符前缀，`%i`/`%h`）、`$`（变量展开）在引号内同样生效，字面量只能翻倍写。`systemdEscape` 两层都处理，漏了第二种会写出一个「能加载、开机起不来」的单元。
+
+两处容易踩的细节：
+
+- **只读子命令不读可写配置**。`status`/`uninstall` 用 `config.LoadBootstrapExisting`：`LoadBootstrap` 在文件缺失时会生成默认模板，查一眼状态不该在用户主目录里顺手写下 `config.yaml` 与它的目录。
+- **macOS 的 uninstall 不做 `bootout`**（改为 `launchctl disable` + 删 plist）。`bootout` 会立刻杀掉该 label 下的进程，而在服务里点「关闭自启」时那正是当前应答的进程——响应还没写完就被自己杀掉。`disable` 写的是持久禁用记录，下次登录不再加载，当前实例继续运行，与 Linux 侧「删单元不 --now」一致；因此 `State` 也只认 plist 判断 `Enabled`（作业会留在本次登录的 launchd 里直到注销）。
 
 ### 密钥门户（只读）
 
 管理员在管理台新建虚拟密钥后把密钥交给使用者，使用者访问 `/portal` 用它登录，只能查看：该密钥的用量仪表盘、可调用的模型与路由（含价格）、密钥自身信息、该密钥自己的请求日志。全站无任何写入口。前端与管理台共用同一份构建产物，`web/src/main.tsx` 按 `location.pathname` 分流（`/portal*` → `PortalApp`，其余 → 管理台）。
 
-三条容易踩的设计约束：
+四条容易踩的设计约束：
 
 - **门户只挂 `VKAuthMiddleware`，不挂限流与配额中间件**。用密钥原文直接作 Bearer（`localStorage['portal_key']`），不新增会话存储；`/v1` 上的 `VKRateLimitMiddleware`/`VKBudgetMiddleware` 刻意不加，否则被限流或超额时用户连自己的用量和配额都看不到——门户恰恰要在那时能打开。同理，`TestPortalNotBlockedByBudgetOrRateLimit` 锁定该性质，而超额密钥在 `/v1` 上仍是 402。
-- **按密钥的统计必须走原始 `request_log` 表**。预聚合表 `request_log_daily` 没有 `vk_id` 列，所以 `statsFilter.vkID>0` 时 `writeStatsOverview`/`writeStatsBreakdown` 强制跳过 rollup；`vkID` 只由服务端从鉴权上下文注入，绝不从查询串解析（否则可拿别人的 `vk_id` 查用量，`TestPortalStatsScopedToVK` 锁定）。
+- **按密钥的统计必须走原始 `request_log` 表**。预聚合表 `request_log_daily` 没有 `vk_id` 列，所以 `statsFilter.vkID>0` 时 `writeStatsOverview`/`writeStatsBreakdown` 强制跳过 rollup；`vkID` 只由服务端从鉴权上下文注入，绝不从查询串解析（否则可拿别人的 `vk_id` 查用量）。`TestPortalStatsIgnoresQueryVKID` 同时锁这两条：它在聚合表里放一个明显偏大的数，先验证管理面同区间确实读到它（证明 rollup 通道可用），再验证门户既不受查询串里的 `vk_id` 影响、也没走聚合表。
 - **门户日志与模型列表刻意收窄投影**。日志不返回上游密钥身份（`key_id`/`key_name`/`key_value_masked`）与 `vk_name`，但保留 `error_body`（调用方在失败响应里本来就看得到上游报错）；`breakdown` 维度白名单排除了 `key`（会暴露上游密钥身份）。模型列表按 `allowed_routes` 真实生效口径过滤：受限密钥不列 `provider/model` 直达 id，因为直达在路由解析里是合成 `Route.ID=0`，受限必被 403，列出来就是骗人。
+- **密钥值一律脱敏，白名单损坏要显式提示**。`toVKResponse(includeFullKey=false)` 走 `maskVKValue`：短密钥不能沿用「截断 12 位 + 省略号」，值本身不足长度时会原样输出，脱敏等于失效（不足 13 位全遮）。`allowed_routes` 解析失败时响应置 `allowed_routes_invalid`——此时 `allowed_routes` 为空但**不是**不限路由（`/v1` 上 `CheckVKRouteAccess` 解析失败会拒绝该密钥的全部逻辑路由），显示成「全部路由」正好说反；管理台列表与门户密钥页据此都渲染「配置异常」。
 
 ---
 

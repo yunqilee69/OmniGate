@@ -1,7 +1,9 @@
 // 门户专用 API 客户端：与管理台的 admin_token 完全隔离，独立存储虚拟密钥原文。
 // 密钥即凭证——后端 /portal/api 只挂 VKAuthMiddleware，每个请求都以 Bearer 携带。
+import { readLocal, removeLocal, writeLocal } from '../utils/storage'
+
 const KEY_STORAGE = 'portal_key'
-let key = localStorage.getItem(KEY_STORAGE) ?? ''
+let key = readLocal(KEY_STORAGE) ?? ''
 
 /** 门户页面路径（window.location 不含 React Router basename）。 */
 export function portalPath(path: string): string {
@@ -41,10 +43,10 @@ export async function portalApi<T = any>(method: string, path: string): Promise<
 
 export const setPortalKey = (k: string) => {
   key = k
-  localStorage.setItem(KEY_STORAGE, k)
+  writeLocal(KEY_STORAGE, k)
 }
 export const clearPortalKey = () => {
   key = ''
-  localStorage.removeItem(KEY_STORAGE)
+  removeLocal(KEY_STORAGE)
 }
 export const getPortalKey = () => key

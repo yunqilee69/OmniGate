@@ -74,10 +74,17 @@ type ModelHealthSnapshot struct {
 	BansByModel map[int64]map[int64]ModelKeyBan
 }
 
-// LoadModelHealth 加载全量模型健康判定所需的输入。
+// LoadModelHealth 加载全量模型健康判定所需的输入，用当前时间判定冷却是否到期。
 func (s *Store) LoadModelHealth() (*ModelHealthSnapshot, error) {
+	return s.LoadModelHealthAt(time.Now().Unix())
+}
+
+// LoadModelHealthAt 是 LoadModelHealth 的可注入时钟版本：冷却阶梯有 30s/1m/3m 三档，
+// 判定结果完全依赖「现在几点」，调用方（通知扫描）必须能传自己的时钟，否则测试里
+// 注入的时间与这里读到的真实时间对不上，cooldown 用例实际考的会是「冷却已到期」。
+func (s *Store) LoadModelHealthAt(now int64) (*ModelHealthSnapshot, error) {
 	snap := &ModelHealthSnapshot{
-		Now:         time.Now().Unix(),
+		Now:         now,
 		KeysByModel: map[int64][]ApiKey{},
 		BansByModel: map[int64]map[int64]ModelKeyBan{},
 	}
@@ -112,10 +119,22 @@ func (s *Store) LoadModelHealth() (*ModelHealthSnapshot, error) {
 	for _, k := range snap.Keys {
 		keyByID[k.ID] = k
 	}
+	modelByID := make(map[int64]Model, len(snap.Models))
+	for _, m := range snap.Models {
+		modelByID[m.ID] = m
+	}
 	for _, mk := range mks {
-		if k, ok := keyByID[mk.KeyID]; ok {
-			snap.KeysByModel[mk.ModelID] = append(snap.KeysByModel[mk.ModelID], k)
+		k, ok := keyByID[mk.KeyID]
+		if !ok {
+			continue
 		}
+		// 与路由选择同口径：跨提供商的密钥绑定不算数（router.Selector 也只收
+		// key.ProviderID == model.ProviderID 的绑定），否则会得出「模型可用」而实际
+		// 一个密钥都选不出来——两条路径的结论必须一致。
+		if m, ok := modelByID[mk.ModelID]; !ok || k.ProviderID != m.ProviderID {
+			continue
+		}
+		snap.KeysByModel[mk.ModelID] = append(snap.KeysByModel[mk.ModelID], k)
 	}
 	return snap, nil
 }

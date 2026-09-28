@@ -140,9 +140,9 @@ func TestCheckModelHealthRecoveryRequiresActive(t *testing.T) {
 		t.Fatalf("notified_status = %q, want disabled", got)
 	}
 
-	// 换成「全部冷却中」：模型仍不可用，不该宣告恢复。
-	// 注意 LoadModelHealth 用的是真实时钟（非 harness 注入时间），冷却截止必须取未来的真实时间。
-	future := time.Now().Unix() + 3600
+	// 换成「全部冷却中」：模型仍不可用，不该宣告恢复。扫描器用的是注入时钟
+	// （LoadModelHealthAt），所以冷却截止要相对 harness 的假时间取未来，才落在冷却期内。
+	future := int64(harnessNowUnix) + 3600
 	h.unbanKey(m.ID, keys[0].ID)
 	h.unbanKey(m.ID, keys[1].ID)
 	h.banKey(m.ID, keys[0].ID, "temp_banned", future, 1, "timeout")

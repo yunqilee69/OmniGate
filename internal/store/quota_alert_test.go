@@ -398,3 +398,45 @@ func TestRearmInheritedQuotaAlerts(t *testing.T) {
 		t.Errorf("从未通知过的密钥保持 0: %+v", got)
 	}
 }
+
+// TestSetVKNotifiedLevelIfGuardsStaleRead 锁定「只覆盖读到的那份值」的 CAS 语义：
+// 扫描期间管理员提额触发了重新武装，扫描不能再拿陈旧的档位把去重态写回去。
+func TestSetVKNotifiedLevelIfGuardsStaleRead(t *testing.T) {
+	db := setupTestDB(t)
+	defer db.Close()
+
+	vk := &VirtualKey{Name: "n", TotalBudgetUSD: 10, Status: "active"}
+	if err := db.CreateVirtualKey(vk); err != nil {
+		t.Fatal(err)
+	}
+	// 扫描读到的快照：已通知到超限档，时间 t1
+	if err := db.SetVKNotifiedLevel(vk.ID, AlertLevelExceeded, 1700000000); err != nil {
+		t.Fatal(err)
+	}
+
+	// 没被打断时正常推进
+	ok, err := db.SetVKNotifiedLevelIf(vk.ID, AlertLevelExceeded, 1700000000, AlertLevelExceeded, 1700000060)
+	if err != nil || !ok {
+		t.Fatalf("无并发改写时应写入成功: ok=%v err=%v", ok, err)
+	}
+	got, _ := db.GetVirtualKey(vk.ID)
+	if got.NotifiedAt != 1700000060 {
+		t.Fatalf("notified_at = %d, want 1700000060", got.NotifiedAt)
+	}
+
+	// 模拟扫描期间的重新武装：值被改成 (0,0)，扫描仍持旧读数 → 必须落空
+	if err := db.SetVKNotifiedLevel(vk.ID, AlertLevelOK, 0); err != nil {
+		t.Fatal(err)
+	}
+	ok, err = db.SetVKNotifiedLevelIf(vk.ID, AlertLevelExceeded, 1700000060, AlertLevelExceeded, 1700000120)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok {
+		t.Error("去重态已被并发改写，陈旧写入必须落空")
+	}
+	got, _ = db.GetVirtualKey(vk.ID)
+	if got.NotifiedLevel != AlertLevelOK || got.NotifiedAt != 0 {
+		t.Fatalf("重新武装的结果被覆盖: %+v", got)
+	}
+}

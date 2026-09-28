@@ -16,6 +16,9 @@ interface VirtualKey {
   total_budget: number
   used_usd: number
   allowed_routes: string[]
+  // true=白名单存的是无法解析的值：此时 allowed_routes 为空，但**不是**不限路由
+  // （/v1 会拒绝该密钥的全部路由），列表里必须显式提示而不是显示「全部」。
+  allowed_routes_invalid?: boolean
   created_at: number
   updated_at: string
   total_requests: number
@@ -286,7 +289,14 @@ export default function VirtualKeys() {
     {
       title: '允许路由',
       dataIndex: 'allowed_routes',
-      render: (routeNames: string[]) => {
+      render: (routeNames: string[], rec: VirtualKey) => {
+        if (rec.allowed_routes_invalid) {
+          return (
+            <Tooltip title="白名单存储值无法解析，该密钥的调用会被全部拒绝。请重新编辑并保存以修复。">
+              <Tag color="error">配置异常</Tag>
+            </Tooltip>
+          )
+        }
         if (!routeNames || routeNames.length === 0) {
           return <span style={{ color: '#999' }}>全部</span>
         }

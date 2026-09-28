@@ -16,6 +16,10 @@ func TestSystemdEscape(t *testing.T) {
 		{`say "hi"`, `"say \"hi\""`},
 		{`C:\path`, `"C:\\path"`},
 		{"a\tb", `"a	b"`},
+		// systemd 自身语法：% 是说明符前缀、$ 触发变量展开，引号挡不住，只能翻倍
+		{"/opt/100%/omnigate", "/opt/100%%/omnigate"},
+		{"/home/$USER/omnigate", "/home/$$USER/omnigate"},
+		{"/tmp/a b%$c", `"/tmp/a b%%$$c"`},
 	}
 	for _, tt := range tests {
 		if got := systemdEscape(tt.in); got != tt.want {

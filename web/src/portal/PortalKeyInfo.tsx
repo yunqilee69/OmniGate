@@ -1,4 +1,4 @@
-import { Button, Card, Descriptions, Progress, Space, Tag, Typography } from 'antd'
+import { Button, Card, Descriptions, Progress, Space, Tag, Tooltip, Typography } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
 import { formatCost } from '../utils/format'
 import { useMe } from './PortalContext'
@@ -64,7 +64,11 @@ export default function PortalKeyInfo() {
           </Descriptions.Item>
           <Descriptions.Item label="累计请求">{me.total_requests || 0} 次</Descriptions.Item>
           <Descriptions.Item label="允许的路由" span={2}>
-            {me.allowed_routes && me.allowed_routes.length > 0 ? (
+            {me.allowed_routes_invalid ? (
+              <Tooltip title="密钥的路由白名单存储值无法解析，实际调用会被拒绝。请联系管理员重新设置。">
+                <Tag color="error">配置异常</Tag>
+              </Tooltip>
+            ) : me.allowed_routes && me.allowed_routes.length > 0 ? (
               <Space size={[0, 4]} wrap>
                 {me.allowed_routes.map((n) => (
                   <Tag key={n}>{n}</Tag>

@@ -623,3 +623,88 @@ func TestRunScansOnBootThenHonoursInterval(t *testing.T) {
 		t.Fatal("Run 未随 ctx 取消退出")
 	}
 }
+
+// TestDeliveryCancelledByCtxNotRecordedAsFailure 停机时被 ctx 中断的在途投递不算失败。
+// 记成 delivery_failed 会让每次正常重启都留下一批假告警，渠道行的最近结果也被涂成 error。
+func TestDeliveryCancelledByCtxNotRecordedAsFailure(t *testing.T) {
+	f, err := os.CreateTemp("", "omnigate-notify-cancel-*.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	st, err := store.Open(f.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = st.Close()
+		_ = os.Remove(f.Name())
+	})
+	rt, err := config.NewRuntimeManager(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	entered := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 必须先把 body 读完：服务端只在 body 消费完后才启动后台读来探测客户端断开，
+		// 否则 r.Context() 永远不取消，httptest.Server.Close 会挂死。
+		_, _ = io.ReadAll(r.Body)
+		select {
+		case <-entered:
+		default:
+			close(entered)
+		}
+		select {
+		case <-r.Context().Done(): // 客户端取消：不发响应，让 Do 以 context canceled 收场
+		case <-time.After(3 * time.Second): // 兜底，避免任何情况下挂死 cleanup
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	ch := &store.NotifyChannel{Name: "slow", Type: TypeWebhook, URL: srv.URL, Enabled: true}
+	if err := st.CreateNotifyChannel(ch); err != nil {
+		t.Fatal(err)
+	}
+	vk := &store.VirtualKey{Name: "vk", Status: "active", TotalBudgetUSD: 10, UsedUSD: 9.5}
+	if err := st.CreateVirtualKey(vk); err != nil {
+		t.Fatal(err)
+	}
+
+	ck := New(st, rt)
+	ck.now = func() time.Time { return time.Unix(harnessNowUnix, 0) }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- ck.CheckOnce(ctx) }()
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		cancel()
+		t.Fatal("投递未发起")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("CheckOnce 未随 ctx 取消返回")
+	}
+
+	var rows []store.Notification
+	if err := st.DB.Where("type = ?", store.NotifyTypeQuotaDeliveryFailed).Find(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 0 {
+		t.Errorf("取消不该记投递失败，实际 %d 条: %+v", len(rows), rows[0])
+	}
+
+	var row store.NotifyChannel
+	if err := st.DB.First(&row, ch.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if row.LastStatus == "error" {
+		t.Error("渠道最近结果不该被涂成 error")
+	}
+}

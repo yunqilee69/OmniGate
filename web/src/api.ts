@@ -1,4 +1,6 @@
-let token = localStorage.getItem('admin_token') ?? ''
+import { readLocal, removeLocal, writeLocal } from './utils/storage'
+
+let token = readLocal('admin_token') ?? ''
 
 /** 管理台页面路径（window.location 不含 React Router basename）。 */
 export function uiPath(path: string): string {
@@ -39,10 +41,10 @@ export async function api<T = any>(method: string, path: string, body?: any): Pr
 
 export const setToken = (t: string) => {
   token = t
-  localStorage.setItem('admin_token', t)
+  writeLocal('admin_token', t)
 }
 export const clearToken = () => {
   token = ''
-  localStorage.removeItem('admin_token')
+  removeLocal('admin_token')
 }
 export const getToken = () => token

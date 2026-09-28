@@ -75,15 +75,27 @@ func (s *Store) DeleteReadNotifications() (int64, error) {
 	return res.RowsAffected, res.Error
 }
 
-// PruneNotifications 只保留最新 keep 条，其余删除。通知由低频事件产生，量级极小，
+// PruneNotifications 剪枝：已读与未读各自保留最新 keep 条。通知由低频事件产生，量级极小，
 // 用固定条数上限兜住增长，不给它单独开一个保留期配置。
+//
+// 已读与未读分开计数，是因为按总行数一刀切会让未读通知被更新的已读通知挤出窗口后静默消失：
+// 用户刚打开抽屉前，一条还没看的告警就被清掉了。分开后未读只有在自身积压超过 keep 时才会
+// 丢最旧的几条（上限 2×keep 行，量级依旧可忽略）。
 func (s *Store) PruneNotifications(keep int) (int64, error) {
 	if keep <= 0 {
 		return 0, nil
 	}
-	res := s.DB.Exec(
-		"DELETE FROM notification WHERE id NOT IN (SELECT id FROM notification ORDER BY id DESC LIMIT ?)", keep)
-	return res.RowsAffected, res.Error
+	var deleted int64
+	for _, class := range []string{"read_at > 0", "read_at = 0"} {
+		res := s.DB.Exec(
+			"DELETE FROM notification WHERE "+class+
+				" AND id NOT IN (SELECT id FROM notification WHERE "+class+" ORDER BY id DESC LIMIT ?)", keep)
+		if res.Error != nil {
+			return deleted, res.Error
+		}
+		deleted += res.RowsAffected
+	}
+	return deleted, nil
 }
 
 // SetModelNotifiedStatus 记录模型的通知去重态（” 或 'disabled'）。

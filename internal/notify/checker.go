@@ -136,8 +136,14 @@ func (c *Checker) CheckOnce(ctx context.Context) error {
 				"err", err, "vk_id", vk.ID, "vk_name", vk.Name, "level", level)
 			continue
 		}
-		if err := c.st.SetVKNotifiedLevel(vk.ID, level, nowUnix); err != nil {
+		if ok, err := c.st.SetVKNotifiedLevelIf(
+			vk.ID, vk.NotifiedLevel, vk.NotifiedAt, level, nowUnix); err != nil {
 			slog.Warn("record vk notified level failed", "err", err, "vk_id", vk.ID)
+		} else if !ok {
+			// 读到的去重态在扫描期间被改过（多半是管理员提额/重置触发的重新武装）：
+			// 不推进档位，以免用一份陈旧读数把刚归零的密钥重新压住。
+			slog.Info("vk alerted level changed during scan, skip advancing dedup state",
+				"vk_id", vk.ID, "vk_name", vk.Name, "level", level)
 		}
 
 		if len(channels) > 0 {
@@ -161,7 +167,7 @@ func (c *Checker) CheckModelHealth() error {
 	if !c.rt.Snapshot().NotifyModelHealthEnabled {
 		return nil
 	}
-	snap, err := c.st.LoadModelHealth()
+	snap, err := c.st.LoadModelHealthAt(c.now().Unix())
 	if err != nil {
 		return fmt.Errorf("load model health: %w", err)
 	}
@@ -193,10 +199,19 @@ func (c *Checker) announceModel(snap *store.ModelHealthSnapshot, m store.Model, 
 }
 
 // deliver 向全部启用渠道外发；结果写回渠道行，失败的另记一条站内通知。
+//
+// 因停机/取消而中断的投递不算失败：ctx 已结束说明是进程在收摊，此时把在途请求记成
+// error 会给每次正常重启都留下一批假的 quota.delivery_failed 通知，渠道的最近一次
+// 投递结果也被无端涂成失败。
 func (c *Checker) deliver(ctx context.Context, channels []store.NotifyChannel, msg Message, now time.Time) {
 	nowUnix := now.Unix()
 	for _, ch := range channels {
 		res := Send(ctx, ChannelFromStore(ch), msg)
+		if ctx.Err() != nil {
+			slog.Info("quota alert delivery interrupted by shutdown, not recorded as failure",
+				"channel_id", ch.ID, "channel", ch.Name, "err", ctx.Err())
+			return
+		}
 		status, errMsg := "ok", ""
 		if !res.OK {
 			status, errMsg = "error", res.Error

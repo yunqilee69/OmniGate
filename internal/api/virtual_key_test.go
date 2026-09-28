@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -350,5 +351,115 @@ func TestVirtualKeyRevealKey(t *testing.T) {
 
 	if resp["key_value"] != vk.KeyValue {
 		t.Error("full key_value should be revealed")
+	}
+}
+
+// TestVKShortKeyNeverReturnedInFull 锁定脱敏对短密钥同样生效：截断式脱敏在
+// len(key_value) <= 12 时会原样返回原文（门户 /me 正是传 includeFullKey=false），
+// 等于把密钥明文交给任何拿到该密钥的人。
+func TestVKShortKeyNeverReturnedInFull(t *testing.T) {
+	db := setupTestDB(t)
+	defer db.Close()
+
+	handler := NewVirtualKeyHandler(db, nil)
+	vk := &store.VirtualKey{Name: "short", Status: "active", KeyValue: "vk-abcd"}
+	if err := db.CreateVirtualKey(vk); err != nil {
+		t.Fatal(err)
+	}
+
+	got := handler.toVKResponse(vk, false)
+	if got.KeyValue == vk.KeyValue {
+		t.Fatalf("短密钥被原样返回：%q", got.KeyValue)
+	}
+	if got.KeyValue != "*******" {
+		t.Errorf("masked = %q, want %q", got.KeyValue, "*******")
+	}
+
+	// 创建时仍须给出完整值（否则用户拿不到密钥）
+	if full := handler.toVKResponse(vk, true); full.KeyValue != vk.KeyValue {
+		t.Errorf("includeFullKey=true 应返回原文，got %q", full.KeyValue)
+	}
+}
+
+// TestVKAllowedRoutesInvalidFlag 锁「白名单损坏」与「不限路由」在响应里可区分：
+// 前者在 /v1 上会被全部拒绝，显示成不限路由是反的。
+func TestVKAllowedRoutesInvalidFlag(t *testing.T) {
+	db := setupTestDB(t)
+	defer db.Close()
+
+	handler := NewVirtualKeyHandler(db, nil)
+
+	broken := &store.VirtualKey{Name: "broken", Status: "active", AllowedRoutes: "{not-json"}
+	if err := db.CreateVirtualKey(broken); err != nil {
+		t.Fatal(err)
+	}
+	resp := handler.toVKResponse(broken, false)
+	if !resp.AllowedRoutesInvalid {
+		t.Error("损坏的 allowed_routes 应置 allowed_routes_invalid")
+	}
+	if len(resp.AllowedRoutes) != 0 {
+		t.Errorf("损坏的白名单不应解析出路由：%v", resp.AllowedRoutes)
+	}
+
+	// 正常密钥不受影响：不限路由与受限路由都不该被标记为损坏
+	open := &store.VirtualKey{Name: "open", Status: "active", AllowedRoutes: "[]"}
+	if err := db.CreateVirtualKey(open); err != nil {
+		t.Fatal(err)
+	}
+	if got := handler.toVKResponse(open, false); got.AllowedRoutesInvalid {
+		t.Error("[] 表示不限路由，不应标记为损坏")
+	}
+}
+
+// TestVirtualKeyRejectsNegativeBudget 负额度必须拒绝：硬限用 used >= total，
+// 负数会让该密钥的每个请求都 402，而告警侧按 total<=0 当成不限额永远不提醒。
+func TestVirtualKeyRejectsNegativeBudget(t *testing.T) {
+	db := setupTestDB(t)
+	defer db.Close()
+
+	handler := NewVirtualKeyHandler(db, nil)
+
+	body, _ := json.Marshal(CreateVirtualKeyRequest{Name: "neg", TotalBudget: -5})
+	w := httptest.NewRecorder()
+	handler.Create(w, httptest.NewRequest("POST", "/api/virtual-keys", bytes.NewReader(body)))
+	if w.Code != 400 {
+		t.Errorf("创建负额度: got %d, want 400 (%s)", w.Code, w.Body.String())
+	}
+
+	vk := &store.VirtualKey{Name: "ok", Status: "active"}
+	if err := db.CreateVirtualKey(vk); err != nil {
+		t.Fatal(err)
+	}
+	neg := -1.0
+	body, _ = json.Marshal(UpdateVirtualKeyRequest{TotalBudget: &neg})
+	w = httptest.NewRecorder()
+	r := withURLParam(httptest.NewRequest("PUT", "/api/virtual-keys/1", bytes.NewReader(body)), "id", "1")
+	handler.Update(w, r)
+	if w.Code != 400 {
+		t.Errorf("更新为负额度: got %d, want 400 (%s)", w.Code, w.Body.String())
+	}
+
+	// 0 = 不限额，必须放行
+	zero := 0.0
+	body, _ = json.Marshal(UpdateVirtualKeyRequest{TotalBudget: &zero})
+	w = httptest.NewRecorder()
+	r = withURLParam(httptest.NewRequest("PUT", "/api/virtual-keys/1", bytes.NewReader(body)), "id", "1")
+	handler.Update(w, r)
+	if w.Code != 200 {
+		t.Errorf("0 表示不限额: got %d, want 200 (%s)", w.Code, w.Body.String())
+	}
+}
+
+// TestValidateTotalBudgetRejectsNonFinite 非有限值写进库后所有比较行为都不确定，直接拒绝。
+func TestValidateTotalBudgetRejectsNonFinite(t *testing.T) {
+	for _, v := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), -0.01} {
+		if err := validateTotalBudget(v); err == nil {
+			t.Errorf("validateTotalBudget(%v) = nil, want error", v)
+		}
+	}
+	for _, v := range []float64{0, 0.01, 100} {
+		if err := validateTotalBudget(v); err != nil {
+			t.Errorf("validateTotalBudget(%v) = %v, want nil", v, err)
+		}
 	}
 }

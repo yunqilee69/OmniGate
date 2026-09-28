@@ -10,6 +10,9 @@ export interface PortalKeyInfo {
   used_usd: number
   // 不限路由时后端返回 null（不是空数组）：null/[] 都表示不限制。
   allowed_routes: string[] | null
+  // true=白名单存的是一个无法解析的值，此时 allowed_routes 为空但**不代表不限路由**：
+  // /v1 会拒绝该密钥的全部路由，页面必须显式提示，不能显示成「全部路由」。
+  allowed_routes_invalid?: boolean
   total_requests: number
   last_used_at: number
   created_at: number

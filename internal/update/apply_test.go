@@ -413,3 +413,72 @@ func assertUntouched(t *testing.T, exe string) {
 		t.Error("no backup should be created when the update fails")
 	}
 }
+
+// TestWriteFileSyncCleansUpOnFailure 写盘失败不能留半成品：更新会在可执行文件同目录
+// 落 *.new-<pid>（同目录才能 rename 原子替换），中途失败留下一个像二进制的残骸，
+// 用户下次看到会以为是可用的新版本。
+func TestWriteFileSyncCleansUpOnFailure(t *testing.T) {
+	dir := t.TempDir()
+	// 目标是目录：OpenFile 会失败，不该有心跳残留
+	target := filepath.Join(dir, "as-dir")
+	if err := os.Mkdir(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFileSync(target, []byte("x"), 0o755); err == nil {
+		t.Error("写入目录应当报错")
+	}
+	if _, err := os.Stat(target); err != nil {
+		t.Errorf("已存在的目录不应被删除: %v", err)
+	}
+}
+
+// TestWriteFileSyncWritesAndSyncs 正常路径：内容、权限都对。
+func TestWriteFileSyncWritesAndSyncs(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "omnigate.new-1")
+	if err := writeFileSync(path, []byte("binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "binary" {
+		t.Errorf("内容 = %q, want binary", got)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o755 {
+		t.Errorf("权限 = %v, want 0755（umask 不该削掉可执行位）", info.Mode().Perm())
+	}
+}
+
+// TestSweepStaleTempFiles 只清陈旧残骸：可能另有实例正在更新，正在写的临时文件不能碰。
+func TestSweepStaleTempFiles(t *testing.T) {
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "omnigate")
+	stale := exe + ".new-999999"
+	fresh := exe + ".new-" + fmt.Sprint(os.Getpid())
+	other := filepath.Join(dir, "omnigate.bak")
+	for _, p := range []string{stale, fresh, other} {
+		if err := os.WriteFile(p, []byte("x"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(stale, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	sweepStaleTempFiles(exe)
+
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Errorf("陈旧临时文件应被清除: %v", err)
+	}
+	for _, p := range []string{fresh, other} {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("%s 不该被删: %v", filepath.Base(p), err)
+		}
+	}
+}

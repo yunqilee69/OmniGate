@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // ErrNoUpdate 表示没有可用的目标版本（已是最新或本地版本更新），API 层映射为 409。
@@ -150,12 +151,9 @@ func (c *Checker) applyBinary(ctx context.Context, tag string) (string, error) {
 	}
 
 	tmp := fmt.Sprintf("%s.new-%d", exe, os.Getpid())
-	if err := os.WriteFile(tmp, bin, 0o755); err != nil {
+	sweepStaleTempFiles(exe)
+	if err := writeFileSync(tmp, bin, 0o755); err != nil {
 		return "", fmt.Errorf("写入 %s 失败（目录不可写？请用 sudo 或改用手动/npm 更新）：%w", tmp, err)
-	}
-	if err := os.Chmod(tmp, 0o755); err != nil {
-		os.Remove(tmp)
-		return "", fmt.Errorf("设置可执行权限失败：%w", err)
 	}
 
 	bak := exe + ".bak"
@@ -174,6 +172,54 @@ func (c *Checker) applyBinary(ctx context.Context, tag string) (string, error) {
 		msg += fmt.Sprintf("（旧版本备份在 %s）", bak)
 	}
 	return msg, nil
+}
+
+// writeFileSync 以指定权限写入并落盘，任一步失败都不留半成品。
+//
+// 先 fsync 再让调用方 rename 上位：否则断电后可能出现「改名已生效、内容还在页缓存」的
+// 状态——换上去的二进制是空的。O_CREATE 的权限还会被 umask 削，所以显式再 chmod 一次，
+// 免得装出个不可执行的 omnigate。
+func writeFileSync(path string, data []byte, mode os.FileMode) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		os.Remove(path)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		os.Remove(path)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(path)
+		return err
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		os.Remove(path)
+		return err
+	}
+	return nil
+}
+
+// sweepStaleTempFiles 清掉同目录里遗留的 *.new-* 半成品（进程被杀的残留）。
+// 只清理 1 小时以上的：同一台机器上可能另有实例正在更新，按名字一概删除会打断它。
+func sweepStaleTempFiles(exe string) {
+	matches, err := filepath.Glob(exe + ".new-*")
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-time.Hour)
+	for _, m := range matches {
+		info, err := os.Stat(m)
+		if err != nil || info.ModTime().After(cutoff) {
+			continue
+		}
+		_ = os.Remove(m)
+	}
 }
 
 // applyNPM 走 npm 全局升级。npm 包装层把包版本号与 GitHub tag 对齐，因此 @latest 即可。

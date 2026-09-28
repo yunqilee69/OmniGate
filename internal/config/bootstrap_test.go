@@ -186,3 +186,51 @@ func TestLoadBootstrapEnvOverrideLogPath(t *testing.T) {
 		t.Fatalf("log.path = %q, want /from/env.log (env overrides yaml)", boot.Log.Path)
 	}
 }
+
+// TestLoadBootstrapExistingDoesNotWrite 只读场景（autostart status/uninstall 读 db/log 路径）
+// 不该因为「看一眼状态」就在用户主目录里生成 config.yaml 与它的目录；同时回退值必须与
+// LoadBootstrap 一致，否则 status 算出的实例名可能和 install 写下的对不上。
+func TestLoadBootstrapExistingDoesNotWrite(t *testing.T) {
+	dir := t.TempDir()
+	nested := filepath.Join(dir, "sub")
+	path := filepath.Join(nested, "config.yaml")
+
+	boot, err := LoadBootstrapExisting(path)
+	if err != nil {
+		t.Fatalf("LoadBootstrapExisting: %v", err)
+	}
+	if _, err := os.Stat(nested); !os.IsNotExist(err) {
+		t.Errorf("不应创建配置目录: %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("不应创建配置文件: %v", err)
+	}
+
+	byDefault, err := LoadBootstrap(filepath.Join(t.TempDir(), "config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if boot.Listen() != byDefault.Listen() {
+		t.Errorf("默认监听地址不一致: %s vs %s", boot.Listen(), byDefault.Listen())
+	}
+	if boot.Database.Path != byDefault.Database.Path || boot.Log.Path != byDefault.Log.Path {
+		t.Errorf("默认路径不一致: db=%q/%q log=%q/%q",
+			boot.Database.Path, byDefault.Database.Path, boot.Log.Path, byDefault.Log.Path)
+	}
+}
+
+// TestLoadBootstrapExistingReadsFile 文件存在时两条路径必须等价（status 读到的就是 install 会嵌入的）。
+func TestLoadBootstrapExistingReadsFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	content := "server:\n  host: 0.0.0.0\n  port: 18888\ndatabase:\n  path: /tmp/x.db\n"
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	boot, err := LoadBootstrapExisting(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if boot.Server.Host != "0.0.0.0" || boot.Server.Port != 18888 || boot.Database.Path != "/tmp/x.db" {
+		t.Fatalf("解析结果不对: %+v", boot)
+	}
+}

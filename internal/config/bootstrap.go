@@ -65,22 +65,44 @@ log:
 
 // LoadBootstrap 读取启动层配置；文件不存在时生成默认模板并返回默认值。
 func LoadBootstrap(path string) (Bootstrap, error) {
-	var boot Bootstrap
 	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
 		if mkErr := os.MkdirAll(filepath.Dir(path), 0o755); mkErr != nil {
-			return boot, fmt.Errorf("create config dir: %w", mkErr)
+			return Bootstrap{}, fmt.Errorf("create config dir: %w", mkErr)
 		}
 		tpl := fmt.Sprintf(bootstrapTemplate, defaultHost, defaultPort)
 		if wErr := os.WriteFile(path, []byte(tpl), 0o600); wErr != nil {
-			return boot, fmt.Errorf("write default config: %w", wErr)
+			return Bootstrap{}, fmt.Errorf("write default config: %w", wErr)
 		}
 		data = []byte(tpl)
 	} else if err != nil {
-		return boot, fmt.Errorf("read config: %w", err)
+		return Bootstrap{}, fmt.Errorf("read config: %w", err)
 	}
-	if err := yaml.Unmarshal(data, &boot); err != nil {
-		return boot, fmt.Errorf("parse config %s: %w", path, err)
+	return parseBootstrap(path, data)
+}
+
+// LoadBootstrapExisting 与 LoadBootstrap 同语义，但文件缺失时只返回默认值、不落盘。
+// 只读命令（如 autostart status/uninstall）用它：查一眼状态不该在用户主目录里顺手
+// 写下 config.yaml 与它的目录。
+func LoadBootstrapExisting(path string) (Bootstrap, error) {
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return parseBootstrap(path, nil)
+	}
+	if err != nil {
+		return Bootstrap{}, fmt.Errorf("read config: %w", err)
+	}
+	return parseBootstrap(path, data)
+}
+
+// parseBootstrap 解析配置内容并叠加环境变量覆盖与默认值。data 为空表示文件不存在，
+// 此时直接用默认值。
+func parseBootstrap(path string, data []byte) (Bootstrap, error) {
+	var boot Bootstrap
+	if len(data) > 0 {
+		if err := yaml.Unmarshal(data, &boot); err != nil {
+			return boot, fmt.Errorf("parse config %s: %w", path, err)
+		}
 	}
 	// 应用环境变量覆盖
 	if host := os.Getenv("SERVER_HOST"); host != "" {

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Layout, Menu, Spin, Tooltip, Typography } from 'antd'
+import { Button, ConfigProvider, Layout, Menu, Spin, Tooltip, Typography } from 'antd'
 import {
   BranchesOutlined,
   DashboardOutlined,
@@ -8,6 +8,7 @@ import {
   LogoutOutlined,
 } from '@ant-design/icons'
 import { Link, Navigate, Route, Routes, useLocation } from 'react-router-dom'
+import { portalMenuTheme } from '../theme'
 import { clearPortalKey, getPortalKey, portalApi, portalPath } from './portalApi'
 import { MeContext } from './PortalContext'
 import type { PortalKeyInfo } from './types'
@@ -93,19 +94,26 @@ export default function PortalApp() {
             <div style={{ width: 10, height: 10, borderRadius: 2, background: '#171717' }} />
             <Typography.Text strong>OmniGate 密钥门户</Typography.Text>
           </div>
-          <Menu
-            mode="horizontal"
-            selectedKeys={[selected]}
-            items={items}
-            style={{ flex: 1, minWidth: 0, borderBottom: 'none' }}
-          />
+          {/* 全局主题里的 Menu token 是按管理台 inline 侧边栏调的，横向菜单要另说一套
+              （见 theme.ts 的 portalMenuTheme）：就近包一层 ConfigProvider，不动全局。 */}
+          <ConfigProvider theme={portalMenuTheme}>
+            <Menu
+              mode="horizontal"
+              selectedKeys={[selected]}
+              items={items}
+              style={{ flex: 1, minWidth: 0, borderBottom: 'none' }}
+            />
+          </ConfigProvider>
           <Typography.Text type="secondary" style={{ flexShrink: 0 }}>
             {me?.name}
           </Typography.Text>
           <Tooltip title="退出登录">
-            <LogoutOutlined
+            <Button
+              type="text"
+              size="small"
+              icon={<LogoutOutlined />}
               onClick={logout}
-              style={{ fontSize: 16, color: '#4d4d4d', cursor: 'pointer', flexShrink: 0 }}
+              aria-label="退出登录"
             />
           </Tooltip>
         </Layout.Header>

@@ -260,3 +260,85 @@ CREATE TABLE model (
 		t.Fatalf("补列后写入失败: %q", m.NotifiedStatus)
 	}
 }
+
+// TestLoadModelHealthIgnoresCrossProviderKeys 锁与路由选择一致的口径：跨提供商的密钥绑定
+// 不算数（router.Selector 只收 key.ProviderID == model.ProviderID 的绑定）。少了这层过滤，
+// 模型会被判成 active，而路由那边一个密钥都选不出来——健康页/通知与实际可用性相反。
+func TestLoadModelHealthIgnoresCrossProviderKeys(t *testing.T) {
+	st := setupTestDB(t)
+	defer st.Close()
+
+	pA := &Provider{Name: "a", BaseURL: "https://a.invalid"}
+	pB := &Provider{Name: "b", BaseURL: "https://b.invalid"}
+	for _, p := range []*Provider{pA, pB} {
+		if err := st.DB.Create(p).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	m := &Model{ProviderID: pA.ID, Name: "m", Type: "chat", Protocol: "completions"}
+	if err := st.DB.Create(m).Error; err != nil {
+		t.Fatal(err)
+	}
+	foreign := &ApiKey{ProviderID: pB.ID, Name: "foreign", KeyValue: "sk-x"}
+	if err := st.DB.Create(foreign).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DB.Create(&ModelKey{ModelID: m.ID, KeyID: foreign.ID, Weight: 1}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := st.LoadModelHealthAt(1700000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(snap.KeysByModel[m.ID]); got != 0 {
+		t.Fatalf("跨提供商绑定不应计入，实际 %d 把", got)
+	}
+	if status, _, _, _, _, _ := snap.StatusOf(m.ID); status != "no_key" {
+		t.Fatalf("没有同提供商密钥的模型应为 no_key，实际 %s", status)
+	}
+}
+
+// TestLoadModelHealthAtUsesInjectedClock 冷却到期与否只看传入的时刻。用真实时钟的话，
+// 通知扫描注入的时钟与判定时钟不一致，cooldown 相关用例实际考的是「冷却已到期」。
+func TestLoadModelHealthAtUsesInjectedClock(t *testing.T) {
+	st := setupTestDB(t)
+	defer st.Close()
+
+	p := &Provider{Name: "p", BaseURL: "https://a.invalid"}
+	if err := st.DB.Create(p).Error; err != nil {
+		t.Fatal(err)
+	}
+	m := &Model{ProviderID: p.ID, Name: "m", Type: "chat", Protocol: "completions"}
+	if err := st.DB.Create(m).Error; err != nil {
+		t.Fatal(err)
+	}
+	k := &ApiKey{ProviderID: p.ID, Name: "k", KeyValue: "sk-1"}
+	if err := st.DB.Create(k).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DB.Create(&ModelKey{ModelID: m.ID, KeyID: k.ID, Weight: 1}).Error; err != nil {
+		t.Fatal(err)
+	}
+	const now = int64(1700000000)
+	if err := st.DB.Create(&ModelKeyBan{
+		ModelID: m.ID, KeyID: k.ID, Status: "temp_banned", BannedUntil: now + 60,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	statusAt := func(at int64) string {
+		snap, err := st.LoadModelHealthAt(at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		status, _, _, _, _, _ := snap.StatusOf(m.ID)
+		return status
+	}
+	if got := statusAt(now); got != "cooldown" {
+		t.Errorf("注入时钟在冷却期内: got %s, want cooldown", got)
+	}
+	if got := statusAt(now + 61); got != "active" {
+		t.Errorf("注入时钟在冷却到期后: got %s, want active", got)
+	}
+}
