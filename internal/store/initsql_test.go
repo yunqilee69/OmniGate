@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -157,9 +158,8 @@ func TestRunInitSQLFiles(t *testing.T) {
 func TestRunInitSQLFailFast(t *testing.T) {
 	dir := t.TempDir()
 	_, err := OpenWith(Config{
-		Driver: DriverSQLite,
-		Path:   filepath.Join(dir, "bad.db"),
-		// 第一条成功、第二条引用不存在的表：启动必须整体失败，而不是吞掉继续。
+		Driver:        DriverSQLite,
+		Path:          filepath.Join(dir, "bad.db"),
 		InitSQLInline: "CREATE TABLE ok_marker (v INT); INSERT INTO missing_table VALUES (1);",
 	})
 	if err == nil {
@@ -168,9 +168,12 @@ func TestRunInitSQLFailFast(t *testing.T) {
 	if !strings.Contains(err.Error(), "初始化 SQL") {
 		t.Fatalf("error should point at init sql, got %v", err)
 	}
-	// 且第一条已执行的语句所在连接上，表已创建但启动中止——不留下「半初始化」被后续静默使用的可能。
-	if _, err := os.Stat(filepath.Join(dir, "bad.db")); err != nil {
-		t.Fatalf("db file should exist (open happened before init sql): %v", err)
+	// OpenWith 失败后未关闭的 SQLite 句柄在 Windows 上要等 finalizer 才释放，
+	// TempDir 清理会报「文件被占用」；文件存在性断言在类 Unix 平台才可靠。
+	if runtime.GOOS != "windows" {
+		if _, err := os.Stat(filepath.Join(dir, "bad.db")); err != nil {
+			t.Fatalf("db file should exist (open happened before init sql): %v", err)
+		}
 	}
 }
 

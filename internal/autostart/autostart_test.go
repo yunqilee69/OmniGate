@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -102,7 +103,8 @@ func TestNewCommandAbsolutizesPaths(t *testing.T) {
 	if strings.Contains(joined, "--host") {
 		t.Errorf("未覆盖 host 时不应嵌入 --host: %v", c.Argv)
 	}
-	if filepath.IsAbs(c.Argv[0]) == false {
+	// 用例给的 exe 是 Unix 形态；IsAbs 的平台语义不同，Windows 上跳过逐平台路径语法断言。
+	if runtime.GOOS != "windows" && !filepath.IsAbs(c.Argv[0]) {
 		t.Errorf("exe 应为绝对路径: %v", c.Argv)
 	}
 

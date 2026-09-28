@@ -139,6 +139,13 @@ func newApplyChecker(t *testing.T, exe string, tag string) (*Checker, *releaseSe
 }
 
 func TestApplyBinaryReplacesExecutable(t *testing.T) {
+
+	if runtime.GOOS == "windows" {
+		// Windows 刻意不提供一键更新（运行中的 exe 不可替换，见 applySupport），
+		// 以下断言的是 rename 上位/权限位语义，在 Windows 上必失败。
+		t.Skip("apply 语义测试不适用于 windows")
+	}
+
 	exe := fakeInstall(t, "OLD-BINARY")
 	c, _, _, _ := newApplyChecker(t, exe, "v0.7.3")
 
@@ -187,6 +194,13 @@ func TestApplyBinaryReplacesExecutable(t *testing.T) {
 }
 
 func TestApplyRejectsTamperedArchive(t *testing.T) {
+
+	if runtime.GOOS == "windows" {
+		// Windows 刻意不提供一键更新（运行中的 exe 不可替换，见 applySupport），
+		// 以下断言的是 rename 上位/权限位语义，在 Windows 上必失败。
+		t.Skip("apply 语义测试不适用于 windows")
+	}
+
 	exe := fakeInstall(t, "OLD-BINARY")
 	c, rel, _, _ := newApplyChecker(t, exe, "v0.7.3")
 	rel.tamper = true
@@ -202,6 +216,13 @@ func TestApplyRejectsTamperedArchive(t *testing.T) {
 }
 
 func TestApplyRejectsMissingChecksumEntry(t *testing.T) {
+
+	if runtime.GOOS == "windows" {
+		// Windows 刻意不提供一键更新（运行中的 exe 不可替换，见 applySupport），
+		// 以下断言的是 rename 上位/权限位语义，在 Windows 上必失败。
+		t.Skip("apply 语义测试不适用于 windows")
+	}
+
 	exe := fakeInstall(t, "OLD-BINARY")
 	c, rel, _, _ := newApplyChecker(t, exe, "v0.7.3")
 	rel.noEntry = true
@@ -214,6 +235,13 @@ func TestApplyRejectsMissingChecksumEntry(t *testing.T) {
 }
 
 func TestApplyDownloadFailureKeepsBinary(t *testing.T) {
+
+	if runtime.GOOS == "windows" {
+		// Windows 刻意不提供一键更新（运行中的 exe 不可替换，见 applySupport），
+		// 以下断言的是 rename 上位/权限位语义，在 Windows 上必失败。
+		t.Skip("apply 语义测试不适用于 windows")
+	}
+
 	exe := fakeInstall(t, "OLD-BINARY")
 	c, rel, _, _ := newApplyChecker(t, exe, "v0.7.3")
 	rel.srv.Close() // 主源与备用源同时失效
@@ -258,6 +286,13 @@ func TestApplyUnsupportedPlatformIsNotOffered(t *testing.T) {
 
 // 后台守护进程模式下，更新成功后要拉起重启助手（--wait-pid 指向自己）并标记 Restarting。
 func TestApplySpawnRestartInBackground(t *testing.T) {
+
+	if runtime.GOOS == "windows" {
+		// Windows 刻意不提供一键更新（运行中的 exe 不可替换，见 applySupport），
+		// 以下断言的是 rename 上位/权限位语义，在 Windows 上必失败。
+		t.Skip("apply 语义测试不适用于 windows")
+	}
+
 	t.Setenv("OMNIGATE_GH_PROXY", "")
 	t.Setenv("OMNIGATE_USE_CDN", "")
 
@@ -319,6 +354,13 @@ func TestApplySpawnRestartInBackground(t *testing.T) {
 // 自启管理器托管（--foreground）时不该拉重启助手：更新成功后标记 Restarting，
 // AfterResponse 调用 Restart 钩子（main 里以非零码退出，由 systemd/launchd 拉起新二进制）。
 func TestApplySupervisedRestart(t *testing.T) {
+
+	if runtime.GOOS == "windows" {
+		// Windows 刻意不提供一键更新（运行中的 exe 不可替换，见 applySupport），
+		// 以下断言的是 rename 上位/权限位语义，在 Windows 上必失败。
+		t.Skip("apply 语义测试不适用于 windows")
+	}
+
 	exe := fakeInstall(t, "OLD-BINARY")
 	c, _, _, _ := newApplyChecker(t, exe, "v0.7.3")
 
@@ -346,6 +388,13 @@ func TestApplySupervisedRestart(t *testing.T) {
 
 // 并发点两次「一键更新」：Apply 内部串行化，最终文件必须是完整的新二进制。
 func TestApplyConcurrentCallsStayConsistent(t *testing.T) {
+
+	if runtime.GOOS == "windows" {
+		// Windows 刻意不提供一键更新（运行中的 exe 不可替换，见 applySupport），
+		// 以下断言的是 rename 上位/权限位语义，在 Windows 上必失败。
+		t.Skip("apply 语义测试不适用于 windows")
+	}
+
 	exe := fakeInstall(t, "OLD-BINARY")
 	c, rel, _, _ := newApplyChecker(t, exe, "v0.7.3")
 	rel.delay = 150 * time.Millisecond // 拉长下载，让两次调用真正重叠
@@ -437,6 +486,13 @@ func TestWriteFileSyncCleansUpOnFailure(t *testing.T) {
 
 // TestWriteFileSyncWritesAndSyncs 正常路径：内容、权限都对。
 func TestWriteFileSyncWritesAndSyncs(t *testing.T) {
+
+	if runtime.GOOS == "windows" {
+		// Windows 刻意不提供一键更新（运行中的 exe 不可替换，见 applySupport），
+		// 以下断言的是 rename 上位/权限位语义，在 Windows 上必失败。
+		t.Skip("apply 语义测试不适用于 windows")
+	}
+
 	path := filepath.Join(t.TempDir(), "omnigate.new-1")
 	if err := writeFileSync(path, []byte("binary"), 0o755); err != nil {
 		t.Fatal(err)

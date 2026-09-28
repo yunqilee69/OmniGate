@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -57,6 +58,11 @@ func newFakeGitHub(t *testing.T, f *fakeGitHub) *httptest.Server {
 }
 
 func TestInfoFromAPI(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		// Windows 恒 CanApply=false（一键更新不提供），这两个用例断言的是 binary 安装形态。
+		t.Skip("CanApply 断言不适用于 windows")
+	}
+
 	f := &fakeGitHub{tag: "v0.7.3", notes: "## 变更\n- 新增检查更新"}
 	srv := newFakeGitHub(t, f)
 
@@ -226,6 +232,11 @@ func TestInfoLocalNewerNoDowngrade(t *testing.T) {
 
 // dev 开发构建：红点不亮，但允许手动装最新版（CanApply 仍为 true）。
 func TestInfoDevBuild(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		// Windows 恒 CanApply=false（一键更新不提供），这两个用例断言的是 binary 安装形态。
+		t.Skip("CanApply 断言不适用于 windows")
+	}
+
 	f := &fakeGitHub{tag: "v0.7.3"}
 	srv := newFakeGitHub(t, f)
 	c := New(Options{Version: "dev", ExecPath: "/tmp/omnigate"})
