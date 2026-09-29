@@ -1,8 +1,10 @@
 package store
 
 import (
+	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
@@ -59,7 +61,7 @@ func TestAlertLevelOf(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			vk := &VirtualKey{UsedUSD: tt.used, TotalBudgetUSD: tt.total}
+			vk := &VirtualKey{DailyUsedUSD: tt.used, DailyBudgetUSD: tt.total, DailyWindow: DayKey(time.Now().Unix())}
 			if got := AlertLevelOf(vk, tt.warn); got != tt.want {
 				t.Errorf("AlertLevelOf(%v/%v, %d) = %d, want %d", tt.used, tt.total, tt.warn, got, tt.want)
 			}
@@ -78,12 +80,13 @@ func TestAlertLevelMatchesBudgetGate(t *testing.T) {
 
 	used := []float64{0, 7.9, 8, 9.999999999999998, 10, 12}
 	for _, u := range used {
-		vk := &VirtualKey{Name: "gate", Status: "active", TotalBudgetUSD: 10, UsedUSD: u}
+		today := DayKey(time.Now().Unix())
+		vk := &VirtualKey{Name: "gate", Status: "active", DailyBudgetUSD: 10, DailyUsedUSD: u, DailyWindow: today}
 		if err := db.CreateVirtualKey(vk); err != nil {
 			t.Fatal(err)
 		}
 		reported := AlertLevelOf(vk, 80) == AlertLevelExceeded
-		rejected := db.CheckVKBudget(vk) == ErrVKBudgetExceeded
+		rejected := errors.Is(db.CheckVKBudget(vk), ErrVKBudgetExceeded)
 		if reported != rejected {
 			t.Errorf("used=%v: AlertLevelOf 报超限=%v 但 CheckVKBudget 拒绝=%v", u, reported, rejected)
 		}
@@ -96,9 +99,9 @@ func TestListVirtualKeysWithBudget(t *testing.T) {
 	defer db.Close()
 
 	rows := []VirtualKey{
-		{Name: "limited", TotalBudgetUSD: 10},
-		{Name: "unlimited", TotalBudgetUSD: 0},
-		{Name: "negative", TotalBudgetUSD: -1},
+		{Name: "limited", DailyBudgetUSD: 10},
+		{Name: "unlimited"},
+		{Name: "negative", DailyBudgetUSD: -1},
 	}
 	for i := range rows {
 		if err := db.CreateVirtualKey(&rows[i]); err != nil {
@@ -119,7 +122,7 @@ func TestSetVKNotifiedLevel(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
 
-	vk := &VirtualKey{Name: "n", TotalBudgetUSD: 10}
+	vk := &VirtualKey{Name: "n", DailyBudgetUSD: 10}
 	if err := db.CreateVirtualKey(vk); err != nil {
 		t.Fatal(err)
 	}
@@ -149,12 +152,13 @@ func TestUpdateVirtualKeyRearmsAlertState(t *testing.T) {
 		mutate    func(vk *VirtualKey)
 		wantLevel int
 	}{
-		{"raise budget rearms", func(vk *VirtualKey) { vk.TotalBudgetUSD = 20 }, 0},
-		{"lower budget rearms", func(vk *VirtualKey) { vk.TotalBudgetUSD = 5 }, 0},
+		{"raise daily budget rearms", func(vk *VirtualKey) { vk.DailyBudgetUSD = 20 }, 0},
+		{"lower daily budget rearms", func(vk *VirtualKey) { vk.DailyBudgetUSD = 5 }, 0},
+		{"raise monthly budget rearms", func(vk *VirtualKey) { vk.MonthlyBudgetUSD = 30 }, 0},
 		{"change threshold rearms", func(vk *VirtualKey) { vk.WarnThresholdPct = 90 }, 0},
 		{"rename keeps state", func(vk *VirtualKey) { vk.Name = "renamed" }, AlertLevelExceeded},
 		{"disable keeps state", func(vk *VirtualKey) { vk.Status = "disabled" }, AlertLevelExceeded},
-		{"rpm change keeps state", func(vk *VirtualKey) { vk.RPMLimit = 5 }, AlertLevelExceeded},
+		{"rph change keeps state", func(vk *VirtualKey) { vk.RPHLimit = 5 }, AlertLevelExceeded},
 	}
 
 	for _, tt := range tests {
@@ -162,7 +166,7 @@ func TestUpdateVirtualKeyRearmsAlertState(t *testing.T) {
 			db := setupTestDB(t)
 			defer db.Close()
 
-			vk := &VirtualKey{Name: "base", Status: "active", TotalBudgetUSD: 10, UsedUSD: 10}
+			vk := &VirtualKey{Name: "base", Status: "active", DailyBudgetUSD: 10, DailyUsedUSD: 10, DailyWindow: DayKey(time.Now().Unix())}
 			if err := db.CreateVirtualKey(vk); err != nil {
 				t.Fatal(err)
 			}
@@ -196,7 +200,7 @@ func TestUpdateVirtualKeyPersistsWarnThresholdPct(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
 
-	vk := &VirtualKey{Name: "t", Status: "active", TotalBudgetUSD: 10, WarnThresholdPct: 95}
+	vk := &VirtualKey{Name: "t", Status: "active", DailyBudgetUSD: 10, WarnThresholdPct: 95}
 	if err := db.CreateVirtualKey(vk); err != nil {
 		t.Fatal(err)
 	}
@@ -219,7 +223,7 @@ func TestResetVirtualKeyBudgetClearsAlertState(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
 
-	vk := &VirtualKey{Name: "r", Status: "active", TotalBudgetUSD: 10, UsedUSD: 10, TotalRequests: 3}
+	vk := &VirtualKey{Name: "r", Status: "active", DailyBudgetUSD: 10, DailyUsedUSD: 10, MonthlyUsedUSD: 10, TotalRequests: 3}
 	if err := db.CreateVirtualKey(vk); err != nil {
 		t.Fatal(err)
 	}
@@ -231,8 +235,8 @@ func TestResetVirtualKeyBudgetClearsAlertState(t *testing.T) {
 	}
 
 	got, _ := db.GetVirtualKey(vk.ID)
-	if got.UsedUSD != 0 {
-		t.Errorf("used_usd want 0, got %v", got.UsedUSD)
+	if got.DailyUsedUSD != 0 || got.MonthlyUsedUSD != 0 {
+		t.Errorf("window usage want 0, got daily=%v monthly=%v", got.DailyUsedUSD, got.MonthlyUsedUSD)
 	}
 	if got.NotifiedLevel != 0 || got.NotifiedAt != 0 {
 		t.Errorf("alert state must be re-armed on reset: %+v", got)
@@ -342,7 +346,12 @@ CREATE TABLE virtual_key (
 	}
 	t.Cleanup(func() { _ = st.Close() })
 
-	for _, col := range []string{"warn_threshold_pct", "notified_level", "notified_at"} {
+	for _, col := range []string{
+		"warn_threshold_pct", "notified_level", "notified_at",
+		"rph_limit", "concurrency_limit",
+		"daily_budget_usd", "daily_used_usd", "daily_window",
+		"monthly_budget_usd", "monthly_used_usd", "monthly_window",
+	} {
 		if !st.DB.Migrator().HasColumn(&VirtualKey{}, col) {
 			t.Fatalf("column %s missing after Open", col)
 		}
@@ -352,7 +361,7 @@ CREATE TABLE virtual_key (
 	if err := st.DB.Where("name = ?", "legacy").First(&vk).Error; err != nil {
 		t.Fatalf("legacy row lost: %v", err)
 	}
-	if vk.TotalBudgetUSD != 10 || vk.UsedUSD != 4 {
+	if vk.DailyBudgetUSD != 0 || vk.DailyUsedUSD != 0 {
 		t.Errorf("legacy values must survive: %+v", vk)
 	}
 	if vk.WarnThresholdPct != 0 || vk.NotifiedLevel != 0 || vk.NotifiedAt != 0 {
@@ -366,9 +375,9 @@ func TestRearmInheritedQuotaAlerts(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
 
-	inherited := &VirtualKey{Name: "inherited", TotalBudgetUSD: 10, WarnThresholdPct: 0}
-	own := &VirtualKey{Name: "own", TotalBudgetUSD: 10, WarnThresholdPct: 50}
-	clean := &VirtualKey{Name: "clean", TotalBudgetUSD: 10, WarnThresholdPct: 0}
+	inherited := &VirtualKey{Name: "inherited", DailyBudgetUSD: 10, WarnThresholdPct: 0}
+	own := &VirtualKey{Name: "own", DailyBudgetUSD: 10, WarnThresholdPct: 50}
+	clean := &VirtualKey{Name: "clean", DailyBudgetUSD: 10, WarnThresholdPct: 0}
 	for _, vk := range []*VirtualKey{inherited, own, clean} {
 		if err := db.CreateVirtualKey(vk); err != nil {
 			t.Fatal(err)
@@ -405,7 +414,7 @@ func TestSetVKNotifiedLevelIfGuardsStaleRead(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
 
-	vk := &VirtualKey{Name: "n", TotalBudgetUSD: 10, Status: "active"}
+	vk := &VirtualKey{Name: "n", DailyBudgetUSD: 10, Status: "active"}
 	if err := db.CreateVirtualKey(vk); err != nil {
 		t.Fatal(err)
 	}

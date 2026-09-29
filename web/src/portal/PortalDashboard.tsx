@@ -34,6 +34,34 @@ const chartBucket = (m: RangeMode) => (m === '7d' ? '1d' : '1h')
 
 const ALERT_COLORS = ['#0070f3', '#fa8c16', '#ee0000']
 
+// 金额历史：后端只返回有消耗的窗口，图上把近 30 日 / 近 12 月的空窗补成 0。
+function spendChartOption(bucket: 'day' | 'month', points: { period: number; cost: number }[]) {
+  const byPeriod = new Map(points.map((p) => [p.period, p.cost]))
+  const labels: string[] = []
+  const costs: number[] = []
+  const now = dayjs()
+  if (bucket === 'month') {
+    for (let i = 11; i >= 0; i--) {
+      const d = now.subtract(i, 'month')
+      labels.push(d.format('YYYY-MM'))
+      costs.push(byPeriod.get(d.year() * 100 + d.month() + 1) ?? 0)
+    }
+  } else {
+    for (let i = 29; i >= 0; i--) {
+      const d = now.subtract(i, 'day')
+      labels.push(d.format('MM-DD'))
+      costs.push(byPeriod.get(d.year() * 10000 + (d.month() + 1) * 100 + d.date()) ?? 0)
+    }
+  }
+  return {
+    tooltip: { trigger: 'axis' },
+    grid: { left: 8, right: 16, top: 36, bottom: 28, containLabel: true },
+    xAxis: { type: 'category', data: labels },
+    yAxis: { type: 'value', name: '美元', nameGap: 10 },
+    series: [{ type: 'bar', data: costs, itemStyle: { color: '#171717' } }],
+  }
+}
+
 const fmtTime = (ts: number) =>
   ts > 0
     ? new Date(ts * 1000).toLocaleString('zh-CN', {
@@ -45,16 +73,15 @@ const fmtTime = (ts: number) =>
       })
     : '从未使用'
 
-// 密钥概览：名称、密钥、路由这些身份信息在前，余额与 RPM 进度条收在后面。
-// rpmNow 是最近 60 秒的调用数（由仪表盘轮询带来），用于对照 RPM 上限。
-function KeyOverview({ rpmNow }: { rpmNow: number }) {
+// 密钥概览：名称、密钥、路由这些身份信息在前，日/月限额进度条收在后面。
+function KeyOverview() {
   const { me, reload } = useMe()
   if (!me) return null
 
-  const limited = me.total_budget > 0
-  const pct = limited ? Math.min(100, Number(((me.used_usd / me.total_budget) * 100).toFixed(1))) : 0
-  const rpmLimited = me.rpm_limit > 0
-  const rpmPct = rpmLimited ? Math.min(100, Math.round((rpmNow / me.rpm_limit) * 100)) : 0
+  const windows = [
+    { key: 'day', label: '今日', used: me.daily_used, budget: me.daily_budget },
+    { key: 'month', label: '本月', used: me.monthly_used, budget: me.monthly_budget },
+  ]
 
   return (
     <Card
@@ -80,8 +107,11 @@ function KeyOverview({ rpmNow }: { rpmNow: number }) {
                 {me.key_value}
               </Typography.Text>
             </Descriptions.Item>
-            <Descriptions.Item label="RPM">
-              {me.rpm_limit > 0 ? `${me.rpm_limit} 次/分钟` : <span style={{ color: '#999' }}>无限制</span>}
+            <Descriptions.Item label="每小时请求">
+              {me.rph_limit > 0 ? `${me.rph_limit} 次` : <span style={{ color: '#999' }}>无限制</span>}
+            </Descriptions.Item>
+            <Descriptions.Item label="并发上限">
+              {me.concurrency_limit > 0 ? `${me.concurrency_limit} 路` : <span style={{ color: '#999' }}>无限制</span>}
             </Descriptions.Item>
             <Descriptions.Item label="允许的路由" span={2}>
               {me.allowed_routes_invalid ? (
@@ -104,38 +134,33 @@ function KeyOverview({ rpmNow }: { rpmNow: number }) {
         </Col>
         <Col xs={24} lg={9}>
           <Space direction="vertical" size={16} style={{ width: '100%' }}>
-            <div>
-              <Space size={8} style={{ marginBottom: 2 }}>
-                <span style={{ fontSize: 13, color: '#666' }}>余额</span>
-                {limited && me.alert_level === 2 && <Tag color="red" style={{ marginInlineEnd: 0 }}>已超限</Tag>}
-                {limited && me.alert_level === 1 && <Tag color="orange" style={{ marginInlineEnd: 0 }}>预警</Tag>}
-              </Space>
-              {limited ? (
-                <>
-                  <Progress
-                    percent={pct}
-                    strokeColor={ALERT_COLORS[me.alert_level] ?? ALERT_COLORS[0]}
-                    format={() => `${formatCost(me.used_usd)} / ${formatCost(me.total_budget)}（${pct}%）`}
-                  />
-                  <div style={{ fontSize: 11, color: '#999', marginTop: -8 }}>预警阈值 ≥{me.effective_warn_pct ?? 80}%</div>
-                </>
-              ) : (
-                <div style={{ fontSize: 13, lineHeight: '22px' }}>
-                  <span style={{ color: '#999' }}>无限制</span>
-                  <span style={{ marginLeft: 12 }}>已用 {formatCost(me.used_usd)}</span>
+            {windows.map((w) => {
+              const limited = w.budget > 0
+              const pct = limited ? Math.min(100, Number(((w.used / w.budget) * 100).toFixed(1))) : 0
+              const active = me.alert_window === w.key
+              return (
+                <div key={w.key}>
+                  <Space size={8} style={{ marginBottom: 2 }}>
+                    <span style={{ fontSize: 13, color: '#666' }}>{w.label}</span>
+                    {active && me.alert_level === 2 && <Tag color="red" style={{ marginInlineEnd: 0 }}>已超限</Tag>}
+                    {active && me.alert_level === 1 && <Tag color="orange" style={{ marginInlineEnd: 0 }}>预警</Tag>}
+                  </Space>
+                  {limited ? (
+                    <Progress
+                      percent={pct}
+                      strokeColor={active ? (ALERT_COLORS[me.alert_level] ?? ALERT_COLORS[0]) : ALERT_COLORS[0]}
+                      format={() => `${formatCost(w.used)} / ${formatCost(w.budget)}（${pct}%）`}
+                    />
+                  ) : (
+                    <div style={{ fontSize: 13, lineHeight: '22px' }}>
+                      <span style={{ color: '#999' }}>无限制</span>
+                      <span style={{ marginLeft: 12 }}>已用 {formatCost(w.used)}</span>
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
-            {rpmLimited && (
-              <div>
-                <span style={{ fontSize: 13, color: '#666' }}>本分钟调用（上限 {me.rpm_limit} 次）</span>
-                <Progress
-                  percent={rpmPct}
-                  strokeColor={rpmNow >= me.rpm_limit ? ALERT_COLORS[2] : ALERT_COLORS[0]}
-                  format={() => `${rpmNow} / ${me.rpm_limit} 次`}
-                />
-              </div>
-            )}
+              )
+            })}
+            <div style={{ fontSize: 11, color: '#999', marginTop: -8 }}>预警阈值 ≥{me.effective_warn_pct ?? 80}%</div>
             <div style={{ fontSize: 13, color: '#666' }}>
               累计调用 <span style={{ color: '#171717', fontWeight: 600 }}>{formatNumber(me.total_requests)}</span> 次
             </div>
@@ -151,8 +176,8 @@ export default function PortalDashboard() {
   const [ov, setOv] = useState<Overview | null>(null)
   const [points, setPoints] = useState<TimeseriesPoint[]>([])
   const [models, setModels] = useState<Item[]>([])
-  // 最近 60 秒调用数，对照 RPM 上限画进度条；密钥未设 RPM 时不展示。
-  const [rpmNow, setRpmNow] = useState(0)
+  const [spendBucket, setSpendBucket] = useState<'day' | 'month'>('day')
+  const [spend, setSpend] = useState<{ period: number; cost: number }[]>([])
   const [mode, setMode] = useState<RangeMode>('today')
   const modeRef = useRef(mode)
   modeRef.current = mode
@@ -171,26 +196,32 @@ export default function PortalDashboard() {
       to = dayjs().endOf('day').unix()
     }
     const bucket = queryBucket(modeRef.current)
-    const rpmLimited = (me?.rpm_limit ?? 0) > 0
     try {
-      const [o, ts, bd, rpmOv] = await Promise.all([
+      const [o, ts, bd] = await Promise.all([
         portalApi<Overview>('GET', `/portal/api/stats/overview?from=${from}&to=${to}`),
         portalApi<{ points: TimeseriesPoint[] }>('GET', `/portal/api/stats/timeseries?from=${from}&to=${to}&bucket=${bucket}`),
         portalApi<Item[]>('GET', `/portal/api/stats/breakdown?dim=model&from=${from}&to=${to}`),
-        // 未设 RPM 上限（含管理台事后取消）时不打这一枪，键名保持稳定便于下面统一取值
-        rpmLimited
-          ? portalApi<Overview>('GET', `/portal/api/stats/overview?from=${endSec - 60}&to=${endSec}`)
-          : Promise.resolve(null),
       ])
       setOv(o)
       setPoints(ts.points ?? [])
       setModels(bd ?? [])
-      setRpmNow(rpmOv?.total ?? 0)
+    } catch (e: any) {
+      message.error(e.message)
+    }
+  }
+  const loadSpend = async (bucket: 'day' | 'month') => {
+    try {
+      const data = await portalApi<{ points: { period: number; cost: number }[] }>(
+        'GET',
+        `/portal/api/stats/spend?bucket=${bucket}`,
+      )
+      setSpend(data.points ?? [])
     } catch (e: any) {
       message.error(e.message)
     }
   }
   useEffect(() => { load() }, [mode])
+  useEffect(() => { loadSpend(spendBucket) }, [spendBucket])
   useEffect(() => {
     const t = setInterval(() => {
       load()
@@ -204,7 +235,7 @@ export default function PortalDashboard() {
 
   return (
     <div>
-      <KeyOverview rpmNow={rpmNow} />
+      <KeyOverview />
 
       <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 16 }}>
         <Segmented
@@ -267,6 +298,26 @@ export default function PortalDashboard() {
           </div>
         </Col>
       </Row>
+
+      <Card
+        style={{ marginTop: 16 }}
+        title="金额消耗"
+        extra={
+          <Segmented
+            value={spendBucket}
+            onChange={(v) => setSpendBucket(v as 'day' | 'month')}
+            options={[
+              { label: '按日', value: 'day' },
+              { label: '按月', value: 'month' },
+            ]}
+          />
+        }
+      >
+        <Chart option={spendChartOption(spendBucket, spend)} height={260} />
+        <div style={{ fontSize: 12, color: '#999' }}>
+          {spendBucket === 'day' ? '近 30 个自然日' : '近 12 个自然月'}，只计成功且费用已确定的请求。
+        </div>
+      </Card>
 
       <Row gutter={[16, 16]} style={{ marginTop: 16 }}>
         <Col xs={24} lg={14}>

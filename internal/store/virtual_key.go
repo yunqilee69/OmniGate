@@ -6,13 +6,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 )
 
 var (
 	ErrVKNotFound       = errors.New("virtual key not found")
 	ErrVKDisabled       = errors.New("virtual key disabled")
 	ErrVKBudgetExceeded = errors.New("budget exceeded")
-	ErrVKAccessDenied   = errors.New("route not allowed")
+	// ErrVKBudgetDay / ErrVKBudgetMonth 区分是哪个窗口拒绝的，供响应头与错误文案使用。
+	// 两者都可被 errors.Is 成 ErrVKBudgetExceeded，调用方按「超额」统一处理即可。
+	ErrVKBudgetDay    = fmt.Errorf("%w: daily", ErrVKBudgetExceeded)
+	ErrVKBudgetMonth  = fmt.Errorf("%w: monthly", ErrVKBudgetExceeded)
+	ErrVKAccessDenied = errors.New("route not allowed")
 )
 
 // GenerateVKToken 生成 vk- 前缀的随机 token（16 字节 hex，128 bit 熵，总长 35 字符）。
@@ -58,25 +63,28 @@ func (s *Store) ListVirtualKeys() ([]VirtualKey, error) {
 }
 
 // UpdateVirtualKey 更新虚拟 key 的配置字段。
-// 用量列（used_usd / total_requests / last_used_at）由 SettleRequest 原子累加，
-// 全行 Save 会用过期快照盖掉并发结算。Updates(struct) 会跳过零值（status=active、
-// rpm_limit=0、total_budget=0 都写不进去），所以只写调用方已改的非空列。
+// 用量列（daily_used_usd / monthly_used_usd / 窗口键 / total_requests / last_used_at）
+// 由 SettleRequest 原子累加，全行 Save 会用过期快照盖掉并发结算。Updates(struct) 会跳过
+// 零值（status=active、限额=0 都写不进去），所以只写调用方已改的非空列。
 //
-// 配额上限或预警阈值变化时顺带把告警档位归零（重新武装）：这两个值是档位判定的输入，
-// 改了它们意味着「按新标准重新看」，旧的已通知档位不该继续压制后续通知——否则提额后
-// 再次爬过阈值时会静默不提醒。只改名称/状态/授权则不重置，避免无谓重发。
+// 日限额、月限额或预警阈值变化时顺带把告警档位归零（重新武装）：这三个值是档位判定的
+// 输入，改了它们意味着「按新标准重新看」，旧的已通知档位不该继续压制后续通知——否则提额后
+// 再次爬过阈值时会静默不提醒。只改名称/状态/授权/限流则不重置，避免无谓重发。
 func (s *Store) UpdateVirtualKey(vk *VirtualKey) error {
 	updates := map[string]any{
 		"name":               vk.Name,
 		"status":             vk.Status,
-		"rpm_limit":          vk.RPMLimit,
-		"total_budget_usd":   vk.TotalBudgetUSD,
+		"rph_limit":          vk.RPHLimit,
+		"concurrency_limit":  vk.ConcurrencyLimit,
+		"daily_budget_usd":   vk.DailyBudgetUSD,
+		"monthly_budget_usd": vk.MonthlyBudgetUSD,
 		"allowed_routes":     vk.AllowedRoutes,
 		"warn_threshold_pct": vk.WarnThresholdPct,
 	}
 	var old VirtualKey
-	if err := s.DB.Select("total_budget_usd", "warn_threshold_pct").First(&old, vk.ID).Error; err != nil ||
-		old.TotalBudgetUSD != vk.TotalBudgetUSD || old.WarnThresholdPct != vk.WarnThresholdPct {
+	if err := s.DB.Select("daily_budget_usd", "monthly_budget_usd", "warn_threshold_pct").First(&old, vk.ID).Error; err != nil ||
+		old.DailyBudgetUSD != vk.DailyBudgetUSD || old.MonthlyBudgetUSD != vk.MonthlyBudgetUSD ||
+		old.WarnThresholdPct != vk.WarnThresholdPct {
 		// 读旧行失败说明状态未知，保守重置（宁可多发一次，不可漏发）。
 		updates["notified_level"] = 0
 		updates["notified_at"] = 0
@@ -84,21 +92,23 @@ func (s *Store) UpdateVirtualKey(vk *VirtualKey) error {
 	return s.DB.Model(&VirtualKey{}).Where("id = ?", vk.ID).Updates(updates).Error
 }
 
-// ResetVirtualKeyBudget 把 used_usd 置 0，并重新武装告警档位。
+// ResetVirtualKeyBudget 把当日与当月已用金额置 0，并重新武装告警档位。
+// 窗口键保留：重置的是用量，不是把密钥当成「从未入账」。
 // 单独写这几列，避免全行 Save 覆盖并发结算。
 func (s *Store) ResetVirtualKeyBudget(id int64) error {
 	return s.DB.Model(&VirtualKey{}).Where("id = ?", id).Updates(map[string]any{
-		"used_usd":       0,
-		"notified_level": 0,
-		"notified_at":    0,
+		"daily_used_usd":   0,
+		"monthly_used_usd": 0,
+		"notified_level":   0,
+		"notified_at":      0,
 	}).Error
 }
 
-// ListVirtualKeysWithBudget 返回配置了总额度（>0）的虚拟密钥，供配额告警扫描使用。
-// 无限额的密钥不参与告警，扫描时直接过滤可省去逐行判断。
+// ListVirtualKeysWithBudget 返回配置了日限额或月限额的虚拟密钥，供配额告警扫描使用。
+// 两个窗口都不限额的密钥不参与告警，扫描时直接过滤可省去逐行判断。
 func (s *Store) ListVirtualKeysWithBudget() ([]VirtualKey, error) {
 	var vks []VirtualKey
-	if err := s.DB.Where("total_budget_usd > 0").Order("id ASC").Find(&vks).Error; err != nil {
+	if err := s.DB.Where("daily_budget_usd > 0 OR monthly_budget_usd > 0").Order("id ASC").Find(&vks).Error; err != nil {
 		return nil, err
 	}
 	return vks, nil
@@ -183,24 +193,75 @@ func (s *Store) CheckVKRouteAccess(vk *VirtualKey, routeID int64) error {
 	return ErrVKAccessDenied
 }
 
-// CheckVKBudget 检查虚拟 key 配额是否足够（预检查，不扣费）。
-// 必须读库：请求入口注入的 vk 快照不含并发扣费后的 used_usd。
-// 读到的最新 used_usd / total_budget 写回 vk，供调用方写响应头。
+// CheckVKBudget 检查虚拟 key 的日限额与月限额是否已用满（预检查，不扣费）。
+// 必须读库：请求入口注入的 vk 快照不含并发扣费后的已用金额。
+// 过期窗口的已用金额在这里清掉再比较——否则昨天用满的额度会让今天的第一个请求 402。
+// 清零与判定读的是同一行：先条件更新把过期窗口归零，再读回最新值写到 vk 上供响应头使用。
 func (s *Store) CheckVKBudget(vk *VirtualKey) error {
 	if vk == nil {
 		return ErrVKNotFound
+	}
+	now := time.Now()
+	day, month := DayKey(now.Unix()), MonthKey(now)
+	if err := s.rolloverVKWindows(vk.ID, day, month); err != nil {
+		return err
 	}
 	fresh, err := s.GetVirtualKey(vk.ID)
 	if err != nil {
 		return err
 	}
-	vk.UsedUSD = fresh.UsedUSD
-	vk.TotalBudgetUSD = fresh.TotalBudgetUSD
-	if fresh.TotalBudgetUSD == 0 {
-		return nil // 0=不限制
+	vk.DailyUsedUSD = fresh.DailyUsedUSD
+	vk.DailyBudgetUSD = fresh.DailyBudgetUSD
+	vk.DailyWindow = fresh.DailyWindow
+	vk.MonthlyUsedUSD = fresh.MonthlyUsedUSD
+	vk.MonthlyBudgetUSD = fresh.MonthlyBudgetUSD
+	vk.MonthlyWindow = fresh.MonthlyWindow
+	if fresh.DailyBudgetUSD > 0 && fresh.DailyUsedUSD >= fresh.DailyBudgetUSD {
+		return ErrVKBudgetDay
 	}
-	if fresh.UsedUSD >= fresh.TotalBudgetUSD {
-		return ErrVKBudgetExceeded
+	if fresh.MonthlyBudgetUSD > 0 && fresh.MonthlyUsedUSD >= fresh.MonthlyBudgetUSD {
+		return ErrVKBudgetMonth
 	}
 	return nil
+}
+
+// VKSpendPoint 一把密钥在一个自然日或自然月里的成功费用。
+// Period 为 yyyymmdd（日）或 yyyymm（月），与 DayKey / MonthKey 同口径。
+type VKSpendPoint struct {
+	Period int64   `json:"period"`
+	Cost   float64 `json:"cost"`
+}
+
+// VKSpend 按本地自然日或自然月汇总一把密钥的费用。
+//
+// 口径与结算入账一致：只计成功且 token 不是估算值的请求。日聚合表没有 vk_id，
+// 这里必须走原始 request_log，否则会把别的密钥的消耗算进来。
+// 窗口按进程本地时区取，与统计页的日历日对齐。
+func (s *Store) VKSpend(vkID int64, monthly bool, from, to int64) ([]VKSpendPoint, error) {
+	d := dialectOf(s.DB)
+	bucket := d.LocalDayExpr("created_at")
+	if monthly {
+		bucket = d.LocalMonthExpr("created_at")
+	}
+	var points []VKSpendPoint
+	err := s.DB.Raw(
+		"SELECT "+bucket+" AS period, COALESCE(SUM(cost), 0) AS cost FROM request_log "+
+			"WHERE vk_id = ? AND status = 'success' AND tokens_estimated = ? "+
+			"AND created_at >= ? AND created_at <= ? GROUP BY period ORDER BY period",
+		append(append([]any{}, d.LocalCalendarArgs()...), vkID, false, from, to)...,
+	).Scan(&points).Error
+	return points, err
+}
+
+// rolloverVKWindows 把窗口键不是当前日/月的已用金额归零。
+// 窗口键为 0 表示从未入账，用量本就是 0，不需要写。
+func (s *Store) rolloverVKWindows(id, day, month int64) error {
+	if err := s.DB.Model(&VirtualKey{}).
+		Where("id = ? AND daily_window <> 0 AND daily_window <> ?", id, day).
+		Updates(map[string]any{"daily_used_usd": 0, "daily_window": day}).Error; err != nil {
+		return err
+	}
+	return s.DB.Model(&VirtualKey{}).
+		Where("id = ? AND monthly_window <> 0 AND monthly_window <> ?", id, month).
+		Updates(map[string]any{"monthly_used_usd": 0, "monthly_window": month}).Error
 }

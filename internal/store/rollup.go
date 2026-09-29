@@ -114,6 +114,12 @@ func tpsBucketIdx(tps float64) int {
 	return 9
 }
 
+// MonthKey 把时刻转成 yyyymm（进程本地时区，与 DayKey 同一口径）。
+func MonthKey(t time.Time) int64 {
+	local := t.In(time.Local)
+	return int64(local.Year()*100 + int(local.Month()))
+}
+
 // DayKey 把 unix 秒转成 yyyymmdd（进程本地时区，与 dayjs 默认一致）。
 func DayKey(unixSec int64) int64 {
 	t := time.Unix(unixSec, 0).Local()

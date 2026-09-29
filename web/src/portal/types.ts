@@ -5,9 +5,14 @@ export interface PortalKeyInfo {
   key_value: string // 脱敏值（前 12 位 + ...）
   name: string
   status: string
-  rpm_limit: number
-  total_budget: number
-  used_usd: number
+  rph_limit: number
+  concurrency_limit: number
+  daily_budget: number
+  daily_used: number
+  monthly_budget: number
+  monthly_used: number
+  /** 当前告警来自哪个窗口：'' 未触发 / 'day' / 'month'。 */
+  alert_window: string
   // 不限路由时后端返回 null（不是空数组）：null/[] 都表示不限制。
   allowed_routes: string[] | null
   // true=白名单存的是一个无法解析的值，此时 allowed_routes 为空但**不代表不限路由**：

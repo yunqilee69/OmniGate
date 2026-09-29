@@ -12,17 +12,20 @@ import (
 // 集中在这里，checker.go 只管控制流；外发报文的文案在 payload.go，两者互不影响。
 
 // feedQuota 配额跨档通知。level 取 store.AlertLevelWarn / AlertLevelExceeded。
+// 文案点明是日限额还是月限额：两个窗口共用同一套档位，不说清楚用户不知道该提哪一个。
 func feedQuota(vk store.VirtualKey, level, warnPct int, at time.Time) store.Notification {
+	window, used, budget := store.AlertWindow(&vk, warnPct)
+	label := quotaWindowLabel(window)
 	pct := 0.0
-	if vk.TotalBudgetUSD > 0 {
-		pct = vk.UsedUSD / vk.TotalBudgetUSD * 100
+	if budget > 0 {
+		pct = used / budget * 100
 	}
 	if level >= store.AlertLevelExceeded {
 		return store.Notification{
 			Type:      store.NotifyTypeQuotaExceeded,
 			Level:     store.NotifyLevelError,
 			Title:     fmt.Sprintf("配额超限：%s", vk.Name),
-			Body:      fmt.Sprintf("已用满额度 %s / %s USD，后续请求将返回 402。可在「虚拟密钥」里提额或重置用量。", money(vk.UsedUSD), money(vk.TotalBudgetUSD)),
+			Body:      fmt.Sprintf("已用满%s %s / %s USD，后续请求将返回 402。可在「虚拟密钥」里提额或重置用量。", label, money(used), money(budget)),
 			Subject:   vkSubject(vk.ID),
 			CreatedAt: at.Unix(),
 		}
@@ -31,10 +34,17 @@ func feedQuota(vk store.VirtualKey, level, warnPct int, at time.Time) store.Noti
 		Type:      store.NotifyTypeQuotaWarn,
 		Level:     store.NotifyLevelWarning,
 		Title:     fmt.Sprintf("配额预警：%s 已用 %s%%", vk.Name, oneDecimal(pct)),
-		Body:      fmt.Sprintf("已用 %s / %s USD（%s%%），预警阈值 %d%%。额度用满后请求将返回 402。", money(vk.UsedUSD), money(vk.TotalBudgetUSD), oneDecimal(pct), warnPct),
+		Body:      fmt.Sprintf("%s已用 %s / %s USD（%s%%），预警阈值 %d%%。额度用满后请求将返回 402。", label, money(used), money(budget), oneDecimal(pct), warnPct),
 		Subject:   vkSubject(vk.ID),
 		CreatedAt: at.Unix(),
 	}
+}
+
+func quotaWindowLabel(window string) string {
+	if window == "month" {
+		return "月限额"
+	}
+	return "日限额"
 }
 
 // feedDeliveryFailure 配额告警外发失败：投递是旁路的，失败只能靠这条通知与渠道行的

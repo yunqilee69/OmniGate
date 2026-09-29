@@ -56,11 +56,9 @@ func newTestStackWithVKAndRuntime(t *testing.T) (*store.Store, http.Handler, str
 	}
 
 	vk := &store.VirtualKey{
-		Name:           "test-key",
-		Status:         "active",
-		RPMLimit:       0,
-		TotalBudgetUSD: 0,
-		AllowedRoutes:  "[]",
+		Name:          "test-key",
+		Status:        "active",
+		AllowedRoutes: "[]",
 	}
 	if err := st.CreateVirtualKey(vk); err != nil {
 		t.Fatalf("create test virtual key: %v", err)

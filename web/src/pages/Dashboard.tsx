@@ -59,13 +59,32 @@ interface FlowPoint {
   total_tokens: number
 }
 
-// 虚拟密钥的配额情况：alert_level 由后端按当前用量实时推导（0 正常 1 预警 2 超限）
+// 虚拟密钥的配额情况：alert_level 由后端按日/月窗口实时推导（0 正常 1 预警 2 超限），
+// alert_window 指出是哪个窗口触发的。
 interface QuotaRow {
   id: number
   name: string
-  total_budget: number
-  used_usd: number
+  daily_budget: number
+  daily_used: number
+  monthly_budget: number
+  monthly_used: number
   alert_level: number
+  alert_window: string
+}
+
+// quotaRatio 告警排序用：取触发窗口的用量占比，没有限额的窗口不参与。
+function quotaRatio(v: QuotaRow): number {
+  const day = v.daily_budget > 0 ? v.daily_used / v.daily_budget : 0
+  const month = v.monthly_budget > 0 ? v.monthly_used / v.monthly_budget : 0
+  return Math.max(day, month)
+}
+
+function quotaText(v: QuotaRow): string {
+  const window = v.alert_window === 'month'
+    ? { label: '本月', used: v.monthly_used, budget: v.monthly_budget }
+    : { label: '今日', used: v.daily_used, budget: v.daily_budget }
+  const pct = window.budget > 0 ? `（${((window.used / window.budget) * 100).toFixed(1)}%）` : ''
+  return ` ${window.label}已用 ${formatCost(window.used)} / ${formatCost(window.budget)}${pct}`
 }
 
 const modelStatusTag = (m: HealthModel) => {
@@ -152,7 +171,7 @@ export default function Dashboard() {
       setQuotaAlerts(
         (vks ?? [])
           .filter((v) => (v.alert_level ?? 0) > 0)
-          .sort((a, b) => (b.alert_level - a.alert_level) || (b.used_usd / b.total_budget - a.used_usd / a.total_budget)),
+          .sort((a, b) => (b.alert_level - a.alert_level) || quotaRatio(b) - quotaRatio(a)),
       )
     } catch (e: any) {
       message.error(e.message)
@@ -221,8 +240,7 @@ export default function Dashboard() {
                     {v.alert_level === 2 ? '已超限' : '预警'}
                   </Tag>
                   <strong>{v.name}</strong>
-                  {` 已用 ${formatCost(v.used_usd)} / ${formatCost(v.total_budget)}`}
-                  {v.total_budget > 0 && `（${((v.used_usd / v.total_budget) * 100).toFixed(1)}%）`}
+                  {quotaText(v)}
                   {v.alert_level === 2 && '，后续请求已返回 402'}
                 </span>
               ))}

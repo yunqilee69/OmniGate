@@ -18,8 +18,8 @@ func TestPutSettingsRearmsQuotaAlertsOnWarnPctRaise(t *testing.T) {
 	rt := newTestRuntime(t, db)
 	s := New(db, rt, AdminAuth{}, nil, nil)
 
-	inherited := &store.VirtualKey{Name: "inherited", Status: "active", TotalBudgetUSD: 10, WarnThresholdPct: 0}
-	own := &store.VirtualKey{Name: "own", Status: "active", TotalBudgetUSD: 10, WarnThresholdPct: 50}
+	inherited := &store.VirtualKey{Name: "inherited", Status: "active", DailyBudgetUSD: 10, WarnThresholdPct: 0}
+	own := &store.VirtualKey{Name: "own", Status: "active", DailyBudgetUSD: 10, WarnThresholdPct: 50}
 	for _, vk := range []*store.VirtualKey{inherited, own} {
 		if err := db.CreateVirtualKey(vk); err != nil {
 			t.Fatal(err)
@@ -54,7 +54,7 @@ func TestPutSettingsKeepsQuotaAlertsOnWarnPctLower(t *testing.T) {
 	rt := newTestRuntime(t, db)
 	s := New(db, rt, AdminAuth{}, nil, nil)
 
-	vk := &store.VirtualKey{Name: "inherited", Status: "active", TotalBudgetUSD: 10, WarnThresholdPct: 0}
+	vk := &store.VirtualKey{Name: "inherited", Status: "active", DailyBudgetUSD: 10, WarnThresholdPct: 0}
 	if err := db.CreateVirtualKey(vk); err != nil {
 		t.Fatal(err)
 	}

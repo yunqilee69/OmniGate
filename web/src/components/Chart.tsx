@@ -7,11 +7,14 @@ export default function Chart({ option, height = 320 }: { option: any; height?: 
 
   useEffect(() => {
     if (!divRef.current) return
-    chartRef.current = echarts.init(divRef.current)
-    const onResize = () => chartRef.current?.resize()
-    window.addEventListener('resize', onResize)
+    const el = divRef.current
+    chartRef.current = echarts.init(el)
+    // 抽屉打开时容器宽度还是 0，只听 window resize 的话图会停在一条挤在左边的轴上。
+    // 容器自己的尺寸变化（抽屉滑入、侧栏收起）都要重新量。
+    const observer = new ResizeObserver(() => chartRef.current?.resize())
+    observer.observe(el)
     return () => {
-      window.removeEventListener('resize', onResize)
+      observer.disconnect()
       chartRef.current?.dispose()
     }
   }, [])

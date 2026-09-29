@@ -63,6 +63,7 @@ type Message struct {
 	VKName    string    `json:"vk_name"`
 	UsedUSD   float64   `json:"used_usd"`
 	BudgetUSD float64   `json:"budget_usd"`
+	Window    string    `json:"window"` // day | month
 	Pct       float64   `json:"pct"`
 	WarnPct   int       `json:"warn_pct"`
 	Text      string    `json:"message"`
@@ -71,21 +72,23 @@ type Message struct {
 
 // NewQuotaMessage 构造配额告警消息。事件名与文案集中在这里，周期扫描与
 // 管理台的「发送测试」共用同一套，避免测试通过的文案和真实告警长得不一样。
-func NewQuotaMessage(level int, vkName string, vkID int64, used, budget float64, warnPct int, at time.Time) Message {
+// window 取 "day" / "month"，文案据此说明是日限额还是月限额。
+func NewQuotaMessage(level int, vkName string, vkID int64, window string, used, budget float64, warnPct int, at time.Time) Message {
 	pct := 0.0
 	if budget > 0 {
 		pct = used / budget * 100
 	}
+	label := quotaWindowLabel(window)
 
 	event := EventQuotaWarn
 	var text string
 	if level >= store.AlertLevelExceeded {
 		event = EventQuotaExceeded
-		text = fmt.Sprintf("[OmniGate 配额超限] 虚拟密钥「%s」已用满额度 %s / %s USD，后续请求将返回 402\n时间：%s",
-			vkName, money(used), money(budget), at.Format("2006-01-02 15:04"))
+		text = fmt.Sprintf("[OmniGate 配额超限] 虚拟密钥「%s」已用满%s %s / %s USD，后续请求将返回 402\n时间：%s",
+			vkName, label, money(used), money(budget), at.Format("2006-01-02 15:04"))
 	} else {
-		text = fmt.Sprintf("[OmniGate 配额预警] 虚拟密钥「%s」已用 %s / %s USD（%s%%），预警阈值 %d%%\n时间：%s",
-			vkName, money(used), money(budget), oneDecimal(pct), warnPct, at.Format("2006-01-02 15:04"))
+		text = fmt.Sprintf("[OmniGate 配额预警] 虚拟密钥「%s」%s已用 %s / %s USD（%s%%），预警阈值 %d%%\n时间：%s",
+			vkName, label, money(used), money(budget), oneDecimal(pct), warnPct, at.Format("2006-01-02 15:04"))
 	}
 
 	return Message{
@@ -95,6 +98,7 @@ func NewQuotaMessage(level int, vkName string, vkID int64, used, budget float64,
 		VKName:    vkName,
 		UsedUSD:   used,
 		BudgetUSD: budget,
+		Window:    window,
 		Pct:       pct,
 		WarnPct:   warnPct,
 		Text:      text,
@@ -104,7 +108,7 @@ func NewQuotaMessage(level int, vkName string, vkID int64, used, budget float64,
 
 // SampleQuotaMessage 构造「发送测试」用的样例消息。
 func SampleQuotaMessage(at time.Time) Message {
-	return NewQuotaMessage(store.AlertLevelWarn, "示例密钥", 0, 8.23, 10, store.DefaultWarnPct, at)
+	return NewQuotaMessage(store.AlertLevelWarn, "示例密钥", 0, "day", 8.23, 10, store.DefaultWarnPct, at)
 }
 
 // encodePayload 按渠道类型渲染请求体，返回 body 与 Content-Type。

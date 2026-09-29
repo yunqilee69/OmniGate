@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cloudomni/omnigate/internal/config"
 	"github.com/cloudomni/omnigate/internal/store"
@@ -275,7 +276,8 @@ func TestVirtualKeyResponseDerivedAlertFields(t *testing.T) {
 	rt := newTestRuntime(t, db)
 	h := NewVirtualKeyHandler(db, func() int { return rt.Snapshot().QuotaWarnPct })
 
-	vk := &store.VirtualKey{Name: "team-a", Status: "active", TotalBudgetUSD: 10, UsedUSD: 10}
+	today := store.DayKey(time.Now().Unix())
+	vk := &store.VirtualKey{Name: "team-a", Status: "active", DailyBudgetUSD: 10, DailyUsedUSD: 10, DailyWindow: today}
 	if err := db.CreateVirtualKey(vk); err != nil {
 		t.Fatal(err)
 	}
@@ -303,7 +305,7 @@ func TestVirtualKeyResponseDerivedAlertFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fresh.TotalBudgetUSD = 20 // 10/20 = 50%
+	fresh.DailyBudgetUSD = 20 // 10/20 = 50%
 	resp = h.toVKResponse(fresh, false)
 	if resp.AlertLevel != store.AlertLevelOK {
 		t.Errorf("提额后 alert_level = %d, want 0", resp.AlertLevel)
@@ -320,7 +322,8 @@ func TestVirtualKeyUpdateResponseReflectsReArm(t *testing.T) {
 	t.Cleanup(func() { _ = db.Close() })
 	h := NewVirtualKeyHandler(db, nil)
 
-	vk := &store.VirtualKey{Name: "team-a", Status: "active", TotalBudgetUSD: 10, UsedUSD: 10}
+	today := store.DayKey(time.Now().Unix())
+	vk := &store.VirtualKey{Name: "team-a", Status: "active", DailyBudgetUSD: 10, DailyUsedUSD: 10, DailyWindow: today}
 	if err := db.CreateVirtualKey(vk); err != nil {
 		t.Fatal(err)
 	}
@@ -332,7 +335,7 @@ func TestVirtualKeyUpdateResponseReflectsReArm(t *testing.T) {
 	// 提额：派生档位回落，且已通知档位被重新武装
 	w := httptest.NewRecorder()
 	r := withURLParam(httptest.NewRequest("PUT", "/api/virtual-keys/"+vkID,
-		strings.NewReader(`{"total_budget":20}`)), "id", vkID)
+		strings.NewReader(`{"daily_budget":20}`)), "id", vkID)
 	h.Update(w, r)
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d: %s", w.Code, w.Body.String())
@@ -372,7 +375,8 @@ func TestResetBudgetResponseReflectsReArm(t *testing.T) {
 	t.Cleanup(func() { _ = db.Close() })
 	h := NewVirtualKeyHandler(db, nil)
 
-	vk := &store.VirtualKey{Name: "team-a", Status: "active", TotalBudgetUSD: 10, UsedUSD: 10}
+	today := store.DayKey(time.Now().Unix())
+	vk := &store.VirtualKey{Name: "team-a", Status: "active", DailyBudgetUSD: 10, DailyUsedUSD: 10, DailyWindow: today}
 	if err := db.CreateVirtualKey(vk); err != nil {
 		t.Fatal(err)
 	}
@@ -389,7 +393,7 @@ func TestResetBudgetResponseReflectsReArm(t *testing.T) {
 	}
 	var resp VirtualKeyResponse
 	decodeInto(t, w.Body.Bytes(), &resp)
-	if resp.UsedUSD != 0 || resp.NotifiedLevel != store.AlertLevelOK || resp.AlertLevel != store.AlertLevelOK {
+	if resp.DailyUsed != 0 || resp.MonthlyUsed != 0 || resp.NotifiedLevel != store.AlertLevelOK || resp.AlertLevel != store.AlertLevelOK {
 		t.Errorf("重置预算后应清空用量并重新武装: %+v", resp)
 	}
 }
@@ -423,7 +427,7 @@ func TestVirtualKeyWarnThresholdValidation(t *testing.T) {
 	}
 
 	// 更新路径同样校验
-	vk := &store.VirtualKey{Name: "upd", Status: "active", TotalBudgetUSD: 10}
+	vk := &store.VirtualKey{Name: "upd", Status: "active", DailyBudgetUSD: 10}
 	if err := db.CreateVirtualKey(vk); err != nil {
 		t.Fatal(err)
 	}

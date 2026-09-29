@@ -272,7 +272,7 @@ func TestVKUsageRecordedForTypedEndpoint(t *testing.T) {
 		t.Fatalf("typed success must record vk usage: total_requests=%d", updated.TotalRequests)
 	}
 	wantCost := 5 * 10 / 1e6 // input 5 tokens × $10/1M
-	if updated.UsedUSD != wantCost {
-		t.Fatalf("used_usd = %v, want %v", updated.UsedUSD, wantCost)
+	if updated.DailyUsedUSD != wantCost {
+		t.Fatalf("daily_used_usd = %v, want %v", updated.DailyUsedUSD, wantCost)
 	}
 }

@@ -5,34 +5,41 @@ import (
 	"time"
 )
 
-// vkRateLimiter 虚拟 key 的进程内 RPM 限流器（固定分钟窗口，对齐墙钟）。
+// vkLimiter 虚拟密钥的进程内限流：每小时请求数（对齐墙钟）+ 并发在飞数。
 //
-// 旧实现按请求读写 SQLite 的 vk_rate_limits 表（每请求 1 次 SELECT + 1 次 UPSERT，
-// 且清理函数从未被生产代码调用、表会无限增长）；改为进程内计数后请求路径零 DB 开销。
-// 窗口状态是瞬时数据：进程重启即重置（旧实现同样只保留一分钟窗口，差异可忽略）。
-type vkRateLimiter struct {
-	mu     sync.Mutex
-	now    func() time.Time
-	minute int64           // 当前窗口键（unix 秒对齐到分钟）
-	counts map[int64]int64 // vkID → 当前窗口内的请求数
+// 两者都不落库。旧的 RPM 曾经按请求读写 SQLite，每请求一次 SELECT 加一次 UPSERT，
+// 且清理从未被生产代码调用、表会无限增长；改为进程内计数后请求路径零 DB 开销。
+// 窗口状态是瞬时数据：进程重启即重置，多实例各自计数。
+type vkLimiter struct {
+	mu       sync.Mutex
+	now      func() time.Time
+	hour     int64           // 当前窗口键（unix 秒对齐到小时）
+	counts   map[int64]int64 // vkID → 当前小时内已放行的请求数
+	inflight map[int64]int64 // vkID → 正在处理的请求数
 }
 
-func newVKRateLimiter() *vkRateLimiter {
-	return &vkRateLimiter{now: time.Now, counts: make(map[int64]int64)}
+func newVKLimiter() *vkLimiter {
+	return &vkLimiter{
+		now:      time.Now,
+		counts:   make(map[int64]int64),
+		inflight: make(map[int64]int64),
+	}
 }
 
-// rolloverLocked 跨入新的一分钟窗口时清空全部计数（窗口对齐墙钟，所有 VK 同步重置）。
-func (l *vkRateLimiter) rolloverLocked(now time.Time) {
-	m := now.Unix() / 60 * 60
-	if m != l.minute {
-		l.minute = m
+// rolloverLocked 跨入新的一小时窗口时清空全部计数（窗口对齐墙钟，所有密钥同步重置）。
+// 并发槽不随窗口清零：在飞请求还占着，清掉会让并发上限失效。
+func (l *vkLimiter) rolloverLocked(now time.Time) {
+	h := now.Unix() / 3600 * 3600
+	if h != l.hour {
+		l.hour = h
 		clear(l.counts)
 	}
 }
 
-// Allow 检查该 VK 在当前窗口是否仍有配额；limit<=0 表示不限流。
-// 只读检查不计数——计数由请求完成后调用 Record 完成（保持"被拒绝/失败的请求不占配额"的原语义）。
-func (l *vkRateLimiter) Allow(vkID, limit int64) bool {
+// allowRPH 检查该密钥在当前小时是否仍有请求配额；limit<=0 表示不限。
+// 只读检查不计数——计数由请求放行后调用 recordRPH 完成
+// （被这道限制拒绝的请求不占配额；通过之后即使上游失败也计数）。
+func (l *vkLimiter) allowRPH(vkID, limit int64) bool {
 	if limit <= 0 {
 		return true
 	}
@@ -42,10 +49,38 @@ func (l *vkRateLimiter) Allow(vkID, limit int64) bool {
 	return l.counts[vkID] < limit
 }
 
-// Record 记录一次该 VK 的请求（handler 返回后调用）。
-func (l *vkRateLimiter) Record(vkID int64) {
+// recordRPH 记录一次该密钥已放行的请求。
+func (l *vkLimiter) recordRPH(vkID int64) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.rolloverLocked(l.now())
 	l.counts[vkID]++
+}
+
+// acquire 占用一个并发槽。limit<=0 表示不限，返回的释放函数仍可安全调用。
+// 被拒绝时 ok 为 false，调用方不得再调用释放函数。
+func (l *vkLimiter) acquire(vkID, limit int64) (release func(), ok bool) {
+	noop := func() {}
+	if limit <= 0 {
+		return noop, true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.inflight[vkID] >= limit {
+		return nil, false
+	}
+	l.inflight[vkID]++
+	released := false
+	return func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if released {
+			return
+		}
+		released = true
+		l.inflight[vkID]--
+		if l.inflight[vkID] <= 0 {
+			delete(l.inflight, vkID)
+		}
+	}, true
 }

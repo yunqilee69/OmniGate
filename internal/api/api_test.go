@@ -31,11 +31,9 @@ func newTestServerWithStore(t *testing.T) (http.Handler, *store.Store, string) {
 
 	// 创建测试虚拟 key
 	vk := &store.VirtualKey{
-		Name:           "test-vk",
-		Status:         "active",
-		RPMLimit:       0,
-		TotalBudgetUSD: 0,
-		AllowedRoutes:  "[]",
+		Name:          "test-vk",
+		Status:        "active",
+		AllowedRoutes: "[]",
 	}
 	if err := st.CreateVirtualKey(vk); err != nil {
 		t.Fatal(err)

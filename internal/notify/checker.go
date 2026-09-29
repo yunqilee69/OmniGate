@@ -23,6 +23,8 @@ const (
 // virtual_key.notified_level 与 model.notified_status 只记「已通知到什么程度」，用于
 // 抑制重复通知。因此配置改动（提额、改阈值）不需要后台补偿——管理台读到的派生值立刻
 // 就是对的，而重新武装由 UpdateVirtualKey/ResetVirtualKeyBudget 在写路径上完成。
+// 档位取日窗口与月窗口里更高的那一档；过期窗口的已用金额在比较前清掉，
+// 否则昨天用满的额度会让今天一直报超限。
 //
 // 去重态刻意存在被监控实体上而不是通知表里：通知行可由用户删除，靠通知表判断「是否已
 // 通知过」会让删掉的通知下一轮复活。
@@ -116,6 +118,10 @@ func (c *Checker) CheckOnce(ctx context.Context) error {
 
 	for i := range vks {
 		vk := &vks[i]
+		// 扫描读到的是落库值，过期窗口还没被下一次请求清掉。先按当前日/月归零再派生，
+		// 与入口预检同一口径；这里只改内存副本，落库清零留给 CheckVKBudget / 结算。
+		vk.DailyUsedUSD = currentWindowUsed(vk.DailyUsedUSD, vk.DailyWindow, store.DayKey(now.Unix()))
+		vk.MonthlyUsedUSD = currentWindowUsed(vk.MonthlyUsedUSD, vk.MonthlyWindow, store.MonthKey(now))
 		warnPct := store.EffectiveWarnPct(vk, cfg.QuotaWarnPct)
 		level := store.AlertLevelOf(vk, warnPct)
 		if level == store.AlertLevelOK {
@@ -147,11 +153,20 @@ func (c *Checker) CheckOnce(ctx context.Context) error {
 		}
 
 		if len(channels) > 0 {
-			msg := NewQuotaMessage(level, vk.Name, vk.ID, vk.UsedUSD, vk.TotalBudgetUSD, warnPct, now)
+			window, used, budget := store.AlertWindow(vk, warnPct)
+			msg := NewQuotaMessage(level, vk.Name, vk.ID, window, used, budget, warnPct, now)
 			c.deliver(ctx, channels, msg, now)
 		}
 	}
 	return nil
+}
+
+// currentWindowUsed 窗口键不是当前日/月时，已用金额按 0 计（尚未落库清零的过期窗口）。
+func currentWindowUsed(used float64, window, current int64) float64 {
+	if window != 0 && window != current {
+		return 0
+	}
+	return used
 }
 
 // CheckModelHealth 派生每个模型的健康态，只在「全部密钥被禁用」及其真正恢复（active）

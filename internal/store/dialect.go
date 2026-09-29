@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -189,6 +190,79 @@ func (d Dialect) backfillDay(col string) backfillDay {
 			return DayKey(raw*86400 - int64(offset))
 		},
 	}
+}
+
+// localCalendar 把 unix 秒列折成进程本地时区的日历键。
+//
+// SQLite 用 strftime(..., 'localtime')，逐行按运行进程的本地时区换算，含夏令时。
+// MySQL / Postgres 没有「进程本地时区」：会话时区与进程时区未必一致，所以按调用时刻的
+// 固定偏移平移后再取日历。固定偏移意味着跨夏令时的历史行可能偏一小时，只在恰好跨越零点时
+// 改变归属日，与 backfillDay 同一取舍。返回的表达式产出 yyyymmdd 或 yyyymm，参数由
+// LocalCalendarArgs 给出，调用方把它放在其余绑定参数之前。
+func (d Dialect) localCalendar(col string, withDay bool) (string, []any) {
+	parts := []string{"%Y", "%m"}
+	if withDay {
+		parts = append(parts, "%d")
+	}
+	if d.IsSQLite() {
+		expr := ""
+		weight := 1
+		for i := len(parts) - 1; i >= 1; i-- {
+			weight *= 100
+		}
+		for _, part := range parts {
+			term := "CAST(strftime('" + part + "', " + col + ", 'unixepoch', 'localtime') AS INTEGER)"
+			if weight > 1 {
+				term += " * " + strconv.Itoa(weight)
+			}
+			if expr != "" {
+				expr += " + "
+			}
+			expr += term
+			weight /= 100
+		}
+		return expr, nil
+	}
+	_, offset := time.Now().Zone()
+	shifted := "(" + col + " + ?)"
+	var expr string
+	if d.IsMySQL() {
+		base := "FROM_UNIXTIME(" + shifted + ")"
+		expr = "YEAR(" + base + ") * 100"
+		if withDay {
+			expr = "YEAR(" + base + ") * 10000 + MONTH(" + base + ") * 100 + DAY(" + base + ")"
+		} else {
+			expr += " + MONTH(" + base + ")"
+		}
+	} else {
+		base := "to_timestamp(" + shifted + ") AT TIME ZONE 'UTC'"
+		expr = "EXTRACT(YEAR FROM " + base + ")::int * 100"
+		if withDay {
+			expr = "EXTRACT(YEAR FROM " + base + ")::int * 10000 + EXTRACT(MONTH FROM " + base + ")::int * 100 + EXTRACT(DAY FROM " + base + ")::int"
+		} else {
+			expr += " + EXTRACT(MONTH FROM " + base + ")::int"
+		}
+	}
+	return expr, []any{int64(offset)}
+}
+
+// LocalDayExpr 返回把 unix 秒列折成本地 yyyymmdd 的 SQL 片段。
+func (d Dialect) LocalDayExpr(col string) string {
+	expr, _ := d.localCalendar(col, true)
+	return expr
+}
+
+// LocalMonthExpr 返回把 unix 秒列折成本地 yyyymm 的 SQL 片段。
+func (d Dialect) LocalMonthExpr(col string) string {
+	expr, _ := d.localCalendar(col, false)
+	return expr
+}
+
+// LocalCalendarArgs 返回 LocalDayExpr / LocalMonthExpr 需要的绑定参数（SQLite 为空）。
+// 两个表达式的参数个数相同，调用方按实际使用的那一个取一次即可。
+func (d Dialect) LocalCalendarArgs() []any {
+	_, args := d.localCalendar("created_at", true)
+	return args
 }
 
 // BucketSQL 把 unix 秒列按 bucket 秒向下取整到桶起点。

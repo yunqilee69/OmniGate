@@ -34,11 +34,11 @@ func TestValidTypeAndTypes(t *testing.T) {
 func TestNewQuotaMessage(t *testing.T) {
 	at := time.Date(2026, 9, 28, 15, 4, 0, 0, time.Local)
 
-	warn := NewQuotaMessage(store.AlertLevelWarn, "团队A", 7, 8.23, 10, 80, at)
+	warn := NewQuotaMessage(store.AlertLevelWarn, "团队A", 7, "day", 8.23, 10, 80, at)
 	if warn.Event != EventQuotaWarn {
 		t.Errorf("event = %q, want %q", warn.Event, EventQuotaWarn)
 	}
-	for _, want := range []string{"配额预警", "团队A", "8.23", "10", "82.3%", "80%", "2026-09-28 15:04"} {
+	for _, want := range []string{"配额预警", "团队A", "日限额", "8.23", "10", "82.3%", "80%", "2026-09-28 15:04"} {
 		if !strings.Contains(warn.Text, want) {
 			t.Errorf("预警文案缺少 %q: %s", want, warn.Text)
 		}
@@ -47,11 +47,11 @@ func TestNewQuotaMessage(t *testing.T) {
 		t.Errorf("结构化字段不对: %+v", warn)
 	}
 
-	exceeded := NewQuotaMessage(store.AlertLevelExceeded, "团队B", 8, 10, 10, 80, at)
+	exceeded := NewQuotaMessage(store.AlertLevelExceeded, "团队B", 8, "month", 10, 10, 80, at)
 	if exceeded.Event != EventQuotaExceeded {
 		t.Errorf("event = %q, want %q", exceeded.Event, EventQuotaExceeded)
 	}
-	for _, want := range []string{"配额超限", "团队B", "402"} {
+	for _, want := range []string{"配额超限", "团队B", "月限额", "402"} {
 		if !strings.Contains(exceeded.Text, want) {
 			t.Errorf("超限文案缺少 %q: %s", want, exceeded.Text)
 		}
@@ -63,7 +63,7 @@ func TestNewQuotaMessage(t *testing.T) {
 }
 
 func TestEncodePayload(t *testing.T) {
-	msg := NewQuotaMessage(store.AlertLevelWarn, "k", 1, 8, 10, 80, time.Now())
+	msg := NewQuotaMessage(store.AlertLevelWarn, "k", 1, "day", 8, 10, 80, time.Now())
 	tests := []struct {
 		name    string
 		ch      Channel

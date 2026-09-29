@@ -270,14 +270,22 @@ type VirtualKey struct {
 	Name     string `gorm:"not null"`
 	Status   string `gorm:"not null;default:active"` // active | disabled
 
-	// 限流
-	RPMLimit int64 `gorm:"not null;default:0"` // 每分钟请求数限制，0=不限制
+	// 限流。RPH 与并发都是进程内计数（见 api.vkLimiter），不落用量：
+	// 每小时请求数对齐墙钟、重启清零；并发是在飞请求数，请求结束即释放。
+	RPHLimit         int64 `gorm:"not null;default:0"` // 每小时请求数，0=不限制
+	ConcurrencyLimit int64 `gorm:"not null;default:0"` // 同时在飞的请求数，0=不限制
 
-	// 配额
-	TotalBudgetUSD float64 `gorm:"not null;default:0"` // 总限额（美元），0=不限制
-	UsedUSD        float64 `gorm:"not null;default:0"` // 已使用金额
+	// 配额：按本地自然日 / 自然月的美元硬限，0=该窗口不限制。
+	// 已用金额只记当前窗口，窗口键（yyyymmdd / yyyymm）过期时由结算与预检在同一条更新里清零，
+	// 不保留「累计已用」——历史消耗从 request_log 按密钥汇总，不从这两列回放。
+	DailyBudgetUSD   float64 `gorm:"not null;default:0"` // 日限额（美元）
+	DailyUsedUSD     float64 `gorm:"not null;default:0"` // 当日已用
+	DailyWindow      int64   `gorm:"not null;default:0"` // 当日窗口键 yyyymmdd，0=尚未入账
+	MonthlyBudgetUSD float64 `gorm:"not null;default:0"` // 月限额（美元）
+	MonthlyUsedUSD   float64 `gorm:"not null;default:0"` // 当月已用
+	MonthlyWindow    int64   `gorm:"not null;default:0"` // 当月窗口键 yyyymm，0=尚未入账
 
-	// 软配额告警。当前档位不落库（由 used/total + 生效阈值实时推导，见 quota_alert.go），
+	// 软配额告警。当前档位不落库（由两个窗口的 used/limit + 生效阈值实时推导，见 quota_alert.go），
 	// 这两列只记「已经通知到什么程度」，作为抑制重复通知的依据。
 	WarnThresholdPct int   `gorm:"not null;default:0"` // 该密钥预警阈值，0=继承全局 quota.warn_pct
 	NotifiedLevel    int   `gorm:"not null;default:0"` // 已通知过的最高档位 0/1/2，仅投递成功后推进
@@ -316,23 +324,39 @@ type NotifyChannel struct {
 	UpdatedAt  int64  `json:"updated_at" gorm:"autoUpdateTime"`
 }
 
-// Notification 站内通知（管理台通知中心的一条事实记录）。
+// Notification 站内通知（一条事实记录，管理台与密钥门户共用）。
 // 与 NotifyChannel 的分工：NotifyChannel 是「往哪里外发」的配置，这里是「发生了什么」的站内记录。
 //
 // 告警去重状态刻意不放在本表：表行可由用户删除，若靠「查最近一条同 subject 的通知」判断
 // 是否需要再通知，删掉即复活、永远删不干净。去重状态一律落在被监控实体自己的列上
 // （virtual_key.notified_level、model.notified_status），本表只存事实。
+//
+// 已读状态同样不放在本表。同一条事实要给管理台和多把密钥门户看，各自的已读互不影响：
+// 一把密钥在门户里标已读，不能把管理台或其他密钥的同一条也标掉。读态落在
+// notification_read（audience = "admin" 或 "vk:<id>"）。
 type Notification struct {
 	ID    int64  `json:"id" gorm:"primaryKey;autoIncrement"`
 	Type  string `json:"type" gorm:"size:64;not null;index"` // 见 NotifyType* 常量
 	Level string `json:"level" gorm:"size:16;not null;default:'info'"`
 	Title string `json:"title" gorm:"size:255;not null"`
 	Body  string `json:"body" gorm:"type:text;not null"`
-	// Subject 事件主体，"model:12" / "vk:3" / "channel:2"，供前端跳转与排查。
+	// Subject 事件主体，"model:12" / "vk:3" / "channel:2"。
+	// 谁能看见这条由 subject 决定，见 store.NotificationVisible：
+	// vk:* 只给这把密钥的门户和管理台；model:* 给能用到该模型的密钥门户和管理台；
+	// 其余（渠道投递失败等）只给管理台。
 	Subject   string `json:"subject" gorm:"size:64;not null;default:'';index"`
-	ReadAt    int64  `json:"read_at" gorm:"not null;default:0"` // 0 = 未读
 	CreatedAt int64  `json:"created_at" gorm:"autoCreateTime;index"`
 }
+
+// NotificationRead 一条通知对一个受众的已读时刻。
+// Audience 取 "admin"（管理台）或 "vk:<id>"（某把密钥的门户）。没有行就是未读。
+type NotificationRead struct {
+	NotificationID int64  `json:"notification_id" gorm:"primaryKey"`
+	Audience       string `json:"audience" gorm:"primaryKey;size:64"`
+	ReadAt         int64  `json:"read_at" gorm:"not null"`
+}
+
+func (NotificationRead) TableName() string { return "notification_read" }
 
 // 通知级别与类型。Type 是自由字符串，新增事件类型不需要改表。
 const (

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/cloudomni/omnigate/internal/store"
 	"github.com/go-chi/chi/v5"
@@ -31,21 +32,28 @@ func NewVirtualKeyHandler(db *store.Store, warnPct func() int) *VirtualKeyHandle
 // CreateVirtualKeyRequest 创建虚拟 key 请求体。
 type CreateVirtualKeyRequest struct {
 	Name             string   `json:"name"`
-	RPMLimit         int64    `json:"rpm_limit"`
-	TotalBudget      float64  `json:"total_budget"`
+	RPHLimit         int64    `json:"rph_limit"`         // 每小时请求数，0=不限制
+	ConcurrencyLimit int64    `json:"concurrency_limit"` // 同时在飞的请求数，0=不限制
+	DailyBudget      float64  `json:"daily_budget"`      // 日限额（美元），0=不限制
+	MonthlyBudget    float64  `json:"monthly_budget"`    // 月限额（美元），0=不限制
 	AllowedRoutes    []string `json:"allowed_routes"`
 	WarnThresholdPct int      `json:"warn_threshold_pct"` // 0=继承全局阈值
 }
 
 // VirtualKeyResponse 虚拟 key 响应体（包含明文 key_value）。
 type VirtualKeyResponse struct {
-	ID            int64    `json:"id"`
-	KeyValue      string   `json:"key_value"` // 只在创建时返回完整值
-	Name          string   `json:"name"`
-	Status        string   `json:"status"`
-	RPMLimit      int64    `json:"rpm_limit"`
-	TotalBudget   float64  `json:"total_budget"`
-	UsedUSD       float64  `json:"used_usd"`
+	ID               int64   `json:"id"`
+	KeyValue         string  `json:"key_value"` // 只在创建时返回完整值
+	Name             string  `json:"name"`
+	Status           string  `json:"status"`
+	RPHLimit         int64   `json:"rph_limit"`
+	ConcurrencyLimit int64   `json:"concurrency_limit"`
+	DailyBudget      float64 `json:"daily_budget"`
+	DailyUsed        float64 `json:"daily_used"`
+	MonthlyBudget    float64 `json:"monthly_budget"`
+	MonthlyUsed      float64 `json:"monthly_used"`
+	// AlertWindow 当前告警档位来自哪个窗口："" 未触发 / "day" / "month"。
+	AlertWindow   string   `json:"alert_window"`
 	AllowedRoutes []string `json:"allowed_routes"`
 	TotalRequests int64    `json:"total_requests"`
 	LastUsedAt    int64    `json:"last_used_at"`
@@ -111,9 +119,12 @@ func (h *VirtualKeyHandler) toVKResponse(vk *store.VirtualKey, includeFullKey bo
 		KeyValue:             keyValue,
 		Name:                 vk.Name,
 		Status:               vk.Status,
-		RPMLimit:             vk.RPMLimit,
-		TotalBudget:          vk.TotalBudgetUSD,
-		UsedUSD:              vk.UsedUSD,
+		RPHLimit:             vk.RPHLimit,
+		ConcurrencyLimit:     vk.ConcurrencyLimit,
+		DailyBudget:          vk.DailyBudgetUSD,
+		DailyUsed:            effectiveDailyUsed(vk),
+		MonthlyBudget:        vk.MonthlyBudgetUSD,
+		MonthlyUsed:          effectiveMonthlyUsed(vk),
 		AllowedRoutes:        allowed,
 		AllowedRoutesInvalid: routesInvalid,
 		TotalRequests:        vk.TotalRequests,
@@ -123,8 +134,37 @@ func (h *VirtualKeyHandler) toVKResponse(vk *store.VirtualKey, includeFullKey bo
 		WarnThresholdPct:     vk.WarnThresholdPct,
 		EffectiveWarnPct:     warnPct,
 		NotifiedLevel:        vk.NotifiedLevel,
-		AlertLevel:           store.AlertLevelOf(vk, warnPct),
+		AlertLevel:           store.AlertLevelOf(displayVK(vk), warnPct),
+		AlertWindow:          alertWindowOf(vk, warnPct),
 	}
+}
+
+// displayVK 把过期窗口的已用金额视为 0 后再派生档位。
+// 窗口在下次请求或结算时才落库清零，列表展示不能拿昨天的用量说「今天已超限」。
+func displayVK(vk *store.VirtualKey) *store.VirtualKey {
+	cp := *vk
+	cp.DailyUsedUSD = effectiveDailyUsed(vk)
+	cp.MonthlyUsedUSD = effectiveMonthlyUsed(vk)
+	return &cp
+}
+
+func effectiveDailyUsed(vk *store.VirtualKey) float64 {
+	if vk.DailyWindow != 0 && vk.DailyWindow != store.DayKey(time.Now().Unix()) {
+		return 0
+	}
+	return vk.DailyUsedUSD
+}
+
+func effectiveMonthlyUsed(vk *store.VirtualKey) float64 {
+	if vk.MonthlyWindow != 0 && vk.MonthlyWindow != store.MonthKey(time.Now()) {
+		return 0
+	}
+	return vk.MonthlyUsedUSD
+}
+
+func alertWindowOf(vk *store.VirtualKey, warnPct int) string {
+	window, _, _ := store.AlertWindow(displayVK(vk), warnPct)
+	return window
 }
 
 // validateWarnThresholdPct 校验每密钥预警阈值：0=继承全局；否则须落在 [1,99]。
@@ -136,15 +176,23 @@ func validateWarnThresholdPct(pct int) error {
 	return nil
 }
 
-// validateTotalBudget 校验总额度：0=不限额；负数会让硬限（CheckVKBudget 的
-// used >= total）恒成立——该密钥的每个请求都 402，而告警侧却因 total<=0 判为「无限制」
+// validateBudget 校验日限额或月限额：0=该窗口不限额；负数会让硬限（CheckVKBudget 的
+// used >= limit）恒成立——该密钥的每个请求都 402，而告警侧却因 limit<=0 判为「无限制」
 // 永远不提醒，两边结论相反且都无提示。NaN/Inf 同样拒绝，它们写进库后比较全为假值行为。
-func validateTotalBudget(v float64) error {
+func validateBudget(name string, v float64) error {
 	if math.IsNaN(v) || math.IsInf(v, 0) {
-		return fmt.Errorf("total_budget must be a finite number")
+		return fmt.Errorf("%s must be a finite number", name)
 	}
 	if v < 0 {
-		return fmt.Errorf("total_budget must be >= 0 (0 means unlimited)")
+		return fmt.Errorf("%s must be >= 0 (0 means unlimited)", name)
+	}
+	return nil
+}
+
+// validateCountLimit 校验每小时请求数与并发上限：0=不限制，负数没有意义。
+func validateCountLimit(name string, v int64) error {
+	if v < 0 {
+		return fmt.Errorf("%s must be >= 0 (0 means unlimited)", name)
 	}
 	return nil
 }
@@ -199,7 +247,19 @@ func (h *VirtualKeyHandler) Create(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid_request", err.Error())
 		return
 	}
-	if err := validateTotalBudget(req.TotalBudget); err != nil {
+	if err := validateBudget("daily_budget", req.DailyBudget); err != nil {
+		writeErr(w, 400, "invalid_request", err.Error())
+		return
+	}
+	if err := validateBudget("monthly_budget", req.MonthlyBudget); err != nil {
+		writeErr(w, 400, "invalid_request", err.Error())
+		return
+	}
+	if err := validateCountLimit("rph_limit", req.RPHLimit); err != nil {
+		writeErr(w, 400, "invalid_request", err.Error())
+		return
+	}
+	if err := validateCountLimit("concurrency_limit", req.ConcurrencyLimit); err != nil {
 		writeErr(w, 400, "invalid_request", err.Error())
 		return
 	}
@@ -218,8 +278,10 @@ func (h *VirtualKeyHandler) Create(w http.ResponseWriter, r *http.Request) {
 	vk := &store.VirtualKey{
 		Name:             req.Name,
 		Status:           "active",
-		RPMLimit:         req.RPMLimit,
-		TotalBudgetUSD:   req.TotalBudget,
+		RPHLimit:         req.RPHLimit,
+		ConcurrencyLimit: req.ConcurrencyLimit,
+		DailyBudgetUSD:   req.DailyBudget,
+		MonthlyBudgetUSD: req.MonthlyBudget,
 		WarnThresholdPct: req.WarnThresholdPct,
 		AllowedRoutes:    allowedRoutesJSON,
 	}
@@ -269,8 +331,10 @@ func (h *VirtualKeyHandler) Get(w http.ResponseWriter, r *http.Request) {
 type UpdateVirtualKeyRequest struct {
 	Name             *string   `json:"name"`
 	Status           *string   `json:"status"`
-	RPMLimit         *int64    `json:"rpm_limit"`
-	TotalBudget      *float64  `json:"total_budget"`
+	RPHLimit         *int64    `json:"rph_limit"`
+	ConcurrencyLimit *int64    `json:"concurrency_limit"`
+	DailyBudget      *float64  `json:"daily_budget"`
+	MonthlyBudget    *float64  `json:"monthly_budget"`
 	AllowedRoutes    *[]string `json:"allowed_routes"`
 	WarnThresholdPct *int      `json:"warn_threshold_pct"`
 }
@@ -300,15 +364,33 @@ func (h *VirtualKeyHandler) Update(w http.ResponseWriter, r *http.Request) {
 	if req.Status != nil {
 		vk.Status = *req.Status
 	}
-	if req.RPMLimit != nil {
-		vk.RPMLimit = *req.RPMLimit
-	}
-	if req.TotalBudget != nil {
-		if err := validateTotalBudget(*req.TotalBudget); err != nil {
+	if req.RPHLimit != nil {
+		if err := validateCountLimit("rph_limit", *req.RPHLimit); err != nil {
 			writeErr(w, 400, "invalid_request", err.Error())
 			return
 		}
-		vk.TotalBudgetUSD = *req.TotalBudget
+		vk.RPHLimit = *req.RPHLimit
+	}
+	if req.ConcurrencyLimit != nil {
+		if err := validateCountLimit("concurrency_limit", *req.ConcurrencyLimit); err != nil {
+			writeErr(w, 400, "invalid_request", err.Error())
+			return
+		}
+		vk.ConcurrencyLimit = *req.ConcurrencyLimit
+	}
+	if req.DailyBudget != nil {
+		if err := validateBudget("daily_budget", *req.DailyBudget); err != nil {
+			writeErr(w, 400, "invalid_request", err.Error())
+			return
+		}
+		vk.DailyBudgetUSD = *req.DailyBudget
+	}
+	if req.MonthlyBudget != nil {
+		if err := validateBudget("monthly_budget", *req.MonthlyBudget); err != nil {
+			writeErr(w, 400, "invalid_request", err.Error())
+			return
+		}
+		vk.MonthlyBudgetUSD = *req.MonthlyBudget
 	}
 	if req.WarnThresholdPct != nil {
 		if err := validateWarnThresholdPct(*req.WarnThresholdPct); err != nil {
@@ -381,6 +463,56 @@ func (h *VirtualKeyHandler) ResetBudget(w http.ResponseWriter, r *http.Request) 
 	}
 
 	writeJSON(w, 200, h.toVKResponse(vk, false))
+}
+
+// spendResponse 一把密钥的金额历史。Points 按 period 升序，缺数据的窗口由前端补 0。
+type spendResponse struct {
+	Bucket string               `json:"bucket"` // day | month
+	Points []store.VKSpendPoint `json:"points"`
+}
+
+// Spend 一把密钥的金额历史：默认近 30 个自然日，bucket=month 时近 12 个自然月。
+// 口径与结算一致（成功且非估算），只服务这一把密钥。
+func (h *VirtualKeyHandler) Spend(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, 400, "invalid_id", "id must be a positive integer")
+		return
+	}
+	if _, err := h.db.GetVirtualKey(id); err != nil {
+		writeErr(w, 404, "not_found", "virtual key not found")
+		return
+	}
+	resp, err := spendFor(h.db, id, r.URL.Query().Get("bucket"))
+	if err != nil {
+		writeErr(w, 500, "db_error", err.Error())
+		return
+	}
+	writeJSON(w, 200, resp)
+}
+
+// spendFor 计算一把密钥的金额历史窗口。bucket 非 month 一律按日。
+// 查询失败时返回错误：金额历史是只读展示，静默成空图会让「没花过钱」和「查不出来」无法区分。
+func spendFor(db *store.Store, vkID int64, bucket string) (spendResponse, error) {
+	now := time.Now()
+	monthly := bucket == "month"
+	var from time.Time
+	label := "day"
+	if monthly {
+		label = "month"
+		from = time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.Local).AddDate(0, -11, 0)
+	} else {
+		start := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.Local)
+		from = start.AddDate(0, 0, -29)
+	}
+	points, err := db.VKSpend(vkID, monthly, from.Unix(), now.Unix())
+	if err != nil {
+		return spendResponse{}, err
+	}
+	if points == nil {
+		points = []store.VKSpendPoint{}
+	}
+	return spendResponse{Bucket: label, Points: points}, nil
 }
 
 // RevealKey 查看完整密钥（仅用于需要时查看）。

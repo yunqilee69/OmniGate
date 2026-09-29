@@ -38,23 +38,44 @@ func (s *Store) SettleRequest(log *RequestLog, attempts []RequestAttempt) error 
 		UpsertDaily(tx, log)
 
 		// 成功且非估算才结算 VK 用量：估算 token 会把虚假费用写入预算。
-		// 原子条件更新：有总额度时 used_usd + cost 不得超过 total_budget_usd，
-		// 并发成功请求不会把预算冲穿。无额度（0=不限制）仍无条件累加。
+		// 日/月窗口的换桶与入账在同一条更新里完成（见 creditVKUsage）：
+		// 窗口过期时这笔费用从 0 起算，不能先读旧的已用金额再另写一笔。
+		// 有限额时 used + cost 不得超过限额，并发成功请求不会把额度冲穿；
+		// 不限额（0）仍无条件累加，供管理台展示「今日/本月已用」。
 		if log.VKID > 0 && log.Status == "success" && !log.TokensEstimated {
-			now := time.Now().Unix()
-			q := tx.Model(&VirtualKey{}).Where("id = ?", log.VKID).
-				Where("total_budget_usd = 0 OR used_usd + ? <= total_budget_usd", log.Cost)
-			res := q.Updates(map[string]any{
-				"used_usd":       gorm.Expr("used_usd + ?", log.Cost),
-				"total_requests": gorm.Expr("total_requests + 1"),
-				"last_used_at":   now,
-			})
-			if res.Error != nil {
-				slog.Warn("record vk usage failed", "err", res.Error, "vk_id", log.VKID, "request_id", log.RequestID)
-			} else if res.RowsAffected == 0 {
-				slog.Warn("vk budget exceeded at settle", "vk_id", log.VKID, "cost", log.Cost, "request_id", log.RequestID)
+			if err := creditVKUsage(tx, log); err != nil {
+				slog.Warn("record vk usage failed", "err", err, "vk_id", log.VKID, "request_id", log.RequestID)
 			}
 		}
 		return nil
 	})
+}
+
+// creditVKUsage 把一笔成功费用计入密钥的日窗口与月窗口。
+//
+// 换桶不能拆成「先读再写」：读到的是昨天的已用金额，另写一笔会把昨天的账带进今天。
+// 所以窗口过期与否放进同一条 UPDATE 的表达式里——窗口键不是当前日/月时从 0 起算，
+// 否则在已用金额上累加。限额为 0 表示该窗口不限制，无条件累加；限额大于 0 时
+// 累加后不得超过限额，超出则整笔不入账（日与月必须一起成功，不能只记一边）。
+func creditVKUsage(tx *gorm.DB, log *RequestLog) error {
+	now := time.Now()
+	day, month := DayKey(now.Unix()), MonthKey(now)
+	res := tx.Model(&VirtualKey{}).Where("id = ?", log.VKID).Where(`
+		(daily_budget_usd = 0 OR (CASE WHEN daily_window = ? THEN daily_used_usd ELSE 0 END) + ? <= daily_budget_usd)
+		AND (monthly_budget_usd = 0 OR (CASE WHEN monthly_window = ? THEN monthly_used_usd ELSE 0 END) + ? <= monthly_budget_usd)`,
+		day, log.Cost, month, log.Cost).Updates(map[string]any{
+		"daily_used_usd":   gorm.Expr("CASE WHEN daily_window = ? THEN daily_used_usd ELSE 0 END + ?", day, log.Cost),
+		"daily_window":     day,
+		"monthly_used_usd": gorm.Expr("CASE WHEN monthly_window = ? THEN monthly_used_usd ELSE 0 END + ?", month, log.Cost),
+		"monthly_window":   month,
+		"total_requests":   gorm.Expr("total_requests + 1"),
+		"last_used_at":     now.Unix(),
+	})
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		slog.Warn("vk budget exceeded at settle", "vk_id", log.VKID, "cost", log.Cost, "request_id", log.RequestID)
+	}
+	return nil
 }

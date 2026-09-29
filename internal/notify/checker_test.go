@@ -93,10 +93,14 @@ func (h *harness) setSetting(key string, value any) {
 	}
 }
 
-// seedVK 建一个带额度的虚拟密钥并直接写入用量（绕过结算路径）。
+// seedVK 建一个带日限额的虚拟密钥并直接写入当日用量（绕过结算路径）。
+// 窗口键写成今天，否则扫描会把用量当成过期窗口清掉。
 func (h *harness) seedVK(name string, used, budget float64, warnPct int) *store.VirtualKey {
 	h.t.Helper()
-	vk := &store.VirtualKey{Name: name, Status: "active", TotalBudgetUSD: budget, WarnThresholdPct: warnPct}
+	vk := &store.VirtualKey{
+		Name: name, Status: "active", DailyBudgetUSD: budget, WarnThresholdPct: warnPct,
+		DailyWindow: store.DayKey(h.now.Unix()),
+	}
 	if err := h.st.CreateVirtualKey(vk); err != nil {
 		h.t.Fatal(err)
 	}
@@ -106,17 +110,17 @@ func (h *harness) seedVK(name string, used, budget float64, warnPct int) *store.
 
 func (h *harness) setUsed(vk *store.VirtualKey, used float64) {
 	h.t.Helper()
-	// 用 Update 写用量列：UpdateVirtualKey 会因配额/阈值未变而不动告警档位，
+	// 直接写用量列：UpdateVirtualKey 会因配额/阈值未变而不动告警档位，
 	// 正好模拟「结算只累加用量」的真实语义。
-	if err := h.st.DB.Model(&store.VirtualKey{}).Where("id = ?", vk.ID).Update("used_usd", used).Error; err != nil {
+	if err := h.st.DB.Model(&store.VirtualKey{}).Where("id = ?", vk.ID).Update("daily_used_usd", used).Error; err != nil {
 		h.t.Fatal(err)
 	}
-	vk.UsedUSD = used
+	vk.DailyUsedUSD = used
 }
 
 func (h *harness) raiseBudget(vk *store.VirtualKey, budget float64) {
 	h.t.Helper()
-	vk.TotalBudgetUSD = budget
+	vk.DailyBudgetUSD = budget
 	if err := h.st.UpdateVirtualKey(vk); err != nil {
 		h.t.Fatal(err)
 	}
@@ -170,11 +174,15 @@ func (h *harness) checkHealth() {
 // notifications 按 id 倒序读取全部通知。
 func (h *harness) notifications() []store.Notification {
 	h.t.Helper()
-	rows, _, err := h.st.ListNotifications(false, 200, 0)
+	rows, _, err := h.st.ListNotifications(store.NotificationScope{Admin: true}, store.NotifyAudienceAdmin, false, 200, 0)
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	return rows
+	out := make([]store.Notification, len(rows))
+	for i := range rows {
+		out[i] = rows[i].Notification
+	}
+	return out
 }
 
 // ofType 过滤出指定类型的通知。
@@ -190,7 +198,7 @@ func (h *harness) ofType(typ string) []store.Notification {
 
 func (h *harness) unreadCount() int64 {
 	h.t.Helper()
-	n, err := h.st.CountUnreadNotifications()
+	n, err := h.st.CountUnreadNotifications(store.NotificationScope{Admin: true}, store.NotifyAudienceAdmin)
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -667,13 +675,14 @@ func TestDeliveryCancelledByCtxNotRecordedAsFailure(t *testing.T) {
 	if err := st.CreateNotifyChannel(ch); err != nil {
 		t.Fatal(err)
 	}
-	vk := &store.VirtualKey{Name: "vk", Status: "active", TotalBudgetUSD: 10, UsedUSD: 9.5}
+	fixed := time.Unix(1700000000, 0)
+	vk := &store.VirtualKey{Name: "vk", Status: "active", DailyBudgetUSD: 10, DailyUsedUSD: 9.5, DailyWindow: store.DayKey(fixed.Unix())}
 	if err := st.CreateVirtualKey(vk); err != nil {
 		t.Fatal(err)
 	}
 
 	ck := New(st, rt)
-	ck.now = func() time.Time { return time.Unix(harnessNowUnix, 0) }
+	ck.now = func() time.Time { return fixed }
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)

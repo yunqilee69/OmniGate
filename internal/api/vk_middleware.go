@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -56,10 +57,12 @@ func GetVKFromContext(ctx context.Context) (*store.VirtualKey, bool) {
 	return vkctx.From(ctx)
 }
 
-// VKRateLimitMiddleware 虚拟 key 限流中间件。
-// 检查 RPM 限制（进程内固定分钟窗口，零 DB 开销）；计数在 handler 返回后记录，
-// 保持"被拒绝的请求不消耗配额"的原语义。
-func VKRateLimitMiddleware(l *vkRateLimiter) func(http.Handler) http.Handler {
+// VKRateLimitMiddleware 虚拟 key 限流中间件：每小时请求数 + 并发上限。
+//
+// 每小时请求数在放行后计数（被这道限制拒绝的不占配额，通过之后即使上游失败也计数）。
+// 并发在进入时占槽，请求结束（含流式写完）才释放；被拒绝的不占槽。
+// 两者都是进程内计数，进程重启清零，多实例各自计数。
+func VKRateLimitMiddleware(l *vkLimiter) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			vk, ok := GetVKFromContext(r.Context())
@@ -68,14 +71,22 @@ func VKRateLimitMiddleware(l *vkRateLimiter) func(http.Handler) http.Handler {
 				return
 			}
 
-			if !l.Allow(vk.ID, vk.RPMLimit) {
-				w.Header().Set("X-RateLimit-Limit-Requests", formatInt64(vk.RPMLimit))
-				writeErr(w, 429, "rate_limit_exceeded", "rate limit exceeded")
+			release, ok := l.acquire(vk.ID, vk.ConcurrencyLimit)
+			if !ok {
+				w.Header().Set("X-Concurrency-Limit", formatInt64(vk.ConcurrencyLimit))
+				writeErr(w, 429, "concurrency_exceeded", "too many concurrent requests")
 				return
 			}
+			defer release()
+
+			if !l.allowRPH(vk.ID, vk.RPHLimit) {
+				w.Header().Set("X-RateLimit-Limit-Requests", formatInt64(vk.RPHLimit))
+				writeErr(w, 429, "rate_limit_exceeded", "hourly request limit exceeded")
+				return
+			}
+			l.recordRPH(vk.ID)
 
 			next.ServeHTTP(w, r)
-			l.Record(vk.ID)
 		})
 	}
 }
@@ -92,10 +103,16 @@ func VKBudgetMiddleware(db *store.Store) func(http.Handler) http.Handler {
 
 			// 检查配额
 			if err := db.CheckVKBudget(vk); err != nil {
-				if err == store.ErrVKBudgetExceeded {
-					w.Header().Set("X-Budget-Limit", formatFloat64(vk.TotalBudgetUSD))
-					w.Header().Set("X-Budget-Used", formatFloat64(vk.UsedUSD))
-					writeErr(w, 402, "budget_exceeded", "budget exceeded")
+				if errors.Is(err, store.ErrVKBudgetExceeded) {
+					limit, used := vk.MonthlyBudgetUSD, vk.MonthlyUsedUSD
+					msg := "monthly budget exceeded"
+					if errors.Is(err, store.ErrVKBudgetDay) {
+						limit, used = vk.DailyBudgetUSD, vk.DailyUsedUSD
+						msg = "daily budget exceeded"
+					}
+					w.Header().Set("X-Budget-Limit", formatFloat64(limit))
+					w.Header().Set("X-Budget-Used", formatFloat64(used))
+					writeErr(w, 402, "budget_exceeded", msg)
 				} else {
 					writeErr(w, 500, "budget_error", err.Error())
 				}

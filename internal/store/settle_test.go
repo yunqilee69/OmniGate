@@ -10,7 +10,7 @@ import (
 func TestSettleRequestPendingUpdate(t *testing.T) {
 	db := setupTestDB(t)
 
-	vk := &VirtualKey{Name: "test", Status: "active", TotalBudgetUSD: 100}
+	vk := &VirtualKey{Name: "test", Status: "active", DailyBudgetUSD: 100}
 	if err := db.CreateVirtualKey(vk); err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +77,7 @@ func TestSettleRequestPendingUpdate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if updated.UsedUSD != 0.25 || updated.TotalRequests != 1 {
+	if updated.DailyUsedUSD != 0.25 || updated.MonthlyUsedUSD != 0.25 || updated.TotalRequests != 1 {
 		t.Fatalf("vk usage not settled: %+v", updated)
 	}
 }
@@ -113,7 +113,7 @@ func TestSettleRequestNoVKCreditOnFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if updated.UsedUSD != 0 || updated.TotalRequests != 0 {
+	if updated.DailyUsedUSD != 0 || updated.TotalRequests != 0 {
 		t.Fatalf("failure must not credit vk: %+v", updated)
 	}
 }
@@ -133,15 +133,21 @@ func TestSettleRequestNoVKCreditOnEstimated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if updated.UsedUSD != 0 || updated.TotalRequests != 0 {
+	if updated.DailyUsedUSD != 0 || updated.TotalRequests != 0 {
 		t.Fatalf("estimated usage must not credit vk: %+v", updated)
 	}
 }
 
-// TestSettleRequestVKBudgetCap 有额度时 used_usd + cost 不得超过总额，超额不入账。
+// TestSettleRequestVKBudgetCap 有限额时 used + cost 不得超过该窗口，超额整笔不入账
+// （日与月必须一起成功，不能只记一边）。
 func TestSettleRequestVKBudgetCap(t *testing.T) {
 	db := setupTestDB(t)
-	vk := &VirtualKey{Name: "capped", Status: "active", TotalBudgetUSD: 1.0, UsedUSD: 0.8}
+	today := DayKey(time.Now().Unix())
+	vk := &VirtualKey{
+		Name: "capped", Status: "active",
+		DailyBudgetUSD: 1.0, DailyUsedUSD: 0.8, DailyWindow: today,
+		MonthlyBudgetUSD: 10,
+	}
 	if err := db.CreateVirtualKey(vk); err != nil {
 		t.Fatal(err)
 	}
@@ -153,15 +159,43 @@ func TestSettleRequestVKBudgetCap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if updated.UsedUSD != 0.8 || updated.TotalRequests != 0 {
-		t.Fatalf("over-budget settle must not credit: %+v", updated)
+	if updated.DailyUsedUSD != 0.8 || updated.MonthlyUsedUSD != 0 || updated.TotalRequests != 0 {
+		t.Fatalf("over-budget settle must not credit either window: %+v", updated)
 	}
 }
 
-// TestSettleRequestVKUnlimitedStillCredits 总额度 0=不限制，仍累加 used_usd。
+// TestSettleRequestVKWindowRollover 窗口过期时这笔费用从 0 起算，不能把昨天的已用金额带进来。
+func TestSettleRequestVKWindowRollover(t *testing.T) {
+	db := setupTestDB(t)
+	staleDay := DayKey(time.Now().Add(-48 * time.Hour).Unix())
+	vk := &VirtualKey{
+		Name: "rollover", Status: "active",
+		DailyBudgetUSD: 1, DailyUsedUSD: 0.9, DailyWindow: staleDay,
+		MonthlyBudgetUSD: 10, MonthlyUsedUSD: 0.9, MonthlyWindow: MonthKey(time.Now().AddDate(0, -2, 0)),
+	}
+	if err := db.CreateVirtualKey(vk); err != nil {
+		t.Fatal(err)
+	}
+	log := RequestLog{RequestID: "req-roll", Route: "r", Status: "success", VKID: vk.ID, Cost: 0.4}
+	if err := db.SettleRequest(&log, nil); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := db.GetVirtualKey(vk.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.DailyUsedUSD != 0.4 || updated.DailyWindow != DayKey(time.Now().Unix()) {
+		t.Fatalf("daily window must restart from this cost: %+v", updated)
+	}
+	if updated.MonthlyUsedUSD != 0.4 || updated.MonthlyWindow != MonthKey(time.Now()) {
+		t.Fatalf("monthly window must restart from this cost: %+v", updated)
+	}
+}
+
+// TestSettleRequestVKUnlimitedStillCredits 限额 0=不限制，仍累加当日与当月已用。
 func TestSettleRequestVKUnlimitedStillCredits(t *testing.T) {
 	db := setupTestDB(t)
-	vk := &VirtualKey{Name: "open", Status: "active", TotalBudgetUSD: 0}
+	vk := &VirtualKey{Name: "open", Status: "active"}
 	if err := db.CreateVirtualKey(vk); err != nil {
 		t.Fatal(err)
 	}
@@ -173,8 +207,8 @@ func TestSettleRequestVKUnlimitedStillCredits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if updated.UsedUSD != 12.5 || updated.TotalRequests != 1 {
-		t.Fatalf("unlimited vk must still credit: %+v", updated)
+	if updated.DailyUsedUSD != 12.5 || updated.MonthlyUsedUSD != 12.5 || updated.TotalRequests != 1 {
+		t.Fatalf("unlimited vk must still credit both windows: %+v", updated)
 	}
 }
 

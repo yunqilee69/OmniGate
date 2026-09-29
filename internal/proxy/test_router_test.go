@@ -54,11 +54,9 @@ func newStackWithRTMAndVK(t *testing.T) (*store.Store, *config.RuntimeManager, s
 
 	// 创建测试虚拟 key
 	vk := &store.VirtualKey{
-		Name:           "test-key",
-		Status:         "active",
-		RPMLimit:       0,
-		TotalBudgetUSD: 0,
-		AllowedRoutes:  "[]",
+		Name:          "test-key",
+		Status:        "active",
+		AllowedRoutes: "[]",
 	}
 	if err := st.CreateVirtualKey(vk); err != nil {
 		t.Fatal(err)

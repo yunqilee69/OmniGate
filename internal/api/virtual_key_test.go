@@ -45,10 +45,12 @@ func TestVirtualKeyCreate(t *testing.T) {
 	db.DB.Create(&store.Route{Name: "route2"})
 
 	req := CreateVirtualKeyRequest{
-		Name:          "test-key",
-		RPMLimit:      100,
-		TotalBudget:   50.0,
-		AllowedRoutes: []string{"route1", "route2"},
+		Name:             "test-key",
+		RPHLimit:         100,
+		ConcurrencyLimit: 4,
+		DailyBudget:      5,
+		MonthlyBudget:    50.0,
+		AllowedRoutes:    []string{"route1", "route2"},
 	}
 	body, _ := json.Marshal(req)
 
@@ -75,8 +77,11 @@ func TestVirtualKeyCreate(t *testing.T) {
 	if len(resp.KeyValue) < 20 {
 		t.Error("key_value should be full length on create")
 	}
-	if resp.RPMLimit != 100 {
-		t.Errorf("rpm_limit mismatch: %d", resp.RPMLimit)
+	if resp.RPHLimit != 100 || resp.ConcurrencyLimit != 4 {
+		t.Errorf("limits mismatch: rph=%d concurrency=%d", resp.RPHLimit, resp.ConcurrencyLimit)
+	}
+	if resp.DailyBudget != 5 || resp.MonthlyBudget != 50 {
+		t.Errorf("budgets mismatch: daily=%v monthly=%v", resp.DailyBudget, resp.MonthlyBudget)
 	}
 	if len(resp.AllowedRoutes) != 2 {
 		t.Errorf("allowed_routes mismatch: %v", resp.AllowedRoutes)
@@ -145,7 +150,7 @@ func TestVirtualKeyCreateMissingName(t *testing.T) {
 
 	handler := NewVirtualKeyHandler(db, nil)
 
-	req := CreateVirtualKeyRequest{RPMLimit: 100}
+	req := CreateVirtualKeyRequest{RPHLimit: 100}
 	body, _ := json.Marshal(req)
 
 	w := httptest.NewRecorder()
@@ -230,20 +235,19 @@ func TestVirtualKeyUpdate(t *testing.T) {
 	handler := NewVirtualKeyHandler(db, nil)
 
 	vk := &store.VirtualKey{
-		Name:           "test",
-		Status:         "active",
-		RPMLimit:       100,
-		TotalBudgetUSD: 50.0,
+		Name:     "test",
+		Status:   "active",
+		RPHLimit: 100,
 	}
 	db.CreateVirtualKey(vk)
 
 	newName := "updated"
 	newStatus := "disabled"
-	newRPM := int64(200)
+	newRPH := int64(200)
 	req := UpdateVirtualKeyRequest{
 		Name:     &newName,
 		Status:   &newStatus,
-		RPMLimit: &newRPM,
+		RPHLimit: &newRPH,
 	}
 	body, _ := json.Marshal(req)
 
@@ -265,8 +269,8 @@ func TestVirtualKeyUpdate(t *testing.T) {
 	if vk2.Status != "disabled" {
 		t.Errorf("status not updated: %s", vk2.Status)
 	}
-	if vk2.RPMLimit != 200 {
-		t.Errorf("rpm_limit not updated: %d", vk2.RPMLimit)
+	if vk2.RPHLimit != 200 {
+		t.Errorf("rph_limit not updated: %d", vk2.RPHLimit)
 	}
 }
 
@@ -305,8 +309,9 @@ func TestVirtualKeyResetBudget(t *testing.T) {
 	vk := &store.VirtualKey{
 		Name:           "test",
 		Status:         "active",
-		TotalBudgetUSD: 100.0,
-		UsedUSD:        80.0,
+		DailyBudgetUSD: 100.0,
+		DailyUsedUSD:   80.0,
+		MonthlyUsedUSD: 80.0,
 	}
 	db.CreateVirtualKey(vk)
 
@@ -322,8 +327,8 @@ func TestVirtualKeyResetBudget(t *testing.T) {
 
 	// Verify reset
 	vk2, _ := db.GetVirtualKey(1)
-	if vk2.UsedUSD != 0 {
-		t.Errorf("used should be 0, got %f", vk2.UsedUSD)
+	if vk2.DailyUsedUSD != 0 || vk2.MonthlyUsedUSD != 0 {
+		t.Errorf("window usage should be 0, got daily=%f monthly=%f", vk2.DailyUsedUSD, vk2.MonthlyUsedUSD)
 	}
 }
 
@@ -411,19 +416,25 @@ func TestVKAllowedRoutesInvalidFlag(t *testing.T) {
 	}
 }
 
-// TestVirtualKeyRejectsNegativeBudget 负额度必须拒绝：硬限用 used >= total，
-// 负数会让该密钥的每个请求都 402，而告警侧按 total<=0 当成不限额永远不提醒。
+// TestVirtualKeyRejectsNegativeBudget 负额度必须拒绝：硬限用 used >= limit，
+// 负数会让该密钥的每个请求都 402，而告警侧按 limit<=0 当成不限额永远不提醒。
 func TestVirtualKeyRejectsNegativeBudget(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
 
 	handler := NewVirtualKeyHandler(db, nil)
 
-	body, _ := json.Marshal(CreateVirtualKeyRequest{Name: "neg", TotalBudget: -5})
+	body, _ := json.Marshal(CreateVirtualKeyRequest{Name: "neg", DailyBudget: -5})
 	w := httptest.NewRecorder()
 	handler.Create(w, httptest.NewRequest("POST", "/api/virtual-keys", bytes.NewReader(body)))
 	if w.Code != 400 {
-		t.Errorf("创建负额度: got %d, want 400 (%s)", w.Code, w.Body.String())
+		t.Errorf("创建负日限额: got %d, want 400 (%s)", w.Code, w.Body.String())
+	}
+	body, _ = json.Marshal(CreateVirtualKeyRequest{Name: "neg-month", MonthlyBudget: -1})
+	w = httptest.NewRecorder()
+	handler.Create(w, httptest.NewRequest("POST", "/api/virtual-keys", bytes.NewReader(body)))
+	if w.Code != 400 {
+		t.Errorf("创建负月限额: got %d, want 400 (%s)", w.Code, w.Body.String())
 	}
 
 	vk := &store.VirtualKey{Name: "ok", Status: "active"}
@@ -431,17 +442,17 @@ func TestVirtualKeyRejectsNegativeBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	neg := -1.0
-	body, _ = json.Marshal(UpdateVirtualKeyRequest{TotalBudget: &neg})
+	body, _ = json.Marshal(UpdateVirtualKeyRequest{MonthlyBudget: &neg})
 	w = httptest.NewRecorder()
 	r := withURLParam(httptest.NewRequest("PUT", "/api/virtual-keys/1", bytes.NewReader(body)), "id", "1")
 	handler.Update(w, r)
 	if w.Code != 400 {
-		t.Errorf("更新为负额度: got %d, want 400 (%s)", w.Code, w.Body.String())
+		t.Errorf("更新为负月限额: got %d, want 400 (%s)", w.Code, w.Body.String())
 	}
 
 	// 0 = 不限额，必须放行
 	zero := 0.0
-	body, _ = json.Marshal(UpdateVirtualKeyRequest{TotalBudget: &zero})
+	body, _ = json.Marshal(UpdateVirtualKeyRequest{DailyBudget: &zero})
 	w = httptest.NewRecorder()
 	r = withURLParam(httptest.NewRequest("PUT", "/api/virtual-keys/1", bytes.NewReader(body)), "id", "1")
 	handler.Update(w, r)
@@ -450,16 +461,16 @@ func TestVirtualKeyRejectsNegativeBudget(t *testing.T) {
 	}
 }
 
-// TestValidateTotalBudgetRejectsNonFinite 非有限值写进库后所有比较行为都不确定，直接拒绝。
-func TestValidateTotalBudgetRejectsNonFinite(t *testing.T) {
+// TestValidateBudgetRejectsNonFinite 非有限值写进库后所有比较行为都不确定，直接拒绝。
+func TestValidateBudgetRejectsNonFinite(t *testing.T) {
 	for _, v := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), -0.01} {
-		if err := validateTotalBudget(v); err == nil {
-			t.Errorf("validateTotalBudget(%v) = nil, want error", v)
+		if err := validateBudget("daily_budget", v); err == nil {
+			t.Errorf("validateBudget(%v) = nil, want error", v)
 		}
 	}
 	for _, v := range []float64{0, 0.01, 100} {
-		if err := validateTotalBudget(v); err != nil {
-			t.Errorf("validateTotalBudget(%v) = %v, want nil", v, err)
+		if err := validateBudget("daily_budget", v); err != nil {
+			t.Errorf("validateBudget(%v) = %v, want nil", v, err)
 		}
 	}
 }
