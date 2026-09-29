@@ -45,7 +45,7 @@ const fmtTime = (ts: number) =>
       })
     : '从未使用'
 
-// 密钥概览：余额与 RPM 用带数字的进度条直观呈现，其余密钥属性收在右侧只读描述里。
+// 密钥概览：名称、密钥、路由这些身份信息在前，余额与 RPM 进度条收在后面。
 // rpmNow 是最近 60 秒的调用数（由仪表盘轮询带来），用于对照 RPM 上限。
 function KeyOverview({ rpmNow }: { rpmNow: number }) {
   const { me, reload } = useMe()
@@ -67,6 +67,41 @@ function KeyOverview({ rpmNow }: { rpmNow: number }) {
       style={{ marginBottom: 16 }}
     >
       <Row gutter={[32, 16]}>
+        <Col xs={24} lg={15}>
+          <Descriptions column={2} size="small" colon={false} labelStyle={{ color: '#999', width: 88 }}>
+            <Descriptions.Item label="名称">{me.name}</Descriptions.Item>
+            <Descriptions.Item label="状态">
+              <Tag color={me.status === 'active' ? 'green' : 'default'} style={{ marginInlineEnd: 0 }}>
+                {me.status === 'active' ? '启用' : '已禁用'}
+              </Tag>
+            </Descriptions.Item>
+            <Descriptions.Item label="密钥">
+              <Typography.Text code copyable style={{ fontSize: 12 }}>
+                {me.key_value}
+              </Typography.Text>
+            </Descriptions.Item>
+            <Descriptions.Item label="RPM">
+              {me.rpm_limit > 0 ? `${me.rpm_limit} 次/分钟` : <span style={{ color: '#999' }}>无限制</span>}
+            </Descriptions.Item>
+            <Descriptions.Item label="允许的路由" span={2}>
+              {me.allowed_routes_invalid ? (
+                <Tooltip title="密钥的路由白名单存储值无法解析，实际调用会被拒绝。请联系管理员重新设置。">
+                  <Tag color="error">配置异常</Tag>
+                </Tooltip>
+              ) : me.allowed_routes && me.allowed_routes.length > 0 ? (
+                <Space size={[0, 4]} wrap>
+                  {me.allowed_routes.map((n) => (
+                    <Tag key={n}>{n}</Tag>
+                  ))}
+                </Space>
+              ) : (
+                <span style={{ color: '#999' }}>全部路由</span>
+              )}
+            </Descriptions.Item>
+            <Descriptions.Item label="创建时间">{fmtTime(me.created_at)}</Descriptions.Item>
+            <Descriptions.Item label="最近使用">{fmtTime(me.last_used_at)}</Descriptions.Item>
+          </Descriptions>
+        </Col>
         <Col xs={24} lg={9}>
           <Space direction="vertical" size={16} style={{ width: '100%' }}>
             <div>
@@ -105,41 +140,6 @@ function KeyOverview({ rpmNow }: { rpmNow: number }) {
               累计调用 <span style={{ color: '#171717', fontWeight: 600 }}>{formatNumber(me.total_requests)}</span> 次
             </div>
           </Space>
-        </Col>
-        <Col xs={24} lg={15}>
-          <Descriptions column={2} size="small" colon={false} labelStyle={{ color: '#999', width: 88 }}>
-            <Descriptions.Item label="名称">{me.name}</Descriptions.Item>
-            <Descriptions.Item label="状态">
-              <Tag color={me.status === 'active' ? 'green' : 'default'} style={{ marginInlineEnd: 0 }}>
-                {me.status === 'active' ? '启用' : '已禁用'}
-              </Tag>
-            </Descriptions.Item>
-            <Descriptions.Item label="密钥">
-              <Typography.Text code copyable style={{ fontSize: 12 }}>
-                {me.key_value}
-              </Typography.Text>
-            </Descriptions.Item>
-            <Descriptions.Item label="RPM">
-              {me.rpm_limit > 0 ? `${me.rpm_limit} 次/分钟` : <span style={{ color: '#999' }}>无限制</span>}
-            </Descriptions.Item>
-            <Descriptions.Item label="允许的路由" span={2}>
-              {me.allowed_routes_invalid ? (
-                <Tooltip title="密钥的路由白名单存储值无法解析，实际调用会被拒绝。请联系管理员重新设置。">
-                  <Tag color="error">配置异常</Tag>
-                </Tooltip>
-              ) : me.allowed_routes && me.allowed_routes.length > 0 ? (
-                <Space size={[0, 4]} wrap>
-                  {me.allowed_routes.map((n) => (
-                    <Tag key={n}>{n}</Tag>
-                  ))}
-                </Space>
-              ) : (
-                <span style={{ color: '#999' }}>全部路由</span>
-              )}
-            </Descriptions.Item>
-            <Descriptions.Item label="创建时间">{fmtTime(me.created_at)}</Descriptions.Item>
-            <Descriptions.Item label="最近使用">{fmtTime(me.last_used_at)}</Descriptions.Item>
-          </Descriptions>
         </Col>
       </Row>
     </Card>

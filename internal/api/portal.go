@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cloudomni/omnigate/internal/proxy"
 	"github.com/cloudomni/omnigate/internal/store"
 )
 
@@ -90,6 +91,45 @@ type portalTargetResp struct {
 	PriceCurrency string  `json:"price_currency"`
 	// Usage 当前密钥对该目标模型的真实用量（该密钥近 30 天）；从未调用过为 null。
 	Usage *portalUsage `json:"usage,omitempty"`
+	// Status 派生健康态，与 /api/health 同一套 store.ModelHealth：
+	// active 有密钥可用；cooldown 绑定密钥全部冷却中；disabled 全部永久禁用。
+	// 未绑定密钥也归 disabled——门户只展示这三态，调用方看不到「无密钥」这种内部态。
+	Status string `json:"status"`
+}
+
+// portalMcpTools 算出一个 MCP 目标对该密钥暴露的工具。
+// all=true 用后端已同步清单（没同步过就是空，由界面说「清单待同步」）；
+// 否则按白名单取：快照里有的带上描述与 schema，没有的只留名称，避免把还没探测到的工具说成不存在。
+func portalMcpTools(synced []proxy.Tool, all bool, names []string) []portalMcpToolResp {
+	byName := make(map[string]proxy.Tool, len(synced))
+	for _, t := range synced {
+		byName[t.Name] = t
+	}
+	if all {
+		names = make([]string, 0, len(synced))
+		for _, t := range synced {
+			names = append(names, t.Name)
+		}
+	}
+	out := make([]portalMcpToolResp, 0, len(names))
+	for _, n := range names {
+		item := portalMcpToolResp{Name: n}
+		if t, ok := byName[n]; ok {
+			item.Description = t.Description
+			item.InputSchema = t.InputSchema
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+// portalMcpToolResp 该密钥在一条 MCP 路由上能调用的工具。
+// 名称、描述、入参 schema 都是调用方 tools/list 本来就能问到的，不含后端地址与密钥。
+// 白名单里有、但后端快照还没同步到的工具只回名称，描述与 schema 为空。
+type portalMcpToolResp struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description,omitempty"`
+	InputSchema map[string]any `json:"input_schema,omitempty"`
 }
 
 // portalRouteResp 可调用的逻辑路由。
@@ -100,11 +140,11 @@ type portalRouteResp struct {
 	Remark            string             `json:"remark"`
 	FallbackModelName string             `json:"fallback_model_name,omitempty"`
 	Targets           []portalTargetResp `json:"targets"`
-	// McpTools 仅 endpoint=mcp 的路由有值：该密钥能调用的工具名（各目标白名单的并集；
-	// 目标未配白名单时用后端已同步的工具名补齐）。ExposedAll 表示路由未限制白名单。
+	// McpTools 仅 endpoint=mcp 的路由有值：该密钥能调用的工具（各目标白名单的并集；
+	// 目标未配白名单时用后端已同步的工具补齐）。ExposedAll 表示路由未限制白名单。
 	// 不含后端地址、密钥等内部信息。
-	McpTools   []string `json:"mcp_tools,omitempty"`
-	ExposedAll bool     `json:"exposed_all,omitempty"`
+	McpTools   []portalMcpToolResp `json:"mcp_tools,omitempty"`
+	ExposedAll bool                `json:"exposed_all,omitempty"`
 }
 
 // portalDirectResp provider/model 直达模型（仅不限路由的密钥可用）。
@@ -120,6 +160,8 @@ type portalDirectResp struct {
 	PerCallPrice  float64      `json:"per_call_price"`
 	PriceCurrency string       `json:"price_currency"`
 	Usage         *portalUsage `json:"usage,omitempty"`
+	// Status 与路由目标同一套派生健康态（active / cooldown / disabled）。
+	Status string `json:"status"`
 }
 
 // portalModels 该密钥实际可调用的模型与路由（只读）。字段刻意收窄：
@@ -163,13 +205,12 @@ func (s *Server) portalModels(w http.ResponseWriter, r *http.Request) {
 	for _, m := range models {
 		modelByID[m.ID] = m
 	}
-	// 后端已同步的工具名：路由未配白名单（暴露全部）时名单是空的，界面拿不到「能调哪些工具」，
-	// 只能用这份快照补。工具名不是内部信息——调用方 tools/list 一问就有，后端地址与密钥仍然不外发。
-	syncedTools := make(map[int64][]string, len(mcpBackends))
+	// 后端已同步的工具定义：路由未配白名单（暴露全部）时名单是空的，界面拿不到「能调哪些工具」，
+	// 只能用这份快照补。名称、描述、入参 schema 调用方 tools/list 一问就有，不是内部信息；
+	// 后端地址与密钥仍然不外发。
+	syncedTools := make(map[int64][]proxy.Tool, len(mcpBackends))
 	for _, b := range mcpBackends {
-		for _, t := range decodeMCPTools(b.ToolsJSON) {
-			syncedTools[b.ID] = append(syncedTools[b.ID], t.Name)
-		}
+		syncedTools[b.ID] = decodeMCPTools(b.ToolsJSON)
 	}
 
 	// 该密钥近 30 天、按 provider/model 聚合的真实用量，供模型广场展示时延/速度/热度。
@@ -202,6 +243,18 @@ func (s *Server) portalModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// 状态与管理台健康检查同一份快照：绑定密钥全部永久禁用才是 disabled，
+	// 全部冷却中才是 cooldown，有任一可用密钥就是 active。门户只认这三态。
+	health, err := s.store.LoadModelHealth()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	statusOf := func(modelID int64) string {
+		status, _, _, _, _, _ := health.StatusOf(modelID)
+		return portalModelStatus(status)
+	}
+
 	result := make([]portalRouteResp, 0, len(routes))
 	for _, rt := range routes {
 		if restricted && !scope[rt.ID] {
@@ -230,18 +283,20 @@ func (s *Server) portalModels(w http.ResponseWriter, r *http.Request) {
 				PerCallPrice:  m.PerCallPrice,
 				PriceCurrency: m.PriceCurrency,
 				Usage:         usageByPM[providerName[m.ProviderID]+"/"+m.Name],
+				Status:        statusOf(m.ID),
 			})
 		}
 		for _, mt := range rt.McpTargets {
 			all, names := store.ParseExposedTools(mt.ExposedToolsJSON)
+			tools := portalMcpTools(syncedTools[mt.MCPBackendID], all, names)
 			if all {
 				out.ExposedAll = true
-				names = syncedTools[mt.MCPBackendID]
 			}
-			for _, n := range names {
-				if !slices.Contains(out.McpTools, n) {
-					out.McpTools = append(out.McpTools, n)
+			for _, tool := range tools {
+				if slices.ContainsFunc(out.McpTools, func(have portalMcpToolResp) bool { return have.Name == tool.Name }) {
+					continue
 				}
+				out.McpTools = append(out.McpTools, tool)
 			}
 		}
 		if out.Targets == nil {
@@ -266,6 +321,7 @@ func (s *Server) portalModels(w http.ResponseWriter, r *http.Request) {
 				PerCallPrice:  m.PerCallPrice,
 				PriceCurrency: m.PriceCurrency,
 				Usage:         usageByPM[providerName[m.ProviderID]+"/"+m.Name],
+				Status:        statusOf(m.ID),
 			})
 		}
 	}
@@ -275,6 +331,18 @@ func (s *Server) portalModels(w http.ResponseWriter, r *http.Request) {
 		"direct":     direct,
 		"restricted": restricted,
 	})
+}
+
+// portalModelStatus 把 store.ModelHealth 的派生态收成门户对外的三态。
+// active 原样；cooldown 原样；no_key（未绑定 / 无活跃密钥）与其余一律 disabled——
+// 调用方只需要知道「现在能不能用」，内部原因不外发。
+func portalModelStatus(status string) string {
+	switch status {
+	case "active", "cooldown":
+		return status
+	default:
+		return "disabled"
+	}
 }
 
 // portalSafeDims 门户允许的分组维度。刻意不含 key（会暴露上游密钥身份）与 virtual_key
@@ -361,6 +429,15 @@ func (s *Server) portalLogs(w http.ResponseWriter, r *http.Request) {
 		conds = append(conds, "r.status = ?")
 		args = append(args, v)
 	}
+	// route 是调用方传入的 model 字段：逻辑路由名，或 provider/model 直达 id。
+	if v := q.Get("route"); v != "" {
+		conds = append(conds, "r.route = ?")
+		args = append(args, v)
+	}
+	if v := q.Get("provider"); v != "" {
+		conds = append(conds, "r.provider = ?")
+		args = append(args, v)
+	}
 	if v := q.Get("model"); v != "" {
 		conds = append(conds, "r.model = ?")
 		args = append(args, v)
@@ -398,4 +475,37 @@ func (s *Server) portalLogs(w http.ResponseWriter, r *http.Request) {
 		rows = []portalLogItem{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"total": total, "items": rows})
+}
+
+// portalLogFilters 该密钥日志里出现过的路由与提供商，供日志页下拉。
+// 只扫自己的行，不读当前配置：路由改名或模型下线后，历史日志仍要能按原值筛出来。
+// 直达请求的 route 就是 provider/model，与逻辑路由名混在同一列，下拉里不拆开。
+func (s *Server) portalLogFilters(w http.ResponseWriter, r *http.Request) {
+	vk, ok := portalVK(w, r)
+	if !ok {
+		return
+	}
+	distinct := func(col string) ([]string, error) {
+		var rows []string
+		err := s.store.DB.Table("request_log").
+			Where("vk_id = ? AND status <> 'pending' AND "+col+" <> ''", vk.ID).
+			Distinct().
+			Order(col).
+			Pluck(col, &rows).Error
+		if rows == nil {
+			rows = []string{}
+		}
+		return rows, err
+	}
+	routes, err := distinct("route")
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	providers, err := distinct("provider")
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"routes": routes, "providers": providers})
 }

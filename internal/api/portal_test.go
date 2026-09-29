@@ -403,6 +403,33 @@ func TestPortalLogsScopedAndProjected(t *testing.T) {
 	if len(items) != 1 || items[0].(map[string]any)["request_id"] != "req-a1" {
 		t.Errorf("items = %v, want only req-a1", items)
 	}
+
+	// 路由 / 提供商 / 模型是精确匹配：对不上就空，不能把别人的或别的模型混进来。
+	miss := doV1(t, h, "GET", "/portal/api/logs?route=other&provider=prov1&model=m1", nil, vkAToken)
+	if miss.Code != http.StatusOK {
+		t.Fatalf("filtered logs: %d %s", miss.Code, miss.Body.String())
+	}
+	if total, _ := decodeObj(t, miss)["total"].(float64); total != 0 {
+		t.Errorf("mismatched route total = %v, want 0", total)
+	}
+	hit := doV1(t, h, "GET", "/portal/api/logs?route=rt1&provider=prov1&model=m1", nil, vkAToken)
+	if hit.Code != http.StatusOK {
+		t.Fatalf("matched logs: %d %s", hit.Code, hit.Body.String())
+	}
+	if total, _ := decodeObj(t, hit)["total"].(float64); total != 1 {
+		t.Errorf("matched filter total = %v, want 1", total)
+	}
+
+	// 下拉只列自己日志里出现过的值，不能把别人的路由/提供商带出来。
+	filters := decodeObj(t, doV1(t, h, "GET", "/portal/api/logs/filters", nil, vkAToken))
+	gotRoutes, _ := filters["routes"].([]any)
+	gotProviders, _ := filters["providers"].([]any)
+	if len(gotRoutes) != 1 || gotRoutes[0] != "rt1" {
+		t.Errorf("filter routes = %v, want [rt1]", gotRoutes)
+	}
+	if len(gotProviders) != 1 || gotProviders[0] != "prov1" {
+		t.Errorf("filter providers = %v, want [prov1]", gotProviders)
+	}
 }
 
 func TestPortalDisabledKeyRejected(t *testing.T) {
@@ -472,15 +499,175 @@ func TestPortalModelsExpandsExposedAllMcpTools(t *testing.T) {
 	}
 	rawTools, _ := row["mcp_tools"].([]any)
 	got := make([]string, 0, len(rawTools))
+	var readFile map[string]any
 	for _, n := range rawTools {
-		got = append(got, n.(string))
+		tool, _ := n.(map[string]any)
+		name, _ := tool["name"].(string)
+		got = append(got, name)
+		if name == "read_file" {
+			readFile = tool
+		}
 	}
 	slices.Sort(got)
 	want := []string{"read_file", "search", "write_file"}
 	if !slices.Equal(got, want) {
 		t.Errorf("mcp_tools = %v, want %v", got, want)
 	}
+	// 种子把描述写成工具名、schema 写成 {"type":"object"}：门户要原样带上，列表才能展示。
+	if readFile == nil || readFile["description"] != "read_file" {
+		t.Errorf("read_file description = %v, want read_file", readFile)
+	}
+	schema, _ := readFile["input_schema"].(map[string]any)
+	if schema["type"] != "object" {
+		t.Errorf("read_file input_schema = %v, want type=object", readFile["input_schema"])
+	}
 	if raw := rec.Body.String(); strings.Contains(raw, b1.TargetURL) || strings.Contains(raw, b2.TargetURL) {
 		t.Errorf("portal response leaked upstream url: %s", raw)
+	}
+}
+
+// seedPortalBoundKey 给已有模型绑一把同提供商密钥。不绑密钥时 ModelHealth 是 no_key，
+// 门户把它收成 disabled，测 active / cooldown 必须先有绑定。
+func seedPortalBoundKey(t *testing.T, st *store.Store, modelID int64, name string) int64 {
+	t.Helper()
+	var m store.Model
+	if err := st.DB.First(&m, modelID).Error; err != nil {
+		t.Fatal(err)
+	}
+	k := store.ApiKey{ProviderID: m.ProviderID, Name: name, KeyValue: "sk-" + name}
+	if err := st.DB.Create(&k).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DB.Create(&store.ModelKey{ModelID: modelID, KeyID: k.ID, Weight: 1}).Error; err != nil {
+		t.Fatal(err)
+	}
+	return k.ID
+}
+
+// TestPortalModelsStatus 锁广场三态与 ModelHealth 同口径，且只外发这三态：
+// 有可用密钥 = active；绑定密钥全部冷却中 = cooldown；全部永久禁用、或根本没绑密钥 = disabled。
+// 路由目标与直达模型都要带上，缺一处卡片和直达列表就会对不上。
+func TestPortalModelsStatus(t *testing.T) {
+	h, st, _ := newTestServerWithStore(t)
+	routeID := seedPortalFixture(t, st) // prov1/m1，未绑密钥 → disabled
+
+	var m1 store.Model
+	if err := st.DB.Where("name = ?", "m1").First(&m1).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	p2 := store.Provider{Name: "prov2", BaseURL: "https://up.example"}
+	if err := st.DB.Create(&p2).Error; err != nil {
+		t.Fatal(err)
+	}
+	mCool := store.Model{ProviderID: p2.ID, Name: "cooling", Type: "chat", Protocol: "completions", BillingMode: "token", PriceCurrency: "USD"}
+	mDead := store.Model{ProviderID: p2.ID, Name: "banned", Type: "chat", Protocol: "completions", BillingMode: "token", PriceCurrency: "USD"}
+	if err := st.DB.Create(&mCool).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DB.Create(&mDead).Error; err != nil {
+		t.Fatal(err)
+	}
+	coolKey := seedPortalBoundKey(t, st, mCool.ID, "k-cool")
+	deadKey := seedPortalBoundKey(t, st, mDead.ID, "k-dead")
+	now := time.Now().Unix()
+	if err := st.DB.Create(&store.ModelKeyBan{ModelID: mCool.ID, KeyID: coolKey, Status: "temp_banned", BannedUntil: now + 3600}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DB.Create(&store.ModelKeyBan{ModelID: mDead.ID, KeyID: deadKey, Status: "perm_banned"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []store.Model{mCool, mDead} {
+		if err := st.DB.Create(&store.RouteTarget{RouteID: routeID, ModelID: m.ID, Weight: 1}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	vk := &store.VirtualKey{Name: "看状态", Status: "active", AllowedRoutes: "[]"}
+	if err := st.CreateVirtualKey(vk); err != nil {
+		t.Fatal(err)
+	}
+	obj := decodeObj(t, doV1(t, h, "GET", "/portal/api/models", nil, vk.KeyValue))
+
+	routes, _ := obj["routes"].([]any)
+	targets, _ := routes[0].(map[string]any)["targets"].([]any)
+	got := map[string]string{}
+	for _, raw := range targets {
+		m := raw.(map[string]any)
+		got[m["model_name"].(string)] = m["status"].(string)
+	}
+	if got["m1"] != "disabled" || got["cooling"] != "cooldown" || got["banned"] != "disabled" {
+		t.Errorf("route target status = %v, want m1=disabled cooling=cooldown banned=disabled", got)
+	}
+
+	direct, _ := obj["direct"].([]any)
+	directStatus := map[string]string{}
+	for _, raw := range direct {
+		m := raw.(map[string]any)
+		directStatus[m["id"].(string)] = m["status"].(string)
+	}
+	if directStatus["prov2/cooling"] != "cooldown" || directStatus["prov2/banned"] != "disabled" || directStatus["prov1/m1"] != "disabled" {
+		t.Errorf("direct status = %v", directStatus)
+	}
+
+	// 再给 m1 绑一把没被禁的密钥：有一个能用，整条路由的这个目标就该是 active。
+	seedPortalBoundKey(t, st, m1.ID, "k-live")
+	obj = decodeObj(t, doV1(t, h, "GET", "/portal/api/models", nil, vk.KeyValue))
+	routes, _ = obj["routes"].([]any)
+	targets, _ = routes[0].(map[string]any)["targets"].([]any)
+	for _, raw := range targets {
+		m := raw.(map[string]any)
+		if m["model_name"] == "m1" && m["status"] != "active" {
+			t.Errorf("m1 with a live key: status = %v, want active", m["status"])
+		}
+	}
+}
+
+// TestPortalNotificationsReadOnly 门户铃铛与管理台看同一张通知表，但只能读：
+// 标记已读、删除都不挂在 /portal/api 上，否则密钥持有者能改掉管理员的通知。
+func TestPortalNotificationsReadOnly(t *testing.T) {
+	h, st, vkToken := newTestServerWithStore(t)
+	n := &store.Notification{Type: "model.disabled", Level: "error", Title: "模型已禁用", Body: "全部密钥不可用", Subject: "model:1"}
+	if err := st.CreateNotification(n); err != nil {
+		t.Fatal(err)
+	}
+
+	list := doV1(t, h, "GET", "/portal/api/notifications", nil, vkToken)
+	if list.Code != http.StatusOK {
+		t.Fatalf("list: got %d: %s", list.Code, list.Body.String())
+	}
+	obj := decodeObj(t, list)
+	if obj["unread"] != float64(1) || obj["total"] != float64(1) {
+		t.Errorf("list = unread %v total %v, want 1/1", obj["unread"], obj["total"])
+	}
+	items, _ := obj["items"].([]any)
+	if len(items) != 1 || items[0].(map[string]any)["title"] != "模型已禁用" {
+		t.Errorf("items = %v", items)
+	}
+
+	count := decodeObj(t, doV1(t, h, "GET", "/portal/api/notifications/unread-count", nil, vkToken))
+	if count["unread"] != float64(1) {
+		t.Errorf("unread-count = %v, want 1", count["unread"])
+	}
+
+	for _, c := range []struct {
+		method, path string
+	}{
+		{"POST", fmt.Sprintf("/portal/api/notifications/%d/read", n.ID)},
+		{"POST", "/portal/api/notifications/read-all"},
+		{"DELETE", fmt.Sprintf("/portal/api/notifications/%d", n.ID)},
+		{"DELETE", "/portal/api/notifications/read"},
+	} {
+		rec := doV1(t, h, c.method, c.path, nil, vkToken)
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("%s %s: got %d, want 404（门户不提供写入口）", c.method, c.path, rec.Code)
+		}
+	}
+	still, err := st.CountUnreadNotifications()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if still != 1 {
+		t.Errorf("unread after rejected writes = %d, want 1", still)
 	}
 }

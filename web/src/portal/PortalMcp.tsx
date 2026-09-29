@@ -2,14 +2,14 @@ import { useEffect, useMemo, useState } from 'react'
 import { Alert, Button, Card, Col, Empty, Row, Spin, Typography, message } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
 import ModelCard from './PlazaCard'
-import PortalModelDetail from './PortalModelDetail'
+import PortalMcpDetail from './PortalMcpDetail'
 import { portalApi } from './portalApi'
 import { toPlazaItems, type PlazaItem } from './plaza'
 import type { PortalModels as PortalModelsData } from './types'
 
 // MCP 页：把该密钥可调用的 MCP 路由单独列出来。与管理台「MCP」页不同，这里给的是调用侧
-// 视角——路由名（即 /v1/mcp/{name} 的路径段）、能调哪些工具、curl 与一键测试；后端地址与
-// 密钥仍然不外发。卡片与详情弹窗复用模型广场那一套，只是把端点类型过滤成 mcp。
+// 视角——路由名（即 /v1/mcp/{name} 的路径段）、客户端接入配置、能调哪些工具；后端地址与
+// 密钥仍然不外发。卡片复用模型广场那一套，详情是配置示例加工具列表。
 export default function PortalMcp() {
   const [data, setData] = useState<PortalModelsData | null>(null)
   const [loading, setLoading] = useState(true)
@@ -81,7 +81,7 @@ export default function PortalMcp() {
         )}
       </Spin>
 
-      <PortalModelDetail item={selected} onClose={() => setSelected(null)} />
+      <PortalMcpDetail item={selected} onClose={() => setSelected(null)} />
     </div>
   )
 }

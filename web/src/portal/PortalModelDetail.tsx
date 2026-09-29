@@ -2,15 +2,16 @@ import { useEffect, useState } from 'react'
 import { Alert, Button, Descriptions, Modal, Progress, Space, Tabs, Tag, Tooltip, Typography } from 'antd'
 import { ThunderboltOutlined } from '@ant-design/icons'
 import { endpointLabel } from '../constants/endpoints'
-import { buildCurl, buildCurlCmd, CodeBlock, endpointPath, routePath, sampleBody } from '../helpers/requestSamples'
-import { formatCost, formatNumber } from '../utils/format'
+import { buildCurl, buildCurlCmd, CodeBlock, endpointPath, sampleBody } from '../helpers/requestSamples'
+import { formatNumber } from '../utils/format'
 import { getPortalKey } from './portalApi'
-import { avatarColor, mcpToolsText, priceText, type PlazaItem, type PlazaPrice } from './plaza'
+import { avatarColor, priceText, statusLabel, type PlazaItem, type PlazaPrice } from './plaza'
+import StatusTag from '../components/StatusTag'
 
 // 一键测试只对能用「一个最小请求体」跑通的端点开放：stt 要上传音频、video 是异步任务、
-// image/tts 返回二进制，都不适合一个按钮代劳（mcp 用 JSON-RPC 的 tools/list，只是列工具，
-// 成本极低，因此可测）——其余端点引导复制 curl 自行测试。
-const TESTABLE = new Set(['completions', 'messages', 'responses', 'gemini', 'embedding', 'rerank', 'mcp'])
+// image/tts 返回二进制，都不适合一个按钮代劳——其余端点引导复制 curl 自行测试。
+// MCP 路由不进这个弹窗，接入配置在独立的 MCP 页。
+const TESTABLE = new Set(['completions', 'messages', 'responses', 'gemini', 'embedding', 'rerank'])
 
 // 测试请求刻意压到很小的输出上限，避免用户点一下按钮就被扣掉一整段长回答的费用。
 const TEST_MAX_TOKENS = 32
@@ -82,14 +83,6 @@ function extractReply(endpoint: string, raw: string): string {
   if (endpoint === 'responses') return j?.output_text ?? JSON.stringify(j).slice(0, 400)
   if (endpoint === 'embedding') return `向量维度 ${j?.data?.[0]?.embedding?.length ?? '未知'}`
   if (endpoint === 'rerank') return `返回 ${(j?.results ?? []).length} 条重排结果`
-  if (endpoint === 'mcp') {
-    const tools = j?.result?.tools
-    if (Array.isArray(tools)) {
-      const names = tools.map((t: any) => t?.name).filter(Boolean)
-      return `可用工具 ${tools.length} 个${names.length ? '：' + names.join('、') : ''}`
-    }
-    return JSON.stringify(j).slice(0, 300)
-  }
   return JSON.stringify(j).slice(0, 400)
 }
 
@@ -106,7 +99,7 @@ export default function PortalModelDetail({ item, onClose }: { item: PlazaItem |
   if (!item) return null
 
   const base = window.location.origin
-  const path = item.endpoint === 'mcp' ? routePath({ name: item.name, endpoint: 'mcp' }) : endpointPath(item.endpoint)
+  const path = endpointPath(item.endpoint)
   const testable = TESTABLE.has(item.endpoint)
   const note = priceNote(item.price)
 
@@ -163,6 +156,9 @@ export default function PortalModelDetail({ item, onClose }: { item: PlazaItem |
             {item.name}
           </Typography.Text>
           <Tag style={{ marginInlineEnd: 0 }}>{item.kind === 'route' ? '路由' : '模型'}</Tag>
+          <StatusTag tone={item.status === 'active' ? 'ok' : item.status === 'cooldown' ? 'warn' : 'error'}>
+            {statusLabel(item.status)}
+          </StatusTag>
         </Space>
       }
       open={!!item}
@@ -189,7 +185,7 @@ export default function PortalModelDetail({ item, onClose }: { item: PlazaItem |
         </Descriptions.Item>
         <Descriptions.Item label="端点类型">{endpointLabel(item.endpoint)}</Descriptions.Item>
         <Descriptions.Item label="价格口径">
-          {item.endpoint === 'mcp' ? '按上游工具调用' : item.price.billing_mode === 'per_call' ? '按次计费' : '按量计费'}
+          {item.price.billing_mode === 'per_call' ? '按次计费' : '按量计费'}
           {note && (
             <Tooltip title={note}>
               <Tag color="blue" style={{ marginInlineStart: 8, marginInlineEnd: 0 }}>
@@ -198,80 +194,65 @@ export default function PortalModelDetail({ item, onClose }: { item: PlazaItem |
             </Tooltip>
           )}
         </Descriptions.Item>
-        <Descriptions.Item label="价格">
-          {/* MCP 路由没有 token/次数单价，上游按工具调用计费；显示 $0/M 会让人以为免费 */}
-          {item.endpoint === 'mcp' ? <span style={{ color: '#8f8f8f' }}>按上游工具调用计费</span> : priceText(item.price)}
-        </Descriptions.Item>
+        <Descriptions.Item label="价格">{priceText(item.price)}</Descriptions.Item>
         {item.fallback && <Descriptions.Item label="兜底模型">{item.fallback}</Descriptions.Item>}
         {item.remark && (
           <Descriptions.Item label="说明" span={2}>
             {item.remark}
           </Descriptions.Item>
         )}
-        {item.endpoint === 'mcp' && (
-          <Descriptions.Item label="暴露工具" span={2}>
-            {mcpToolsText(item)}
-          </Descriptions.Item>
-        )}
       </Descriptions>
 
-      {/* MCP 路由没有物理模型目标，工具清单已在上面「暴露工具」里；这里再画一次带权重的目标
-          列表只会得出「0 个目标模型 / 该路由未配置目标模型」，把正常的 MCP 路由说成配错了。 */}
-      {item.endpoint !== 'mcp' && (
-        <>
-          <div className="eyebrow" style={{ marginBottom: 8 }}>
-            {item.kind === 'route' ? `提供商占比（${item.targets.length} 个目标模型）` : '提供方'}
-          </div>
-          <div style={{ marginBottom: 16 }}>
-            {item.targets.length === 0 ? (
-              <Alert type="info" showIcon message="该路由未配置目标模型" />
-            ) : (
-              item.targets.map((t) => (
-                <div key={`${t.provider}/${t.model}`} style={{ marginBottom: 10 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <span
-                      style={{
-                        display: 'inline-flex',
-                        width: 18,
-                        height: 18,
-                        borderRadius: 4,
-                        background: avatarColor(t.provider),
-                        color: '#fff',
-                        fontSize: 10,
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        flexShrink: 0,
-                      }}
-                    >
-                      {t.provider.slice(0, 1).toUpperCase()}
-                    </span>
-                    <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      {t.provider}/{t.model}
-                    </span>
-                    <span style={{ fontSize: 12, color: '#8f8f8f' }}>
-                      权重 {t.weight} · {(t.share * 100).toFixed(1)}%
-                    </span>
-                  </div>
-                  <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
-                    <Progress
-                      percent={Number((t.share * 100).toFixed(1))}
-                      showInfo={false}
-                      size="small"
-                      strokeColor="#171717"
-                      style={{ flex: 1, marginBottom: 0 }}
-                    />
-                    <span style={{ fontSize: 12, color: '#4d4d4d', whiteSpace: 'nowrap' }}>
-                      {t.billing_mode === 'per_call'
-                        ? `${formatCost(t.per_call_price)} / 次`
-                        : `输入 ${formatCost(t.input_price)}/M · 输出 ${formatCost(t.output_price)}/M`}
-                    </span>
-                  </div>
-                </div>
-              ))
-            )}
-          </div>
-        </>
-      )}
+      <div className="eyebrow" style={{ marginBottom: 8 }}>
+        {item.kind === 'route' ? `提供商占比（${item.targets.length} 个目标模型）` : '提供方'}
+      </div>
+      <div style={{ marginBottom: 16 }}>
+        {item.targets.length === 0 ? (
+          <Alert type="info" showIcon message="该路由未配置目标模型" />
+        ) : (
+          item.targets.map((t) => (
+            <div key={`${t.provider}/${t.model}`} style={{ marginBottom: 10 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <span
+                  style={{
+                    display: 'inline-flex',
+                    width: 18,
+                    height: 18,
+                    borderRadius: 4,
+                    background: avatarColor(t.provider),
+                    color: '#fff',
+                    fontSize: 10,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    flexShrink: 0,
+                  }}
+                >
+                  {t.provider.slice(0, 1).toUpperCase()}
+                </span>
+                <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {t.provider}/{t.model}
+                </span>
+                <span style={{ fontSize: 12, color: '#8f8f8f' }}>
+                  权重 {t.weight} · {(t.share * 100).toFixed(1)}%
+                </span>
+                <StatusTag tone={t.status === 'active' ? 'ok' : t.status === 'cooldown' ? 'warn' : 'error'}>
+                  {statusLabel(t.status)}
+                </StatusTag>
+              </div>
+              <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
+                <Progress
+                  percent={Number((t.share * 100).toFixed(1))}
+                  showInfo={false}
+                  size="small"
+                  strokeColor="#171717"
+                  style={{ flex: 1, marginBottom: 0 }}
+                />
+                <span style={{ fontSize: 12, color: '#4d4d4d', whiteSpace: 'nowrap' }}>{priceText(t)}</span>
+              </div>
+            </div>
+          ))
+        )}
+      </div>
 
       <div className="eyebrow" style={{ marginBottom: 4 }}>
         我的用量

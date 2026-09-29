@@ -4,7 +4,8 @@ import { Button, Card, Tag, Tooltip, Typography } from 'antd'
 import { endpointLabel } from '../constants/endpoints'
 import { routePath } from '../helpers/requestSamples'
 import { formatNumber } from '../utils/format'
-import { avatarColor, mcpToolCountText, priceText, type PlazaItem } from './plaza'
+import { avatarColor, mcpToolCountText, priceText, statusLabel, type PlazaItem } from './plaza'
+import StatusTag from '../components/StatusTag'
 
 /** 卡面最多平铺几个工具名，其余折成 +N：卡片是概览，完整清单在详情弹窗里。 */
 const MAX_TOOL_TAGS = 4
@@ -49,6 +50,15 @@ export default function ModelCard({ item, onOpen }: { item: PlazaItem; onOpen: (
         <Tag style={{ marginInlineEnd: 0 }} color={item.kind === 'route' ? 'blue' : undefined}>
           {item.kind === 'route' ? '路由' : '模型'}
         </Tag>
+        {item.endpoint !== 'mcp' && (
+          <Tooltip title="由绑定密钥的熔断状态派生，只读">
+            <span>
+              <StatusTag tone={item.status === 'active' ? 'ok' : item.status === 'cooldown' ? 'warn' : 'error'}>
+                {statusLabel(item.status)}
+              </StatusTag>
+            </span>
+          </Tooltip>
+        )}
       </div>
 
       <div style={{ fontSize: 13, color: '#171717', marginBottom: 8 }}>
@@ -68,9 +78,9 @@ export default function ModelCard({ item, onOpen }: { item: PlazaItem; onOpen: (
 
       {tools.length > 0 && (
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginBottom: 8 }}>
-          {tools.slice(0, MAX_TOOL_TAGS).map((n) => (
-            <Tag key={n} style={{ marginInlineEnd: 0 }}>
-              {n}
+          {tools.slice(0, MAX_TOOL_TAGS).map((t) => (
+            <Tag key={t.name} style={{ marginInlineEnd: 0 }}>
+              {t.name}
             </Tag>
           ))}
           {tools.length > MAX_TOOL_TAGS && <Tag style={{ marginInlineEnd: 0 }}>+{tools.length - MAX_TOOL_TAGS}</Tag>}

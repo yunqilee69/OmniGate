@@ -1,7 +1,7 @@
 // 模型广场的视图模型：把只读接口返回的「逻辑路由」与「provider/model 直达」两套结构
 // 归一成同一种卡片。价格、占比、用量都只在这里推导，组件只负责渲染。
 import { formatCost } from '../utils/format'
-import type { PortalDirect, PortalModels as PortalModelsData, PortalRoute, PortalTarget, PortalUsage } from './types'
+import type { PortalDirect, PortalMcpTool, PortalModels as PortalModelsData, PortalRoute, PortalTarget, PortalUsage } from './types'
 
 export type PlazaKind = 'route' | 'direct'
 
@@ -45,6 +45,8 @@ export interface PlazaTarget {
   per_call_price: number
   price_currency: string
   usage?: PortalUsage
+  /** 派生健康态：active / cooldown / disabled。 */
+  status: string
 }
 
 export interface PlazaItem {
@@ -58,11 +60,16 @@ export interface PlazaItem {
   providers: string[]
   targets: PlazaTarget[]
   fallback?: string
-  mcpTools?: string[]
+  mcpTools?: PortalMcpTool[]
   exposedAll?: boolean
   price: PlazaPrice
   /** 该密钥近 30 天的聚合用量；从未调用过为 undefined。 */
   usage?: PortalUsage
+  /**
+   * 卡片整体状态。路由：有任一目标可用即 active，否则全部冷却才 cooldown，其余 disabled；
+   * MCP 路由没有物理模型，恒为 active。直达：就是该模型自己的状态。
+   */
+  status: string
 }
 
 const EMPTY_PRICE: PlazaPrice = {
@@ -137,6 +144,7 @@ function toPlazaTarget(t: PortalTarget, totalWeight: number, fallbackShare: numb
     per_call_price: t.per_call_price,
     price_currency: t.price_currency,
     usage: t.usage,
+    status: t.status || 'active',
   }
 }
 
@@ -156,6 +164,8 @@ function routeToItem(r: PortalRoute): PlazaItem {
     exposedAll: r.exposed_all,
     price: weightedPrice(targets),
     usage: aggregateUsage(targets),
+    // MCP 没有物理模型，谈不上熔断；模型路由按目标归并，有一个能用整条路由就能用。
+    status: r.endpoint === 'mcp' ? 'active' : aggregateStatus(targets),
   }
 }
 
@@ -173,6 +183,7 @@ function directToItem(d: PortalDirect): PlazaItem {
     per_call_price: d.per_call_price,
     price_currency: d.price_currency,
     usage: d.usage,
+    status: d.status || 'active',
   }
   return {
     key: `direct-${d.id}`,
@@ -184,6 +195,7 @@ function directToItem(d: PortalDirect): PlazaItem {
     targets: [target],
     price: weightedPrice([target]),
     usage: d.usage,
+    status: target.status,
   }
 }
 
@@ -193,13 +205,35 @@ export function toPlazaItems(data: PortalModelsData | null): PlazaItem[] {
   return [...(data.routes ?? []).map(routeToItem), ...(data.direct ?? []).map(directToItem)]
 }
 
-/** 卡片/弹窗共用的价格文案。mcp 路由没有单价，由调用方单独说明。 */
-export function priceText(p: PlazaPrice): string {
+/**
+ * 路由卡片的整体状态：有一个目标可用，请求就能落到它上面，所以整卡是可用；
+ * 全部冷却才算冷却中；没有目标、或剩下的都是禁用，算被禁用。
+ */
+export function aggregateStatus(targets: { status: string }[]): string {
+  if (targets.length === 0) return 'disabled'
+  if (targets.some((t) => t.status === 'active' || !t.status)) return 'active'
+  if (targets.every((t) => t.status === 'cooldown')) return 'cooldown'
+  return 'disabled'
+}
+
+export const STATUS_LABEL: Record<string, string> = {
+  active: '可用',
+  cooldown: '冷却',
+  disabled: '禁用',
+}
+
+export function statusLabel(status: string): string {
+  return STATUS_LABEL[status] ?? STATUS_LABEL.disabled
+}
+
+/**
+ * 卡片/弹窗共用的价格文案。mcp 路由没有单价，由调用方单独说明。
+ * 缓存价始终带上：0 或负数在计费侧回退成输入价，写成 $0 会让人以为缓存免费。
+ */
+export function priceText(p: Pick<PlazaPrice, 'billing_mode' | 'input_price' | 'cached_price' | 'output_price' | 'per_call_price'>): string {
   if (p.billing_mode === 'per_call') return `${formatCost(p.per_call_price)} / 次`
-  const parts = [`输入 ${formatCost(p.input_price)}/M`]
-  if (p.cached_price > 0) parts.push(`缓存 ${formatCost(p.cached_price)}/M`)
-  parts.push(`输出 ${formatCost(p.output_price)}/M`)
-  return parts.join(' · ')
+  const cache = p.cached_price > 0 ? `${formatCost(p.cached_price)}/M` : '按输入价'
+  return [`输入 ${formatCost(p.input_price)}/M`, `缓存 ${cache}`, `输出 ${formatCost(p.output_price)}/M`].join(' · ')
 }
 
 /**
@@ -210,13 +244,6 @@ export function mcpToolCountText(item: PlazaItem): string {
   const n = item.mcpTools?.length ?? 0
   if (n === 0) return item.exposedAll ? '全部工具（清单待同步）' : '未暴露任何工具'
   return `${n} 个工具${item.exposedAll ? '（全部）' : ''}`
-}
-
-/** 详情弹窗里的工具清单：exposed_all 时列出的是后端同步来的工具名，不是配置的白名单。 */
-export function mcpToolsText(item: PlazaItem): string {
-  const names = item.mcpTools ?? []
-  if (names.length === 0) return item.exposedAll ? '全部工具（清单尚未同步）' : '未暴露任何工具'
-  return item.exposedAll ? `全部工具：${names.join('、')}` : names.join('、')
 }
 
 /** provider 头像底色：名字哈希到一个固定调色板，同一提供商跨页面同色。 */

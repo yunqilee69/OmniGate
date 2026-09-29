@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react'
-import { Space, Table, Select, Button, Typography, message } from 'antd'
-import dayjs from 'dayjs'
+import { useEffect, useMemo, useState } from 'react'
+import { Space, Table, Select, Button, DatePicker, message } from 'antd'
+import dayjs, { Dayjs } from 'dayjs'
 import StatusTag from '../components/StatusTag'
 import { endpointLabel } from '../constants/endpoints'
 import { formatCost } from '../utils/format'
@@ -20,10 +20,29 @@ export default function PortalLogs() {
   const [total, setTotal] = useState(0)
   const [page, setPage] = useState(1)
   const [status, setStatus] = useState<string | undefined>()
+  // route 存的是调用方传入的 model 字段：逻辑路由名，或 provider/model 直达 id。
+  const [route, setRoute] = useState<string | undefined>()
+  const [provider, setProvider] = useState<string | undefined>()
+  // null = 未手动圈定范围，默认「最近 7 天（含今天）」；每次 load 动态计算，刷新能看到最新日志。
+  const [range, setRange] = useState<[Dayjs, Dayjs] | null>(null)
+  const [routes, setRoutes] = useState<string[]>([])
+  const [providers, setProviders] = useState<string[]>([])
 
-  // 固定窗口「最近 7 天（含今天）」，与窗口起止一起发送；每次 load 现算，刷新即覆盖最新日志。
+  // 下拉只列这把密钥自己日志里出现过的值：改名或下线后的路由，历史记录仍能筛到。
+  useEffect(() => {
+    portalApi<{ routes: string[]; providers: string[] }>('GET', '/portal/api/logs/filters')
+      .then((data) => {
+        setRoutes(data.routes ?? [])
+        setProviders(data.providers ?? [])
+      })
+      .catch(() => {})
+  }, [])
+
+  const routeOptions = useMemo(() => routes.map((v) => ({ value: v, label: v })), [routes])
+  const providerOptions = useMemo(() => providers.map((v) => ({ value: v, label: v })), [providers])
+
   const load = async (p = page) => {
-    const [start, end] = [dayjs().subtract(6, 'day'), dayjs()]
+    const [start, end] = range ?? [dayjs().subtract(6, 'day'), dayjs()]
     const q = new URLSearchParams({
       from: String(start.startOf('day').unix()),
       to: String(end.endOf('day').unix()),
@@ -31,6 +50,8 @@ export default function PortalLogs() {
       size: '50',
     })
     if (status) q.set('status', status)
+    if (route) q.set('route', route)
+    if (provider) q.set('provider', provider)
     try {
       const res = await portalApi<{ total: number; items: PortalLog[] }>('GET', `/portal/api/logs?${q.toString()}`)
       setItems(res.items)
@@ -39,15 +60,35 @@ export default function PortalLogs() {
       message.error(e.message)
     }
   }
-  useEffect(() => { setPage(1); load(1) }, [status])
+  useEffect(() => { setPage(1); load(1) }, [status, route, provider, range])
 
   return (
     <div>
-      <Space style={{ marginBottom: 16 }}>
+      <Space style={{ marginBottom: 16 }} wrap>
+        <Select
+          allowClear
+          showSearch
+          optionFilterProp="label"
+          placeholder="模型 / 路由"
+          style={{ width: 220 }}
+          value={route}
+          onChange={setRoute}
+          options={routeOptions}
+        />
+        <Select
+          allowClear
+          showSearch
+          optionFilterProp="label"
+          placeholder="提供商"
+          style={{ width: 150 }}
+          value={provider}
+          onChange={setProvider}
+          options={providerOptions}
+        />
         <Select
           allowClear
           placeholder="状态"
-          style={{ width: 150 }}
+          style={{ width: 140 }}
           value={status}
           onChange={setStatus}
           options={[
@@ -56,7 +97,10 @@ export default function PortalLogs() {
             { value: 'client_error', label: '客户端错误' },
           ]}
         />
-        <Typography.Text type="secondary">最近 7 天</Typography.Text>
+        <DatePicker.RangePicker
+          value={range ?? [dayjs().subtract(6, 'day'), dayjs()]}
+          onChange={(v) => setRange(v?.[0] && v[1] ? [v[0], v[1]] : null)}
+        />
         <Button onClick={() => load()}>刷新</Button>
       </Space>
       <Table<PortalLog>

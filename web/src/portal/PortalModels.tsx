@@ -57,7 +57,8 @@ export default function PortalModels() {
   }
   useEffect(load, [])
 
-  const items = useMemo(() => toPlazaItems(data), [data])
+  // MCP 路由有独立菜单，广场只放模型与其余路由，避免同一条路由出现在两处。
+  const items = useMemo(() => toPlazaItems(data).filter((it) => it.endpoint !== 'mcp'), [data])
 
   const providerCounts = useMemo(() => {
     const m = new Map<string, number>()

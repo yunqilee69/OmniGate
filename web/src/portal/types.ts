@@ -47,6 +47,15 @@ export interface PortalTarget extends PortalPrice {
   weight: number
   type: string
   usage?: PortalUsage
+  /** 派生健康态：active 可用 / cooldown 冷却 / disabled 禁用。只读。 */
+  status: string
+}
+
+/** MCP 路由上该密钥能调用的一个工具。白名单有、快照还没同步到时只有 name。 */
+export interface PortalMcpTool {
+  name: string
+  description?: string
+  input_schema?: Record<string, unknown>
 }
 
 export interface PortalRoute {
@@ -56,7 +65,7 @@ export interface PortalRoute {
   remark: string
   fallback_model_name?: string
   targets: PortalTarget[]
-  mcp_tools?: string[]
+  mcp_tools?: PortalMcpTool[]
   exposed_all?: boolean
 }
 
@@ -67,6 +76,8 @@ export interface PortalDirect extends PortalPrice {
   model_name: string
   type: string
   usage?: PortalUsage
+  /** 与路由目标同一套派生健康态。 */
+  status: string
 }
 
 export interface PortalModels {

@@ -249,6 +249,10 @@ func (s *Server) Router() http.Handler {
 		pr.Get("/stats/timeseries", s.portalStatsTimeseries)
 		pr.Get("/stats/breakdown", s.portalStatsBreakdown)
 		pr.Get("/logs", s.portalLogs)
+		pr.Get("/logs/filters", s.portalLogFilters)
+		// 通知只读：与管理台同一张表，但不挂标记已读 / 删除。静态段优先于通配符。
+		pr.Get("/notifications", s.listNotifications)
+		pr.Get("/notifications/unread-count", s.unreadNotificationCount)
 		pr.NotFound(func(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusNotFound, "not_found", "endpoint not found")
 		})
