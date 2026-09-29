@@ -444,7 +444,6 @@ export default function Settings() {
                   当前状态：{autostart?.detail ?? '加载中'}
                 </div>
                 <Switch checked={autostart?.enabled ?? false} loading={autostartBusy}
-                  checkedChildren="已开启" unCheckedChildren="已关闭"
                   onChange={toggleAutostart} />
               </div>
             )}

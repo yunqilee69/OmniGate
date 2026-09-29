@@ -23,6 +23,9 @@ type Store struct {
 	anchor string
 }
 
+// dialect 当前连接的方言。冲突子句等方言差异都从这里取，业务代码不自己分支。
+func (s *Store) dialect() Dialect { return Dialect{name: s.Driver} }
+
 // Config 打开数据库所需的参数（由启动层配置映射而来，与 YAML 解耦便于测试）。
 type Config struct {
 	Driver string // sqlite（默认）| mysql | postgres
@@ -108,7 +111,7 @@ func OpenWith(cfg Config) (*Store, error) {
 		&RequestLogDaily{},
 		&VirtualKey{}, &VideoTask{},
 		&MCPBackend{}, &RouteMcpTarget{},
-		&NotifyChannel{}, &Notification{},
+		&NotifyChannel{}, &Notification{}, &NotificationRead{},
 	); err != nil {
 		if sqlDB, cerr := db.DB(); cerr == nil {
 			sqlDB.Close()
@@ -122,6 +125,14 @@ func OpenWith(cfg Config) (*Store, error) {
 		Path:   cfg.Path,
 		DSN:    cfg.DSN,
 		anchor: Anchor(driver, cfg.Path, cfg.DSN),
+	}
+	// 已读从事实表拆到 notification_read 之后，旧库的 read_at 还在。搬到管理台受众再删列，
+	// 否则升级一次就把管理员已经读过的通知全部重新点亮。门户此前没有自己的已读，无需搬。
+	if err := st.migrateNotificationReads(); err != nil {
+		if sqlDB, cerr := db.DB(); cerr == nil {
+			sqlDB.Close()
+		}
+		return nil, fmt.Errorf("migrate notification reads: %w", err)
 	}
 	st.reclaimPending()
 	return st, nil

@@ -52,6 +52,20 @@ func portalVK(w http.ResponseWriter, r *http.Request) (*store.VirtualKey, bool) 
 	return vk, true
 }
 
+// portalSpend 当前密钥的金额历史。bucket 只从查询串取窗口粒度，密钥身份只来自鉴权上下文。
+func (s *Server) portalSpend(w http.ResponseWriter, r *http.Request) {
+	vk, ok := portalVK(w, r)
+	if !ok {
+		return
+	}
+	resp, err := spendFor(s.store, vk.ID, r.URL.Query().Get("bucket"))
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
 // portalMe 当前密钥的自身信息（只读）。回读数据库而非用鉴权时的快照，用量才是最新的。
 func (s *Server) portalMe(w http.ResponseWriter, r *http.Request) {
 	vk, ok := portalVK(w, r)

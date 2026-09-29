@@ -461,32 +461,37 @@ go test -race ./...
 
 ### 软配额告警
 
-虚拟密钥美元预算是**硬限**（超限入口返回 402）；告警是叠加其上的软提醒，默认阈值 80%（`quota.warn_pct`，密钥可用 `warn_threshold_pct` 覆盖），跨过阈值与用满额度时向启用的通知渠道推送。
+虚拟密钥的美元预算是**两个硬限窗口**（日限额 `daily_budget_usd`、月限额 `monthly_budget_usd`，超限入口返回 402）；告警是叠加其上的软提醒，默认阈值 80%（`quota.warn_pct`，密钥可用 `warn_threshold_pct` 覆盖），任一窗口跨过阈值或用满额度时向启用的通知渠道推送。已用金额只记当前窗口（`daily_used_usd` / `monthly_used_usd` + 窗口键），历史消耗从 `request_log` 按密钥汇总（`GET /api/virtual-keys/{id}/spend` 与门户 `/portal/api/stats/spend`），不在密钥行上留累计额。
 
-两条容易踩的设计约束：
+限流另有两道，都是进程内计数、不落库：每小时请求数（`rph_limit`，对齐墙钟，被拒绝的不计数）与并发上限（`concurrency_limit`，进入时占槽，流式请求占到结束）。
 
-- **当前档位不落库**。`alert_level` 由 `used_usd / total_budget_usd + 生效阈值` 实时推导（`store.AlertLevelOf`），落库的 `notified_level` 只表示「已通知到哪一档」，用于抑制重复通知。因此改配额后管理台立刻正确，不需要后台补偿。
-- **超限必须用 `used >= total` 直接比较**，不能按百分比判 100%——费用是浮点累加，`CheckVKBudget` 用的也是 `>=`，两处口径不一致会导致通知文案与实际放行行为打架（`TestAlertLevelMatchesBudgetGate` 锁定该性质）。
-- **额度必须 ≥ 0，0 表示不限额**。`POST/PUT /api/virtual-keys` 走 `validateTotalBudget` 拒绝负数与 NaN/Inf：硬限是 `used >= total`，负额度会让该密钥的每个请求都 402，而告警侧把 `total <= 0` 当「无限制」永不提醒——两边结论相反，且都不给提示。
+四条容易踩的设计约束：
 
-重新武装（`notified_level` 归零）只发生在 `UpdateVirtualKey`（配额或阈值**实际变化**时）与 `ResetVirtualKeyBudget` 两处写路径；派生档位下降时**不写库**。
+- **当前档位不落库**。`alert_level` 取日窗口与月窗口里更高的那一档（`store.AlertLevelOf`），落库的 `notified_level` 只表示「已通知到哪一档」，用于抑制重复通知。因此改配额后管理台立刻正确，不需要后台补偿。过期窗口的已用金额在比较前按 0 计（入口 `CheckVKBudget` 会顺手落库清零），否则昨天用满的额度会让今天一直报超限。
+- **换桶与入账必须在同一条更新里**。`creditVKUsage` 用 `CASE WHEN window = 当前 THEN used ELSE 0 END + cost`：先读出昨天的已用金额再另写一笔，会把昨天的账带进今天。日与月必须一起成功，超出任一侧限额则整笔不入账。
+- **超限必须用 `used >= limit` 直接比较**，不能按百分比判 100%——费用是浮点累加，`CheckVKBudget` 用的也是 `>=`，两处口径不一致会导致通知文案与实际放行行为打架（`TestAlertLevelMatchesBudgetGate` 锁定该性质）。
+- **额度必须 ≥ 0，0 表示该窗口不限额**。`POST/PUT /api/virtual-keys` 走 `validateBudget` 拒绝负数与 NaN/Inf：硬限是 `used >= limit`，负额度会让该密钥的每个请求都 402，而告警侧把 `limit <= 0` 当「无限制」永不提醒——两边结论相反，且都不给提示。
+
+重新武装（`notified_level` 归零）只发生在 `UpdateVirtualKey`（日限额、月限额或阈值**实际变化**时）与 `ResetVirtualKeyBudget`（清今日与本月已用）两处写路径；派生档位下降时**不写库**。只改每小时请求数或并发上限不重新武装。
 
 ### 通知中心（站内通知）
 
 顶栏铃铛 + 未读角标，抽屉内查看/标记/删除。事件类型：`model.disabled`、`model.recovered`、`quota.warn`、`quota.exceeded`、`quota.delivery_failed`（`type` 是自由字符串，新增类型不用改表）。
 
-三条容易踩的设计约束：
+四条容易踩的设计约束：
 
+- **门户看见的通知按密钥收窄，已读按受众分开**。事实仍是一份（`notification`），谁能看见由 `subject` 决定：`vk:<id>` 只给这把密钥的门户和管理台；`model:<id>` 只给白名单路由（含兜底模型）实际用得到该模型的密钥，不限路由等于全部路由；`channel:*` 等其余类型只给管理台。已读不在事实行上，落在 `notification_read`（受众 `"admin"` 或 `"vk:<id>"`）——一把密钥标已读不能把管理台或其他密钥的同一条也标掉。门户路由不挂标记与删除。旧库事实行上的 `read_at` 在启动时搬到管理台受众再删列（`migrateNotificationReads`），否则升级一次就把管理员已读过的通知全部重新点亮。
 - **告警去重状态不能放在通知表里**。通知行可由用户删除；若靠「查最近一条同 subject 的通知」判断是否需要再通知，删掉即复活、永远删不干净。去重态一律落在被监控实体自己的列上（`virtual_key.notified_level`、`model.notified_status`），通知表只存事实。
 - **模型级 `disabled` 是派生结论**，没有单一写入点：熔断粒度是 模型×密钥 组合，模型不可用 = 绑定密钥全部 `perm_banned`（`store.ModelHealth`，与 `/api/health` 共用）。所以检测放在周期扫描里，只在 `disabled` 与其**真正恢复（`active`）**两个跃迁上记通知；`cooldown`/`no_key` 会自愈或无需处理，记了只会刷屏。恢复判定必须收窄到 `active`——`disabled → cooldown/no_key` 只是换了一种不可用，算作恢复会发出「模型已恢复……0 个密钥可用」这种自相矛盾的通知。绑定关系还要按 `key.ProviderID == model.ProviderID` 过滤（`LoadModelHealthAt`），与 `router.Selector` 同口径：跨提供商的 `model_key` 行路由那边根本不收，这里若收了就会得出「模型可用」而实际一个密钥都选不出来。
 - **全局 `quota.warn_pct` 也是档位输入，改它要重新武装**。重新武装（`notified_level` 归零）发生在三处写路径：`UpdateVirtualKey`（该密钥配额/阈值实际变化）、`ResetVirtualKeyBudget`、以及 `PUT /api/settings` 里全局阈值**上调**时（`store.RearmInheritedQuotaAlerts`，只清继承全局阈值的密钥）。阈值上调会让派生档位下降且刻意不落库，漏掉这一处，继承全局阈值的密钥再次越线时会永久静默；下调不需要（档位只会上升，会自然通知）。
 
 配额类事件受 `quota.alert_enabled` 管（关掉后站内与外发一起停）；模型类受 `notify.model_health_enabled` 管。通知表按 `store.NotificationKeepRows`（500 条）在每小时清理循环里剪枝，不单独开保留期配置。
 
-三处容易踩的细节：
+四条容易踩的细节：
 
+- **剪枝的「已读」只认管理台受众**。`PruneNotifications` 用 `notification_read` 里 `audience='admin'` 的行区分已读与未读；门户的已读不参与分类，否则一把密钥把旧通知标读会改变全局的剪枝窗口。
 - **去重态的写入是 CAS，不是覆盖**。扫描器用 `SetVKNotifiedLevelIf(id, 读到的档位, 读到的时刻, 新档位, 新时刻)`（`WHERE notified_level=? AND notified_at=?`）：扫描读到 `notified_level=2` 后、回写之前，管理员提额触发的重新武装可能已经把它归零，无条件回写等于用一份陈旧读数把刚归零的密钥重新压住、此后永不通知。三条重新武装路径都会改这一对值，所以 CAS 不需要给表加版本列；写入落空只跳过推进（通知已落库），下轮按需重发。
-- **剪枝按已读/未读分别计数**。按总行数一刀切时，较早的未读通知会被较新的已读通知挤出窗口，用户还没打开抽屉就没了；分开后未读只有在自身积压超过 keep 时才丢最旧的，总量上限 2×keep。
+- **剪枝按已读/未读分别计数**。按总行数一刀切时，较早的未读通知会被较新的已读通知挤出窗口，用户还没打开抽屉就没了；分开后未读只有在自身积压超过 keep 时才丢最旧的，总量上限 2×keep。这里的「已读」只认管理台受众（见上）。
 - **停机中断的投递不算失败**。`notify.Checker.deliver` 在 `ctx.Err() != nil` 时直接返回，不写渠道结果、也不记 `quota.delivery_failed`——否则每次正常重启都会留下一批假告警，渠道行的「最近一次结果」也被无端涂成失败。
 
 ### 版本自检与自更新

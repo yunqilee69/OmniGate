@@ -13,10 +13,15 @@ func seedNotif(t *testing.T, st *store.Store, typ string, readAt int64) *store.N
 	t.Helper()
 	n := &store.Notification{
 		Type: typ, Level: store.NotifyLevelWarning, Title: "t-" + typ,
-		Body: "b", Subject: "vk:1", ReadAt: readAt,
+		Body: "b", Subject: "vk:1",
 	}
 	if err := st.CreateNotification(n); err != nil {
 		t.Fatal(err)
+	}
+	if readAt > 0 {
+		if _, err := st.MarkNotificationRead(n.ID, store.NotificationScope{Admin: true}, store.NotifyAudienceAdmin, readAt); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return n
 }
@@ -176,25 +181,26 @@ func TestNotificationReadUnreadDeleteHandlers(t *testing.T) {
 	if body := decodeObj(t, w); body["id"].(float64) != float64(n.ID) || body["read_at"].(float64) == 0 {
 		t.Fatalf("响应不对: %v", body)
 	}
-	var row store.Notification
-	if err := s.store.DB.First(&row, n.ID).Error; err != nil {
+	var read store.NotificationRead
+	if err := s.store.DB.Where("notification_id = ? AND audience = ?", n.ID, store.NotifyAudienceAdmin).First(&read).Error; err != nil {
 		t.Fatal(err)
 	}
-	if row.ReadAt == 0 {
+	if read.ReadAt == 0 {
 		t.Fatal("已读未落库")
 	}
 
-	// 未读：read_at 必须回到 0
+	// 未读：该受众的已读行必须被删掉
 	w = httptest.NewRecorder()
 	s.markNotificationUnread(w, withURLParam(httptest.NewRequest("POST", "/api/notifications/"+id+"/unread", nil), "id", id))
 	if w.Code != http.StatusOK {
 		t.Fatalf("未读 = %d: %s", w.Code, w.Body.String())
 	}
-	if err := s.store.DB.First(&row, n.ID).Error; err != nil {
+	var left int64
+	if err := s.store.DB.Model(&store.NotificationRead{}).Where("notification_id = ?", n.ID).Count(&left).Error; err != nil {
 		t.Fatal(err)
 	}
-	if row.ReadAt != 0 {
-		t.Fatalf("标记未读未生效，read_at = %d", row.ReadAt)
+	if left != 0 {
+		t.Fatalf("标记未读未生效，已读行还在 %d 条", left)
 	}
 
 	// 不存在的 id → 404
@@ -240,7 +246,7 @@ func TestNotificationReadAllAndDeleteReadHandlers(t *testing.T) {
 	if got := decodeObj(t, w)["updated"].(float64); got != 3 {
 		t.Fatalf("updated = %v, want 3", got)
 	}
-	if n, _ := s.store.CountUnreadNotifications(); n != 0 {
+	if n, _ := s.store.CountUnreadNotifications(store.NotificationScope{Admin: true}, store.NotifyAudienceAdmin); n != 0 {
 		t.Fatalf("未读数应为 0，实际 %d", n)
 	}
 
@@ -253,7 +259,7 @@ func TestNotificationReadAllAndDeleteReadHandlers(t *testing.T) {
 	if got := decodeObj(t, w)["deleted"].(float64); got != 3 {
 		t.Fatalf("deleted = %v, want 3", got)
 	}
-	if _, total, _ := s.store.ListNotifications(false, 10, 0); total != 0 {
+	if _, total, _ := s.store.ListNotifications(store.NotificationScope{Admin: true}, store.NotifyAudienceAdmin, false, 10, 0); total != 0 {
 		t.Fatalf("清空后应无剩余，实际 %d", total)
 	}
 }

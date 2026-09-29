@@ -28,7 +28,7 @@ type Server struct {
 	chat         ChatPlane
 	typed        TypedPlane
 	vkHandler    *VirtualKeyHandler
-	vkLimiter    *vkRateLimiter
+	vkLimiter    *vkLimiter
 	upd          *update.Checker
 	autostartCmd func() (autostart.Command, error)
 }
@@ -74,7 +74,7 @@ func WithAutostartCommand(fn func() (autostart.Command, error)) Option {
 func New(st *store.Store, rt *config.RuntimeManager, auth AdminAuth, chat ChatPlane, typed TypedPlane, opts ...Option) *Server {
 	s := &Server{store: st, rt: rt, auth: auth, sessions: newSessionStore(), chat: chat, typed: typed,
 		vkHandler: NewVirtualKeyHandler(st, func() int { return rt.Snapshot().QuotaWarnPct }),
-		vkLimiter: newVKRateLimiter()}
+		vkLimiter: newVKLimiter()}
 	for _, opt := range opts {
 		opt(s)
 	}
@@ -191,6 +191,7 @@ func (s *Server) Router() http.Handler {
 				ir.Delete("/", s.vkHandler.Delete)
 				ir.Post("/reset-budget", s.vkHandler.ResetBudget)
 				ir.Get("/reveal-key", s.vkHandler.RevealKey)
+				ir.Get("/spend", s.vkHandler.Spend)
 			})
 		})
 		// 通知中心。read / read-all / unread-count 是静态段，与 /{id} 同层共存
@@ -246,13 +247,15 @@ func (s *Server) Router() http.Handler {
 		pr.Get("/me", s.portalMe)
 		pr.Get("/models", s.portalModels)
 		pr.Get("/stats/overview", s.portalStatsOverview)
+		pr.Get("/stats/spend", s.portalSpend)
 		pr.Get("/stats/timeseries", s.portalStatsTimeseries)
 		pr.Get("/stats/breakdown", s.portalStatsBreakdown)
 		pr.Get("/logs", s.portalLogs)
 		pr.Get("/logs/filters", s.portalLogFilters)
-		// 通知只读：与管理台同一张表，但不挂标记已读 / 删除。静态段优先于通配符。
-		pr.Get("/notifications", s.listNotifications)
-		pr.Get("/notifications/unread-count", s.unreadNotificationCount)
+		// 通知只读，且按当前密钥收窄：配额只看自己的，模型只看白名单路由用得到的。
+		// 不挂标记已读 / 删除。静态段优先于通配符。
+		pr.Get("/notifications", s.listPortalNotifications)
+		pr.Get("/notifications/unread-count", s.portalUnreadNotificationCount)
 		pr.NotFound(func(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusNotFound, "not_found", "endpoint not found")
 		})

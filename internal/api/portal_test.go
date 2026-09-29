@@ -83,7 +83,7 @@ func TestPortalMeMasksKeyAndNamesRoutes(t *testing.T) {
 	routeID := seedPortalFixture(t, st)
 
 	vk := &store.VirtualKey{
-		Name: "限制密钥", Status: "active", RPMLimit: 60, TotalBudgetUSD: 10,
+		Name: "限制密钥", Status: "active", RPHLimit: 60, DailyBudgetUSD: 10,
 		AllowedRoutes: fmt.Sprintf("[%d]", routeID),
 	}
 	if err := st.CreateVirtualKey(vk); err != nil {
@@ -449,7 +449,7 @@ func TestPortalNotBlockedByBudgetOrRateLimit(t *testing.T) {
 	h, st, _ := newTestServerWithStore(t)
 	vk := &store.VirtualKey{
 		Name: "超额", Status: "active", AllowedRoutes: "[]",
-		TotalBudgetUSD: 1, UsedUSD: 5, RPMLimit: 1,
+		DailyBudgetUSD: 1, DailyUsedUSD: 5, DailyWindow: store.DayKey(time.Now().Unix()), RPHLimit: 1,
 	}
 	if err := st.CreateVirtualKey(vk); err != nil {
 		t.Fatal(err)
@@ -623,11 +623,16 @@ func TestPortalModelsStatus(t *testing.T) {
 	}
 }
 
-// TestPortalNotificationsReadOnly 门户铃铛与管理台看同一张通知表，但只能读：
-// 标记已读、删除都不挂在 /portal/api 上，否则密钥持有者能改掉管理员的通知。
+// TestPortalNotificationsReadOnly 门户铃铛只能读：标记已读、删除都不挂在 /portal/api 上，
+// 否则密钥持有者能改掉管理员的通知。可见范围由 TestPortalNotificationsScopedToKey 锁定。
 func TestPortalNotificationsReadOnly(t *testing.T) {
 	h, st, vkToken := newTestServerWithStore(t)
-	n := &store.Notification{Type: "model.disabled", Level: "error", Title: "模型已禁用", Body: "全部密钥不可用", Subject: "model:1"}
+	vk, err := st.GetVirtualKeyByValue(vkToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 配额通知的 subject 就是这把密钥，不依赖路由范围，适合验「只能读」。
+	n := &store.Notification{Type: store.NotifyTypeQuotaWarn, Level: "warning", Title: "配额预警", Body: "已用 80%", Subject: fmt.Sprintf("vk:%d", vk.ID)}
 	if err := st.CreateNotification(n); err != nil {
 		t.Fatal(err)
 	}
@@ -641,7 +646,7 @@ func TestPortalNotificationsReadOnly(t *testing.T) {
 		t.Errorf("list = unread %v total %v, want 1/1", obj["unread"], obj["total"])
 	}
 	items, _ := obj["items"].([]any)
-	if len(items) != 1 || items[0].(map[string]any)["title"] != "模型已禁用" {
+	if len(items) != 1 || items[0].(map[string]any)["title"] != "配额预警" {
 		t.Errorf("items = %v", items)
 	}
 
@@ -663,11 +668,119 @@ func TestPortalNotificationsReadOnly(t *testing.T) {
 			t.Errorf("%s %s: got %d, want 404（门户不提供写入口）", c.method, c.path, rec.Code)
 		}
 	}
-	still, err := st.CountUnreadNotifications()
+	still, err := st.CountUnreadNotifications(store.NotificationScope{Admin: true}, store.NotifyAudienceAdmin)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if still != 1 {
 		t.Errorf("unread after rejected writes = %d, want 1", still)
+	}
+}
+
+// TestPortalNotificationsScopedToKey 门户只看见与自己有关的通知：
+// 别的密钥的配额、自己用不到的模型、渠道投递失败都不出现；
+// 不限路由的密钥能看到全部路由用到的模型，受限密钥只看到白名单路由用到的。
+// 管理台同一时刻仍看见全部。
+func TestPortalNotificationsScopedToKey(t *testing.T) {
+	h, st, openToken := newTestServerWithStore(t)
+	openVK, err := st.GetVirtualKeyByValue(openToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	routeID := seedPortalFixture(t, st)
+	var modelID int64
+	if err := st.DB.Model(&store.RouteTarget{}).Where("route_id = ?", routeID).Pluck("model_id", &modelID).Error; err != nil {
+		t.Fatal(err)
+	}
+	// 另一条路由指向另一个模型，受限密钥的白名单里没有它。
+	p2 := store.Provider{Name: "prov2", BaseURL: "https://up2.example"}
+	if err := st.DB.Create(&p2).Error; err != nil {
+		t.Fatal(err)
+	}
+	m2 := store.Model{ProviderID: p2.ID, Name: "m2", Type: "chat", Protocol: "completions"}
+	if err := st.DB.Create(&m2).Error; err != nil {
+		t.Fatal(err)
+	}
+	rt2 := store.Route{Name: "rt2", Endpoint: "completions"}
+	if err := st.DB.Create(&rt2).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DB.Create(&store.RouteTarget{RouteID: rt2.ID, ModelID: m2.ID, Weight: 1}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	restricted := &store.VirtualKey{Name: "受限", Status: "active", AllowedRoutes: fmt.Sprintf("[%d]", routeID), KeyValue: "vk-scoped"}
+	if err := st.CreateVirtualKey(restricted); err != nil {
+		t.Fatal(err)
+	}
+
+	rows := []*store.Notification{
+		{Type: store.NotifyTypeQuotaWarn, Level: "warning", Title: "自己的配额", Subject: fmt.Sprintf("vk:%d", restricted.ID)},
+		{Type: store.NotifyTypeQuotaExceeded, Level: "error", Title: "别人的配额", Subject: fmt.Sprintf("vk:%d", openVK.ID)},
+		{Type: store.NotifyTypeModelDisabled, Level: "error", Title: "用得到的模型", Subject: fmt.Sprintf("model:%d", modelID)},
+		{Type: store.NotifyTypeModelRecovered, Level: "info", Title: "用不到的模型", Subject: fmt.Sprintf("model:%d", m2.ID)},
+		{Type: store.NotifyTypeQuotaDeliveryFailed, Level: "warning", Title: "渠道失败", Subject: "channel:1"},
+	}
+	for _, n := range rows {
+		if err := st.CreateNotification(n); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	titlesOf := func(token string) []string {
+		t.Helper()
+		rec := doV1(t, h, "GET", "/portal/api/notifications", nil, token)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("list: got %d: %s", rec.Code, rec.Body.String())
+		}
+		obj := decodeObj(t, rec)
+		items, _ := obj["items"].([]any)
+		out := make([]string, 0, len(items))
+		for _, raw := range items {
+			out = append(out, raw.(map[string]any)["title"].(string))
+		}
+		return out
+	}
+	has := func(titles []string, want string) bool {
+		return slices.Contains(titles, want)
+	}
+
+	got := titlesOf(restricted.KeyValue)
+	if len(got) != 2 || !has(got, "自己的配额") || !has(got, "用得到的模型") {
+		t.Fatalf("受限密钥应只看到自己的配额和白名单模型，实际 %v", got)
+	}
+	for _, hidden := range []string{"别人的配额", "用不到的模型", "渠道失败"} {
+		if has(got, hidden) {
+			t.Errorf("受限密钥不该看到 %q", hidden)
+		}
+	}
+
+	// 不限路由：两条路由的模型都看得到，但别人的配额和渠道失败仍然不给。
+	open := titlesOf(openToken)
+	if !has(open, "别人的配额") || !has(open, "用得到的模型") || !has(open, "用不到的模型") {
+		t.Fatalf("不限路由的密钥应看到自己的配额和全部模型，实际 %v", open)
+	}
+	if has(open, "自己的配额") || has(open, "渠道失败") {
+		t.Fatalf("不限路由也不该看到别人的配额或渠道失败，实际 %v", open)
+	}
+
+	// 白名单损坏与模型广场同一口径：直接报错，不把「配置异常」渲染成「没有模型通知」。
+	broken := &store.VirtualKey{Name: "损坏", Status: "active", AllowedRoutes: "not-json", KeyValue: "vk-broken"}
+	if err := st.CreateVirtualKey(broken); err != nil {
+		t.Fatal(err)
+	}
+	brokenRec := doV1(t, h, "GET", "/portal/api/notifications", nil, broken.KeyValue)
+	if brokenRec.Code != http.StatusInternalServerError {
+		t.Fatalf("白名单损坏应 500，实际 %d: %s", brokenRec.Code, brokenRec.Body.String())
+	}
+
+	// 管理台仍看见全部（含渠道失败）。
+	admin := do(t, h, "GET", "/api/notifications?size=50", nil, "test-token")
+	if admin.Code != http.StatusOK {
+		t.Fatalf("admin list: got %d: %s", admin.Code, admin.Body.String())
+	}
+	adminObj := decodeObj(t, admin)
+	if adminObj["total"].(float64) != 5 {
+		t.Errorf("管理台 total = %v, want 6", adminObj["total"])
 	}
 }

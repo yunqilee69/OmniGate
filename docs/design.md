@@ -477,14 +477,17 @@ GET/POST         /api/notify-channels      PUT/DELETE /api/notify-channels/{id}
 POST             /api/notify-channels/test            # 未保存草稿的发送测试，返回 {ok,status_code,latency_ms,error}
 POST             /api/notify-channels/{id}/test       # 已保存渠道的发送测试，结果写回渠道的 last_*
 
-# 通知中心（站内通知，见 §8.4）。只读 + 标记/删除，没有创建入口——通知由系统产生
-GET              /api/notifications?unread=1&page=1&size=20   # {total, unread, items}；size 上限 200、默认 20
-GET              /api/notifications/unread-count              # {unread}，顶栏角标轮询用
-POST             /api/notifications/{id}/read                 # 单条已读；id 不存在返回 404
-POST             /api/notifications/{id}/unread
-POST             /api/notifications/read-all                  # {updated}
-DELETE           /api/notifications/read                      # 清空已读，未读不动
-DELETE           /api/notifications/{id}
+	# 通知中心（站内通知，见 §8.4）。只读 + 标记/删除，没有创建入口——通知由系统产生
+	GET              /api/notifications?unread=1&page=1&size=20   # {total, unread, items}；size 上限 200、默认 20；管理台看见全部
+	GET              /api/notifications/unread-count              # {unread}，顶栏角标轮询用
+	POST             /api/notifications/{id}/read                 # 单条已读（只标记管理台）；id 不存在返回 404
+	POST             /api/notifications/{id}/unread
+	POST             /api/notifications/read-all                  # {updated}
+	DELETE           /api/notifications/read                      # 清空管理台已读的事实，未读不动
+	DELETE           /api/notifications/{id}
+	# 门户只读（VK 鉴权，见 §8.4）：配额只看自己的，模型只看白名单路由用得到的；不提供标记与删除
+	GET              /portal/api/notifications
+	GET              /portal/api/notifications/unread-count
 
 # 健康与恢复
 GET              /api/health               # 全量状态：模型熔断态、key 态、冷却倒计时
@@ -615,17 +618,26 @@ CREATE TABLE notification (
   level      TEXT NOT NULL DEFAULT 'info',      -- info | warning | error
   title      TEXT NOT NULL,
   body       TEXT NOT NULL DEFAULT '',
-  subject    TEXT NOT NULL DEFAULT '',          -- "model:12" / "vk:3" / "channel:2"
-  read_at    INTEGER NOT NULL DEFAULT 0,        -- 0 = 未读
+  subject    TEXT NOT NULL DEFAULT '',          -- "model:12" / "vk:3" / "channel:2"，也是可见范围的依据
   created_at INTEGER
 );
 CREATE INDEX idx_notification_type ON notification(type);
 CREATE INDEX idx_notification_subject ON notification(subject);
 CREATE INDEX idx_notification_created_at ON notification(created_at);
 
+-- 已读按受众分开：同一条事实管理台与每把密钥各自已读，互不影响。没有行 = 未读。
+CREATE TABLE notification_read (
+  notification_id INTEGER NOT NULL,
+  audience        TEXT NOT NULL,                -- "admin" 或 "vk:<id>"
+  read_at         INTEGER NOT NULL,
+  PRIMARY KEY (notification_id, audience)
+);
+
 -- model 的通知去重列
 ALTER TABLE model ADD COLUMN notified_status TEXT NOT NULL DEFAULT ''; -- '' 或 'disabled'
 ```
+
+**谁能看见。** 事实只有一份，按 `subject` 决定受众：`vk:<id>` 只给这把密钥的门户和管理台；`model:<id>` 给管理台，以及白名单路由（含兜底模型）实际用得到该模型的密钥门户——不限路由的密钥等于全部路由；`channel:*` 等其余类型只给管理台（渠道投递失败是管理员的事）。门户不提供标记已读与删除。
 
 **核心不变量：告警去重状态不放在通知表里。** 通知表是用户可删除的；若靠「查最近一条同 subject 的通知」判断是否需要再通知，用户删掉那条通知，下一轮扫描就会把它重新创建出来——删不干净。所以去重状态一律落在**被监控实体自己**的列上：
 
