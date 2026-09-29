@@ -137,7 +137,7 @@ export default function Stats() {
   const errorDistribution = errorItems.filter((item) => item.total > 0).slice(0, 8).map((item) => ({ name: item.dim, value: item.total }))
   const filterOptions = (key: 'route' | 'model' | 'provider') =>
     filterItems[key]
-      // 「未选中后端」没有落点模型，dim 恒为 '/'，进模型筛选只会给出一个选了也筛不到的选项
+      // 「未选中模型」没有落点模型，dim 恒为 '/'，进模型筛选只会给出一个选了也筛不到的选项
       .filter((item) => !(key === 'model' && isUnresolvedModel(item)))
       .map((item) => ({ value: item.dim, label: item.dim }))
   const rankingLabel = dimensions.find((entry) => entry.value === dim)?.label ?? '维度'

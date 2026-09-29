@@ -520,12 +520,12 @@ go test -race ./...
 - **只读子命令不读可写配置**。`status`/`uninstall` 用 `config.LoadBootstrapExisting`：`LoadBootstrap` 在文件缺失时会生成默认模板，查一眼状态不该在用户主目录里顺手写下 `config.yaml` 与它的目录。
 - **macOS 的 uninstall 不做 `bootout`**（改为 `launchctl disable` + 删 plist）。`bootout` 会立刻杀掉该 label 下的进程，而在服务里点「关闭自启」时那正是当前应答的进程——响应还没写完就被自己杀掉。`disable` 写的是持久禁用记录，下次登录不再加载，当前实例继续运行，与 Linux 侧「删单元不 --now」一致；因此 `State` 也只认 plist 判断 `Enabled`（作业会留在本次登录的 launchd 里直到注销）。
 
-### 统计口径：模型维度的「未选中后端」行
+### 统计口径：模型维度的「未选中模型」行
 
-仪表盘「模型调用详情」、统计页「模型」维度与门户仪表盘共用 `/api/stats/breakdown?dim=model`，`dim` 是 `provider || '/' || model` 的拼接。逻辑路由在选出任何后端之前就失败的请求（`all_backends_unavailable`、进程中断的 `interrupted`）根本没有落点模型，provider/model 都是空串，拼出来就是一行孤零零的 `/`，用户看不出是哪个路由出了问题。
+仪表盘「模型调用详情」、统计页「模型」维度与门户仪表盘共用 `/api/stats/breakdown?dim=model`，`dim` 是 `provider || '/' || model` 的拼接。逻辑路由在选出任何模型之前就失败的请求（`all_backends_unavailable`、进程中断的 `interrupted`）根本没有落点模型，provider/model 都是空串，拼出来就是一行孤零零的 `/`，用户看不出是哪个路由出了问题。
 
 - **这类行必须按 route 拆开，并回传 `unresolved_route`**。`breakdownFromRollup` 与 `breakdownFromRaw` 的 model 分支都要 `GROUP BY provider, model, CASE WHEN provider='' AND model='' THEN route ELSE '' END`，并多选一列同名 `CASE ... ELSE '' END AS unresolved_route`；非 model 维度补 `'' AS unresolved_route` 保持 Scan 列序一致。不拆开时 deepseek / glm / gpt-5.6 的失败会合并成同一行 `/`。`TestModelBreakdownSplitsUnresolvedByRoute` 同时锁原始表与日聚合两条路径（该用例靠 `rollupHasData` 切换路径：先查、再回填、再查）。
-- **展示口径只在 `web/src/helpers/modelDim.tsx` 里推导**。`isUnresolvedModel` 认 `unresolved_route` 非空，兜底再认 `dim === '/'`（provider/model 都不可能含 `/`，两者等价，因此老响应也能识别）；表格用 `ModelDimCell`（橙标「未选中后端」+ 路由名 + 悬停解释成因），图表坐标轴用 `modelDimText`，表格 key 用 `modelDimRowKey`（这类行 dim 恒为 `/`，不带路由名会撞 key）。管理台仪表盘、统计页、门户仪表盘三处共用这一份，勿各写一套。
+- **展示口径只在 `web/src/helpers/modelDim.tsx` 里推导**。`isUnresolvedModel` 认 `unresolved_route` 非空，兜底再认 `dim === '/'`（provider/model 都不可能含 `/`，两者等价，因此老响应也能识别）；表格用 `ModelDimCell`（橙标「未选中模型」+ 路由名 + 悬停解释成因），图表坐标轴用 `modelDimText`（纯文本为「未选中模型 {路由名}」），表格 key 用 `modelDimRowKey`（这类行 dim 恒为 `/`，不带路由名会撞 key）。管理台仪表盘、统计页、门户仪表盘三处共用这一份，勿各写一套。界面文案对用户说「模型」，不要说「后端」。
 - **模型筛选下拉要按 `isUnresolvedModel` 剔掉这类行**。它们的 dim 是 `/`，选中后按模型名精确匹配，一条也筛不到。
 
 ### 密钥门户（只读）

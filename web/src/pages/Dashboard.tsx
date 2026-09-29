@@ -41,7 +41,7 @@ interface HealthModel {
 
 interface TopModelRow {
   dim: string
-  /** 仅「未选中后端」的行非空：provider/model 都是空串，值为后端按路由拆开回传的路由名。 */
+  /** 仅「未选中模型」的行非空：provider/model 都是空串，值为按路由拆开回传的路由名。 */
   unresolved_route?: string
   total: number
   success: number

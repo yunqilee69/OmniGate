@@ -99,7 +99,7 @@ export function distributionOption(data: readonly { name: string; value: number 
   }
 }
 
-// label 可覆盖坐标轴文案：dim=model 时「未选中后端」的行 dim 是 '/'，需要换成可读标签。
+// label 可覆盖坐标轴文案：dim=model 时「未选中模型」的行 dim 是 '/'，需要换成可读标签。
 export function rankingOption(items: Item[], label: (item: Item) => string = (item) => item.dim): EChartsOption {
   const rows = [...items].sort((a, b) => b.total - a.total).slice(0, 8).reverse()
   return {
