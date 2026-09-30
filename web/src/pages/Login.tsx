@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Button, Card, Input, message } from 'antd'
 import { api, setToken, uiPath } from '../api'
+import BrandMark from '../components/BrandMark'
 
 type Mode = 'checking' | 'password' | 'open'
 
@@ -73,7 +74,7 @@ export default function Login() {
     <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#fafafa' }}>
       <Card style={{ width: 380 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 24 }}>
-          <div style={{ width: 10, height: 10, borderRadius: 2, background: '#171717' }} />
+          <BrandMark size={26} />
           <span className="page-title" style={{ fontSize: 18 }}>OmniGate</span>
         </div>
         {form}

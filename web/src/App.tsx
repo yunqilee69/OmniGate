@@ -30,6 +30,7 @@ import Settings from './pages/Settings'
 import Login from './pages/Login'
 import NotificationBell from './components/NotificationBell'
 import UpdateChecker from './components/UpdateChecker'
+import BrandMark from './components/BrandMark'
 
 // title 供侧边栏折叠态作 tooltip：折叠时菜单只留图标，label 是 <Link> 不能被 antd 直接当提示文案用
 const items = [
@@ -123,7 +124,7 @@ export default function App() {
         }}
       >
         <div className="app-sider-brand">
-          <div style={{ width: 10, height: 10, borderRadius: 2, background: '#171717', flexShrink: 0 }} />
+          <BrandMark />
           {!collapsed && <span className="section-title">OmniGate</span>}
         </div>
         <Menu

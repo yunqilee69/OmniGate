@@ -20,6 +20,7 @@ import PortalModels from './PortalModels'
 import PortalMcp from './PortalMcp'
 import PortalLogs from './PortalLogs'
 import PortalNotificationBell from './PortalNotificationBell'
+import BrandMark from '../components/BrandMark'
 
 // title 供侧边栏折叠态作 tooltip：折叠时菜单只留图标，label 是 <Link> 不能被 antd 直接当提示文案用
 const items = [
@@ -116,7 +117,7 @@ export default function PortalApp() {
           }}
         >
           <div className="app-sider-brand">
-            <div style={{ width: 10, height: 10, borderRadius: 2, background: '#171717', flexShrink: 0 }} />
+            <BrandMark />
             {!collapsed && <span className="section-title">OmniGate</span>}
           </div>
           <Menu mode="inline" selectedKeys={[selected]} items={items} className="app-sider-menu" />

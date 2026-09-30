@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Button, Card, Input, Typography, message } from 'antd'
 import { clearPortalKey, portalApi, portalPath, setPortalKey } from './portalApi'
+import BrandMark from '../components/BrandMark'
 import type { PortalKeyInfo } from './types'
 
 // 登录即校验虚拟密钥：能取到 /portal/api/me 才算有效。密钥原文存本地，后续请求以 Bearer 携带。
@@ -36,7 +37,7 @@ export default function PortalLogin() {
     <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#fafafa' }}>
       <Card style={{ width: 400 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 24 }}>
-          <div style={{ width: 10, height: 10, borderRadius: 2, background: '#171717' }} />
+          <BrandMark size={26} />
           <span className="page-title" style={{ fontSize: 18 }}>OmniGate</span>
         </div>
         {/* 密钥即凭证，不能明文上屏；同时给个可见性切换，方便核对粘贴进去的值 */}
