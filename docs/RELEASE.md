@@ -53,7 +53,7 @@
 - `v1.1.0-rc.1` / `v1.1.0-beta.2` — 预发布,npm 默认不安装(`@latest` 仍指向上一 stable)
 - `v1.1.0` — 正式版
 
-**当前版本线:** `v0.7.2` (v1.0 设计已定稿,但生产实战前先以 0.x 迭代)
+**当前版本线:** `v1.0.0` 公开首发（设计定稿、核心功能齐备后的第一个正式版；此后按 SemVer 递增）
 
 ### 3.1 应用内更新对发布产物的依赖
 
@@ -182,17 +182,19 @@ sha256sum -c omnigate_0.1.0_checksums.txt
 | 文件 | 作用 |
 |---|---|
 | `.goreleaser.yaml` | 构建矩阵、打包格式、Release notes 模板 |
-| `.github/workflows/release.yaml` | tag push 触发:goreleaser + npm publish |
+| `.github/workflows/release.yaml` | tag push 触发:全面测试 → goreleaser → npm publish;`workflow_dispatch` 补发 npm |
 | `npm/` | npm 包源(package.json / bin / postinstall) |
 | `docs/RELEASE.md` | 本文件,流程说明 |
-| `.github/workflows/ci.yaml` *(可选,见 §7)* | 每个 PR 自动跑测试 + vet + build |
-| `docs/RELEASE.md` | 本文件,流程说明 |
+
+> 测试保护:tag 发版的 test job 已经是三平台矩阵跑 `go vet` + `go test`,外加 web `tsc --noEmit`。
+> 如需在普通 PR/push 上也跑同样检查,可参照 §8 加一个 ci.yaml,两者互不影响。
 
 ---
 
-## 8. 建议补的 CI(未提交,可按需开启)
+## 8. 可选补充的 CI(未提交,可按需开启)
 
-`ci.yaml` —— 每个 PR 自动跑 `go test` + `go vet` + `go build`,防止主分支 broken:
+`ci.yaml` —— 每个 PR 自动跑 `go test` + `go vet` + `go build`,防止主分支 broken
+(tag 发版流程本身已含同样的检查,这里补的是日常提交路径):
 
 ```yaml
 name: ci

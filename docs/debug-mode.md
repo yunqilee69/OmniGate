@@ -5,23 +5,23 @@ Debug mode provides comprehensive logging of all request/response data flowing t
 
 ## Enabling Debug Mode
 
-### Via Database
-```sql
--- Enable debug logging
-UPDATE app_config SET value='true' WHERE key='debug.stream_log';
+Debug mode is a runtime-layer setting (`debug.stream_log`), so it hot-applies the moment it is saved — no restart needed.
 
--- Disable debug logging
-UPDATE app_config SET value='false' WHERE key='debug.stream_log';
+### Via Admin UI (recommended)
+管理台目前未提供该开关的表单项;可经 REST API 或直接改库开启(见下)。
+
+### Via REST API
+```bash
+curl -X PUT http://127.0.0.1:17777/api/settings \
+  -H "Authorization: Bearer <session-token>" \
+  -H "Content-Type: application/json" \
+  -d '{"debug.stream_log": "true"}'
 ```
 
-After updating the config, restart the service:
+### Via SQLite CLI (offline / service down)
 ```bash
-omnigate restart
-```
-
-### Via SQLite CLI
-```bash
-sqlite3 ~/.omnigate/omnigate.db "UPDATE app_config SET value='true' WHERE key='debug.stream_log'"
+sqlite3 ~/.omnigate/omnigate.db "INSERT INTO app_config(key,value) VALUES('debug.stream_log','true') ON CONFLICT(key) DO UPDATE SET value='true'"
+omnigate restart   # only needed when editing the DB directly while the service is stopped
 ```
 
 ## What Gets Logged

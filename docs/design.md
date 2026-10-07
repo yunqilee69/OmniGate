@@ -18,7 +18,7 @@
 | G1 | OpenAI 兼容代理 | 对下游暴露 `/v1/chat/completions`（含 SSE 流式）、`/v1/embeddings`、`/v1/rerank`、`/v1/images/generations`、`/v1/audio/speech`、`/v1/audio/transcriptions`、`/v1/videos`（异步提交 + 轮询 + 下载）、`/v1/models` |
 | G2 | 逻辑模型路由 | 请求一个逻辑 modelId（如 `glm`），按权重分发到 N 个真实模型（可以是不同模型）；也可直接用 `provider/model` 锁定物理模型 |
 | G3 | 提供商/密钥/模型实体 | Provider → ApiKey；模型与密钥多对多绑定（须同提供商）；模型内 key 按权重分配（等权轮询） |
-| G4 | 阶梯熔断 | 模型级：30s → 1m → 3m，连续 3 次禁用并明确报错；key 级：401/403 立即禁用，429 短冷却 |
+| G4 | 阶梯熔断 | 模型×密钥组合粒度：可重试失败 30s → 1m → 3m 阶梯冷却、连续 3 次永久禁用并明确报错；401/403 立即禁用，429 短冷却 |
 | G5 | 多维统计 | 次数 / token / 首字延迟 / 总耗时 / 费用，按 路由·模型·提供商·key·状态·时间 聚合 |
 | G6 | 隐私默认 | 成功请求内容捕获为显式开关（默认关）；关闭时默认记录转发失败；全部实例无效不记 |
 | G7 | Web 管理界面 | 实体 CRUD、健康状态、手动解禁、统计报表、请求日志查询 |
@@ -27,9 +27,9 @@
 ### 1.2 非目标（v1 明确不做）
 
 - 多实例集群 / 高可用（单机单进程）
-- 多用户 / RBAC / 多租户组织层级（v1 仅单管理员 + 虚拟密钥凭证体系：RPM 限流、美元预算、按路由授权）
+- 多用户 / RBAC / 多租户组织层级（v1 仅单管理员 + 虚拟密钥凭证体系：限流、限额、按路由授权）
 - 协议转换仅覆盖 chat/completions（openai ↔ responses ↔ anthropic ↔ gemini，见 `model.protocol`）；embeddings/rerank/images/tts/stt 按业界事实格式**直通**（仅重写 model 字段），不做跨厂商转换；完整字段映射与限制见 [`protocol-conversion.md`](./protocol-conversion.md)
-- 虚拟密钥仅 RPM 限流（进程内分钟窗口）与总预算；无 TPM、模型级限流与周期自动重置
+- 虚拟密钥仅进程内限流（每小时请求数、并发上限，不落库）与日/月美元限额；无 TPM、模型级限流与周期自动重置
 
 ---
 
@@ -54,7 +54,7 @@
 │  └─────┬──────┘                                  └────────────────────┘  │
 │        ▼                                            │ 读快照              │
 │  ┌────────────────────────────────────┐             ▼                     │
-│  │ SQLite (modernc.org/sqlite 纯Go)   │◀── 熔断状态机(模型级+key级)       │
+│  │ SQLite (modernc.org/sqlite 纯Go)   │◀── 熔断(模型×key 组合粒度)       │
 │  │ 实体/配置/请求日志/(可选内容日志)    │                                   │
 │  └────────────────────────────────────┘                                   │
 │  Web UI（React+AntD，go:embed 内嵌，随二进制分发）                            │
@@ -130,6 +130,8 @@ CREATE TABLE model (
   per_call_price REAL NOT NULL DEFAULT 0,         -- 每次调用价格（billing_mode=per_call）
   billing_mode   TEXT NOT NULL DEFAULT 'token',   -- token | per_call
   price_currency TEXT NOT NULL DEFAULT 'USD',     -- 价格币种：仅 USD
+  api_path       TEXT NOT NULL DEFAULT '',        -- 自定义 API 路径覆盖（空=按协议默认路径拼接）
+  body_override  TEXT NOT NULL,                   -- 请求体覆盖 JSON（合并进出站请求体）
   notified_status TEXT NOT NULL DEFAULT '',       -- 通知去重：'' 或 'disabled'
   created_at     INTEGER NOT NULL,
   updated_at     INTEGER NOT NULL,
@@ -323,7 +325,12 @@ glm-4.6 的 key 全部冷却时，glm-4.6 临时不可用，流量自然全部�
 | 超时 / 连接错误 / 5xx | 模型（上游故障） | **阶梯熔断**（5.2） | 是 |
 | 4xx 其他（400 等） | 调用方 | 不重试不转移，直接透传给客户端，记 `client_error` | 否 |
 
-### 5.2 模型级阶梯熔断状态机
+### 5.2 模型×密钥组合的阶梯熔断状态机
+
+> **粒度口径**：模型级与密钥级独立状态机已退役，禁用/熔断只发生在「模型+密钥」组合
+> （`model_key_ban`）这一粒度上：可重试失败走阶梯冷却、连续失败达阈值转永久禁用；
+> 组合成功即清零。下文沿用「模型级」的说法描述该组合状态机的阶梯行为。
+> 密钥侧的 401/403 立即禁用、429 短冷却同样落在组合行上（见 §5.1）。
 
 默认配置：阶梯 `30s, 1m, 3m`；禁用阈值 3（均可改，见 §9）。
 
@@ -342,9 +349,9 @@ glm-4.6 的 key 全部冷却时，glm-4.6 临时不可用，流量自然全部�
 - **disabled 仅能手动恢复**：Web UI / `POST /api/models/{id}/enable`；重启不丢（状态在 DB）
 - 状态转移即时落库（本地 SQLite 写放大可忽略）
 
-### 5.3 密钥级（状态机见 §5.1，无独立阶梯）
+### 5.3 模型可达性（组合禁用的派生口径）
 
-模型可达性 = 其绑定密钥中是否存在可用 key。全部不可用 → 路由选择时跳过该模型。不落库、不告警派生态，key 状态即事实来源。
+模型可达性 = 其绑定密钥中是否存在可用 key（组合行未禁用）。全部不可用 → 路由选择时跳过该模型。派生态不落库、不告警，组合行状态即事实来源；模型级 `disabled` 的派生判定与通知见 §8.4。
 
 ### 5.4 全部不可用（防阻断兜底）
 
@@ -411,11 +418,12 @@ HTTP 503
 
 | 前缀 | 用途 |
 |---|---|
-| `/v1/*` | 模型调用（OpenAI 兼容代理） |
+| `/v1/*` | 模型调用（OpenAI 兼容代理，虚拟密钥鉴权） |
 | `/api/*` | 管理台前端请求后端的 REST |
+| `/portal/*` | 虚拟密钥只读门户（页面 + `/portal/api/*` 按密钥鉴权的只读 REST） |
 | `/manage/*` | 管理台页面（React SPA）；`GET /` 302 到 `/manage/` |
 
-### 7.1 代理面（OpenAI 兼容，无需鉴权或沿用透传）
+### 7.1 代理面（OpenAI 兼容，虚拟密钥鉴权）
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -462,9 +470,8 @@ GET   /api/auth-info                    # {"mode":"password"|"open"}，登录页
 POST  /api/login                        # {username,password} → 签发 7 天滑动会话 {token,expires_at}
 POST  /api/logout                       # 撤销当前 Bearer 会话
 # 管理面放行凭据：Authorization: Bearer <会话令牌> | Basic base64(账号:密码)
-# 代理面 /v1/*（账号密码或 api_key 任一设置即保护）：Basic base64(账号:密码) | Bearer base64(账号:密码)
-#   | Bearer "账号:密码" 原文 | Bearer <api_key>，401 附 WWW-Authenticate
-# api_key 是 /v1 专用凭据，刻意不可打开管理面（调用密钥泄露不等于管理权泄露）
+# 代理面 /v1/* 一律虚拟密钥鉴权：Authorization: Bearer vk-xxx（管理台"虚拟密钥"页创建），
+#   401 附 WWW-Authenticate；虚拟密钥是 /v1 唯一凭据，管理账号密码不用于调用
 
 # 实体 CRUD（均为标准 REST，保存后配置快照原子重建、即时生效）
 GET/POST         /api/providers            PUT/DELETE /api/providers/{id}
@@ -534,7 +541,7 @@ POST /api/maintenance/clear-stats             # body {"confirm":true}；清空�
 | 费用 | cost（按 model 价格表计算，未配价格则为 0） |
 | 重试 | retries |
 
-**计费模式**：`model.billing_mode` 为 `token`（缺省/历史行）或 `per_call`。按量：`cost = 未命中输入 × input_price + 命中输入 × cached_price + cache_creation × input_price×1.25 + 输出 × output_price`（单价均为每 1M token，USD）。按次：成功调用记 `per_call_price`，失败/客户端错误为 0，忽略 token 用量。估算 usage（上游未回 token）cost=0，且不结算虚拟密钥预算。VK 用量用 `UPDATE ... WHERE total_budget_usd = 0 OR used_usd + cost <= total_budget_usd` 原子入账，配置更新 Omit `used_usd`；崩溃遗留的 `pending` 行在 `store.Open` 改成 `error(interrupted)`，不入日聚合、不结算 VK。展示最多 4 位小数，超出直接截断。
+**计费模式**：`model.billing_mode` 为 `token`（缺省/历史行）或 `per_call`。按量：`cost = 未命中输入 × input_price + 命中输入 × cached_price + cache_creation × input_price×1.25 + 输出 × output_price`（单价均为每 1M token，USD）。按次：成功调用记 `per_call_price`，失败/客户端错误为 0，忽略 token 用量。估算 usage（上游未回 token）cost=0，且不结算虚拟密钥预算。虚拟密钥用量结算用「换桶与入账同一条更新」：日/月两个窗口各自 `CASE WHEN window = 当前 THEN used ELSE 0 END + cost`，任一侧超限则整笔不入账；崩溃遗留的 `pending` 行在 `store.Open` 改成 `error(interrupted)`，不入日聚合、不结算 VK。展示最多 4 位小数，超出直接截断。
 
 **缓存命中计费**（仅 `billing_mode=token`）：`cached_tokens` 单价取 `model.cached_price`，未配置（0 或负值）回退 `input_price`。落库口径统一为 inclusive：`prompt_tokens` 含 cache_read 与 cache_creation，计费时先扣除再按各自单价。Anthropic `cache_creation_input_tokens` 默认按输入价 × 1.25（5m cache write 官方倍率）。
 
@@ -550,9 +557,9 @@ POST /api/maintenance/clear-stats             # body {"confirm":true}；清空�
 
 ### 8.3 软配额告警（用量阈值通知）
 
-虚拟密钥的美元预算是**硬限**（`used_usd >= total_budget_usd` 时入口中间件直接返回 402）；本节描述叠加在其上的**软告警**：跨过阈值时主动通知，让人在限额被撞满之前介入。
+虚拟密钥的美元预算是**两个硬限窗口**（日限额 `daily_budget_usd`、月限额 `monthly_budget_usd`，任一窗口 `used >= limit` 时入口中间件直接返回 402）；本节描述叠加在其上的**软告警**：跨过阈值时主动通知，让人在限额被撞满之前介入。已用金额只记当前窗口（`daily_used_usd`/`monthly_used_usd` + 窗口键），过期窗口在同一条入账更新里清零；历史消耗从 `request_log` 按密钥汇总。
 
-**核心取舍：当前档位不落库。** 告警档位是 `(used_usd, total_budget_usd, 生效阈值)` 的纯函数（`store.AlertLevelOf`），管理台每次读接口实时推导，不读任何缓存列。落库的只有「已通知到哪一档」：
+**核心取舍：当前档位不落库。** 告警档位是 `(日窗口 used/limit, 月窗口 used/limit, 生效阈值)` 取更高一档的纯函数（`store.AlertLevelOf`），管理台每次读接口实时推导，不读任何缓存列。落库的只有「已通知到哪一档」：
 
 ```sql
 -- virtual_key 的告警三列（避免动热路径上的其他列）
@@ -576,17 +583,17 @@ CREATE TABLE notify_channel (
 );
 ```
 
-档位定义与判定口径：
+档位定义与判定口径（日、月两个窗口各自判定，取更高档）：
 
 | 档位 | 条件 | 含义 |
 |---|---|---|
-| 0 正常 | `used < total × warnPct%` | — |
-| 1 预警 | `used/total ≥ warnPct%` | 接近上限 |
-| 2 超限 | `used >= total` | 硬限已生效，请求返回 402 |
+| 0 正常 | `used < limit × warnPct%` | — |
+| 1 预警 | `used/limit ≥ warnPct%` | 接近上限 |
+| 2 超限 | `used >= limit` | 硬限已生效，请求返回 402 |
 
-超限用 `used >= total` 直接比较而非按百分比判等：费用是浮点累加，`9.999999999999998/10` 这类值按百分比判 100% 会漏判；`CheckVKBudget` 的硬限判定用的就是 `>=`，**两处口径必须一致**，否则通知文案会与实际放行行为打架（有 `TestAlertLevelMatchesBudgetGate` 锁定）。
+超限用 `used >= limit` 直接比较而非按百分比判等：费用是浮点累加，`9.999999999999998/10` 这类值按百分比判 100% 会漏判；`CheckVKBudget` 的硬限判定用的就是 `>=`，**两处口径必须一致**，否则通知文案会与实际放行行为打架（有 `TestAlertLevelMatchesBudgetGate` 锁定）。额度 `<= 0` 表示该窗口不限额，两边都按无限制处理。
 
-**扫描与去重**：`internal/notify.Checker` 常驻 goroutine，固定 30s 步长轮询、按 `quota.check_interval_s` 判断是否到点（不重建 ticker，故改配置即时生效）。每轮对每个有额度的密钥：派生档位 **高于** `notified_level` 才宣告，**低于**则什么都不做（派生值本就实时正确，写库只会引入不一致）；相等且 `quota.repeat_interval_h > 0` 时按间隔重复提醒。
+**扫描与去重**：`internal/notify.Checker` 常驻 goroutine，固定 30s 步长轮询、按 `quota.check_interval_s` 判断是否到点（不重建 ticker，故改配置即时生效）。每轮对每个有额度的密钥：派生档位 **高于** `notified_level` 才宣告，**低于**则什么都不做（派生值本就实时正确，写库只会引入不一致）；相等且 `quota.repeat_interval_h > 0` 时按间隔重复提醒。写库推进用 CAS（`SetVKNotifiedLevelIf`，`WHERE notified_level=? AND notified_at=?`）：读到旧档位之后、回写之前，管理员提额触发的重新武装可能已把它归零，无条件覆盖会永久压住该密钥。
 
 **「宣告」= 写一条站内通知**（见 §8.4），写成功才推进档位；写失败不推进、下轮重试，事件不会静默丢失。外发渠道只是尽力而为的旁路：
 
@@ -595,7 +602,7 @@ CREATE TABLE notify_channel (
 | 无启用渠道 | 什么都不做，档位不推进（配好渠道后补发） | 照常写站内通知并推进档位 | 站内通知是「记录」；没有外发目标时更该留下事实，否则用户永远看不到配额事件 |
 | 渠道全部失败 | 不推进档位，下轮重试 | 已写站内通知即推进；失败另记一条 `quota.delivery_failed` | 一元状态无法同时表达「站内已记」与「外发待重试」，且重试收益（5 分钟后再 ping 一次）小于新增一套待投递状态的成本。失败可观测性由渠道行的 `last_status/last_error` 与 `delivery_failed` 通知共同保证 |
 
-**重新武装**（回答「预警发过之后用户提额，还会不会再通知」）：`used_usd` 单调不减（`settle.go` 只做加法，唯一归零路径是重置预算），所以占比回落只可能来自用户提额或重置预算——恰好就是该重新武装的两个动作。因此归零只发生在两处**显式写路径**：`UpdateVirtualKey`（仅当 `total_budget_usd` 或 `warn_threshold_pct` 实际变化时）与 `ResetVirtualKeyBudget`。只改名称/状态/路由授权不归零，避免无谓重发。由于走的是 API 写路径而非扫描，告警总开关关闭期间同样正常归零，不存在「关掉再打开后档位陈旧、该通知不通知」的坑。
+**重新武装**（回答「预警发过之后用户提额，还会不会再通知」）：窗口已用金额单调不减（结算只做加法，唯一归零路径是换桶/重置预算），所以占比回落只可能来自用户提额或重置预算——恰好就是该重新武装的动作。因此归零只发生在**显式写路径**：`UpdateVirtualKey`（仅当日限额、月限额或阈值实际变化时）与 `ResetVirtualKeyBudget`，另有 `PUT /api/settings` 全局阈值**上调**时清继承全局阈值的密钥（`store.RearmInheritedQuotaAlerts`）。只改名称/状态/路由授权不归零，避免无谓重发。由于走的是 API 写路径而非扫描，告警总开关关闭期间同样正常归零，不存在「关掉再打开后档位陈旧、该通知不通知」的坑。
 
 **投递**：单次尝试不重试，10s 超时，非 2xx 记为失败；飞书/钉钉/企业微信在加签错误等情况下返回 **HTTP 200 + 业务错误码**，必须解析响应体判失败，否则「发送测试」按钮形同虚设。结果写回渠道行的 `last_*` 三列，让管理台一眼看出告警有没有真的发出去。
 
@@ -670,8 +677,7 @@ ALTER TABLE model ADD COLUMN notified_status TEXT NOT NULL DEFAULT ''; -- '' 或
 | 命令行 `--host` | 监听地址 | 空（不覆盖） | 覆盖 `server.host`，优先级最高 |
 | 命令行 `--port` | 监听端口 | 0（不覆盖） | 覆盖 `server.port`，优先级最高 |
 | `config.yaml` → `server.host` / `server.port` | 监听地址/端口 | `127.0.0.1` / `17777` | 启动即需确定；dev 模式下 `start.sh` 用 `--host`/`--port` 固定 27777，vite 独立前端跑 27778 反代到本端口 |
-| `config.yaml` → `admin.username` / `admin.password` | 管理账号密码 | `""`（关闭） | Web 登录 + /api 保护；同时可作 /v1 凭据：api_key = `base64(账号:密码)`（Basic/Bearer 皆可，RFC 7617）。用户名禁冒号；重启生效 |
-| `config.yaml` → `admin.api_key` | 网关调用密钥 | `""`（关闭） | /v1 专用：`Authorization: Bearer <api_key>`；不用于 Web 登录；仅设此项 = 本地免登录 + 远程带密钥 |
+| `config.yaml` → `admin.username` / `admin.password` | 管理账号密码 | `""`（关闭） | Web 登录 + /api 保护；用户名禁冒号；重启生效 |
 | `config.yaml` → `database.*` | 数据库目标 | `driver: sqlite` | `driver`（sqlite/mysql/postgres）、`path`（sqlite 文件）、`dsn`（远程连接串）、`init_sql`/`init_sql_inline`（初始化 SQL）、`max_open_conns`/`max_idle_conns`/`conn_max_lifetime_s`（连接池） |
 
 优先级：`--db`/`--db-driver`/`--db-dsn` 与 `--host`/`--port` > 环境变量 `DATABASE_*`/`SERVER_*` > config.yaml > 内置默认值。
@@ -707,7 +713,8 @@ ALTER TABLE model ADD COLUMN notified_status TEXT NOT NULL DEFAULT ''; -- '' 或
 | `breaker.cooldown_ladder` | `["30s","1m","3m"]` | 阶梯序列，末档重复 |
 | `breaker.disable_threshold` | `3` | 连续失败禁用阈值 |
 | `breaker.max_hops` | `3` | 单请求最多尝试的不同路由模型数；每个模型会先耗尽其可用密钥 |
-| `ratelimit.key_cooldown_s` | `60` | 429 缺省冷却（有 Retry-After 时优先） |
+| `retry.cooldown_s` | `60` | 429 缺省冷却（有 Retry-After 时优先） |
+| `retry.statuses` | `[401,403,429,500,502,503,504]` | 可重试/触发处置的 HTTP 状态码 |
 | `stream.idle_timeout_s` | `300` | 流式读取空闲超时 |
 | `stream.inject_usage` | `true` | 自动注入 include_usage 获取精确 token |
 | `capture.enabled` | `false` | 是否捕获成功请求；关闭时仍记转发失败 |
@@ -715,8 +722,10 @@ ALTER TABLE model ADD COLUMN notified_status TEXT NOT NULL DEFAULT ''; -- '' 或
 | `capture.retention_days` | `3` | 内容日志保留期 |
 | `log.retention_days` | `0`（永久） | 请求日志保留期，0=不清理；>0 时每小时自动清理 |
 | `affinity.enabled` | `false` | 会话亲和开关（同会话粘住上次成功模型，最大化上游缓存命中） |
-| `affinity.headers` | `["X-Session-ID"]` | 会话 ID 请求头候选列表（按顺序取第一个有值的；未传时按消息前缀哈希自动识别会话） |
+| `affinity.headers` | `["X-Session-ID"]` | 会话 ID 请求头候选列表（按顺序取第一个有值的；均未传时按消息前缀哈希自动识别会话） |
 | `affinity.ttl_s` | `3600` | 亲和记忆时长（秒） |
+| `header_profile_presets` | `[]` | 客户端模拟请求头模板库（管理台"模板库一键插入"的数据源） |
+| `debug.stream_log` | `false` | 调试模式：记录每次出站请求与每个 SSE 块（见 `docs/debug-mode.md`） |
 | `audio.max_upload_mb` | `25` | STT 上传上限（MB），范围 1–200 |
 | `quota.alert_enabled` | `true` | 配额类事件总开关（站内通知 + 外发渠道）；关掉后配额类连站内也不记 |
 | `quota.warn_pct` | `80` | 全局预警阈值（%），范围 1–99；密钥可用 `warn_threshold_pct` 覆盖 |
@@ -733,12 +742,17 @@ ALTER TABLE model ADD COLUMN notified_status TEXT NOT NULL DEFAULT ''; -- '' 或
 | 页面 | 内容 |
 |---|---|
 | Dashboard | 今日请求量/成功率/token/费用卡片；TTFT 与耗时趋势图；后端健康卡片（熔断态一目了然，禁用项红色+解禁按钮） |
-| 配置中心 | 左右布局：左侧提供商卡片（选中高亮、编辑/删除）；右侧 Tab = 模型 / 密钥，内容随左侧选中过滤。模型表单含上游协议（openai/responses/anthropic）+ 绑定密钥及权重 |
+| 配置中心 | 左右布局：左侧提供商卡片（选中高亮、编辑/删除）；右侧 Tab = 模型 / 密钥，内容随左侧选中过滤。模型表单含上游协议（completions/responses/messages/gemini）+ 绑定密钥及权重 |
 | 路由管理 | 逻辑 modelId CRUD + 目标模型加权编辑器（可视化权重占比条） |
+| MCP 后端 | MCP Server CRUD + 路由关联 + 暴露工具白名单 |
+| 虚拟密钥 | 消费者凭证 CRUD：限流（每小时请求数/并发）、日/月限额、按路由授权、用量统计与预算重置 |
 | 统计报表 | 维度切换（路由/模型/提供商/key/状态）+ 时间范围；分位数延迟；错误码分布 |
 | 请求日志 | 筛选列表；详情抽屉（元数据 + 捕获内容查看；成功未开捕获 / 全部实例无效时明确提示） |
-| 设置 | 全部配置项表单；通知渠道管理（配额告警分区）；危险操作（清空统计）二次确认 |
+| Playground | 对话（流式 Markdown、思考过程折叠）、Embedding、Rerank、生图四面板；挂载 MCP 路由即自动工具调用 |
+| 设置 | 全部配置项表单；通知渠道管理（配额告警分区）；开机自启；版本与更新；危险操作（清空统计）二次确认 |
 | 通知中心 | 顶栏铃铛 + 未读角标（30s 轮询未读数）；抽屉内列表支持只看未读、单条已读/未读/删除、全部已读、清除已读、按 subject 跳转到对应页面 |
+
+**只读门户**（`/portal`，与 `/manage` 共用同一份前端产物，`main.tsx` 按路径分流）：虚拟密钥持有者用密钥登录，可看自己的仪表盘、模型广场（可调用的路由与模型、加权价格、curl 示例与一键测试）、MCP 页（可调用的 MCP 路由与工具清单）、自己的请求日志与配额通知；全站无任何写入口。
 
 ---
 
@@ -758,13 +772,15 @@ ALTER TABLE model ADD COLUMN notified_status TEXT NOT NULL DEFAULT ''; -- '' 或
 OmniGate/
 ├── cmd/omnigate/main.go          # 启动引导：--db/--host/--port、建表、装配
 ├── internal/
-│   ├── store/                     # SQLite 初始化、GORM 模型、迁移
-│   ├── config/                    # app_config 读写 + 快照构建 + 热更新事件
-│   ├── router/                    # 两级选择算法（模型→key）
-│   ├── breaker/                   # 模型级阶梯状态机 + key 状态流转
-│   ├── proxy/                     # OpenAI 兼容转发、SSE 透传、重试转移
-│   ├── stats/                     # 请求日志写入、聚合查询、成本计算
-│   └── api/                       # 管理面 REST handlers
+│   ├── store/                     # SQLite/MySQL/Postgres 初始化、GORM 模型、迁移、方言收口
+│   ├── config/                    # 启动层 YAML + app_config 读写 + 快照构建 + 热更新事件
+│   ├── router/                    # 两级选择算法（模型→key）+ 会话亲和
+│   ├── breaker/                   # 模型×密钥组合粒度的阶梯状态机 + 永久禁用
+│   ├── proxy/                     # OpenAI 兼容转发、SSE 透传、重试转移、协议适配
+│   ├── notify/                    # 配额告警扫描循环 + 通知渠道投递 + 站内通知渲染
+│   ├── update/                    # 版本自检与一键自更新
+│   ├── autostart/                 # 开机自启（systemd/launchd/注册表）
+│   └── api/                       # 管理面 REST handlers + /v1 代理挂载 + 门户 REST
 ├── web/                           # React 源码（构建产物 embed）
 ├── docs/design.md
 └── go.mod
