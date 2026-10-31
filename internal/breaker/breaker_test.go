@@ -185,7 +185,7 @@ func TestBanAllAndUnbanAll(t *testing.T) {
 		t.Fatalf("expect 3 bans, got %d", len(bans))
 	}
 	for _, b := range bans {
-		if b.Status != "perm_banned" || b.BanReason != "manual" {
+		if b.Status != "perm_banned" || b.BanReason != "manual" || b.Origin != store.BanOriginManual {
 			t.Fatalf("ban wrong: %+v", b)
 		}
 	}
@@ -197,5 +197,72 @@ func TestBanAllAndUnbanAll(t *testing.T) {
 	st.DB.Model(&store.ModelKeyBan{}).Where("model_id = ?", m.ID).Count(&n)
 	if n != 0 {
 		t.Fatalf("expect 0 bans after unban all, got %d", n)
+	}
+}
+
+func TestFailureBanWritesAutoOrigin(t *testing.T) {
+	st, rec, rt := newStack(t)
+	mID, kID := seedCombo(t, st)
+
+	rec.RecordModelKeyFailure(mID, kID, "timeout", true, rt)
+	if ban := banOf(t, st, mID, kID); ban.Origin != store.BanOriginAuto {
+		t.Fatalf("failure ban origin = %q, want auto", ban.Origin)
+	}
+	rec.RecordModelKeyRateLimited(mID, kID, 0, 60)
+	if ban := banOf(t, st, mID, kID); ban.Origin != store.BanOriginAuto {
+		t.Fatalf("429 ban origin = %q, want auto", ban.Origin)
+	}
+}
+
+func TestUnbanModelKeyIfAuto(t *testing.T) {
+	st, rec, rt := newStack(t)
+	mID, kID := seedCombo(t, st)
+	rec.RecordModelKeyFailure(mID, kID, "401", false, rt)
+
+	ok, err := rec.UnbanModelKeyIfAuto(mID, kID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		t.Fatal("auto ban should be removed")
+	}
+	var n int64
+	st.DB.Model(&store.ModelKeyBan{}).Where("model_id = ? AND key_id = ?", mID, kID).Count(&n)
+	if n != 0 {
+		t.Fatalf("auto ban still present: %d", n)
+	}
+}
+
+func TestUnbanModelKeyIfAutoKeepsManual(t *testing.T) {
+	st, rec, _ := newStack(t)
+	mID, kID := seedCombo(t, st)
+	st.DB.Create(&store.ModelKeyBan{
+		ModelID: mID, KeyID: kID, Status: "perm_banned",
+		Origin: store.BanOriginManual, BanReason: store.ManualBanReason,
+	})
+
+	ok, err := rec.UnbanModelKeyIfAuto(mID, kID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok {
+		t.Fatal("manual ban must not be auto-unbanned")
+	}
+	if ban := banOf(t, st, mID, kID); ban.Origin != store.BanOriginManual {
+		t.Fatalf("manual ban changed: %+v", ban)
+	}
+}
+
+func TestSuccessKeepsManualBan(t *testing.T) {
+	st, rec, _ := newStack(t)
+	mID, kID := seedCombo(t, st)
+	st.DB.Create(&store.ModelKeyBan{
+		ModelID: mID, KeyID: kID, Status: "perm_banned",
+		Origin: store.BanOriginManual, BanReason: store.ManualBanReason,
+	})
+
+	rec.RecordModelKeySuccess(mID, kID)
+	if ban := banOf(t, st, mID, kID); ban.Origin != store.BanOriginManual {
+		t.Fatalf("success must keep manual ban: %+v", ban)
 	}
 }

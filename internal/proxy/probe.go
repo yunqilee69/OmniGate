@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"mime/multipart"
@@ -71,6 +72,56 @@ func truncateMsg(s string, n int) string {
 	return s[:n] + "..."
 }
 
+// ProbeOptions 控制单组合探测的执行方式。
+type ProbeOptions struct {
+	// Timeout 覆盖提供商默认超时；<=0 表示沿用 provider.TimeoutMs。
+	Timeout time.Duration
+	// Strict 要求响应结构与模型类型匹配。自动恢复必须打开，避免把 200 维护页当成恢复；
+	// 手动测试沿用旧口径（只看 2xx）。
+	Strict bool
+}
+
+// ProbeModelKey 探测一个指定的「模型 × 密钥」组合，供定时自动恢复使用。
+//
+// 与 ProbeModel 的区别：不经过路由选择（即使组合已被禁用也会真实调用）、可覆盖超时、
+// 可开启严格响应校验。仍然不写 request_log。
+func ProbeModelKey(ctx context.Context, db *store.Store, rt *config.RuntimeManager, modelID, keyID int64, opt ProbeOptions) ProbeResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var m store.Model
+	if err := db.DB.First(&m, modelID).Error; err != nil {
+		return ProbeResult{ModelID: modelID, KeyID: keyID, ErrCode: "model_not_found", Message: "模型不存在"}
+	}
+	var provider store.Provider
+	if err := db.DB.First(&provider, m.ProviderID).Error; err != nil {
+		return ProbeResult{ModelID: m.ID, Model: m.Name, KeyID: keyID, ErrCode: "provider_not_found", Message: "提供商不存在"}
+	}
+	var key store.ApiKey
+	if err := db.DB.First(&key, keyID).Error; err != nil {
+		return ProbeResult{ModelID: m.ID, Model: m.Name, Provider: provider.Name, KeyID: keyID,
+			ErrCode: "key_not_found", Message: "密钥不存在"}
+	}
+	if key.ProviderID != provider.ID {
+		return ProbeResult{ModelID: m.ID, Model: m.Name, Provider: provider.Name, KeyID: key.ID,
+			ErrCode: "key_provider_mismatch", Message: "密钥不属于该提供商"}
+	}
+	var bound int64
+	if err := db.DB.Model(&store.ModelKey{}).Where("model_id = ? AND key_id = ?", m.ID, key.ID).
+		Count(&bound).Error; err != nil {
+		return ProbeResult{ModelID: m.ID, Model: m.Name, Provider: provider.Name, KeyID: key.ID,
+			ErrCode: "db_error", Message: err.Error()}
+	}
+	if bound == 0 {
+		return ProbeResult{ModelID: m.ID, Model: m.Name, Provider: provider.Name, KeyID: key.ID,
+			ErrCode: "no_key_bound", Message: "模型未绑定该密钥"}
+	}
+	if opt.Timeout > 0 {
+		provider.TimeoutMs = int(opt.Timeout / time.Millisecond)
+	}
+	return probeModelKey(ctx, m, provider, key, opt.Strict)
+}
+
 // ProbeModel 用一个极小请求真实调用上游验证模型可用性：
 // 走与正式代理相同的协议适配器；不写 request_log（探测流量不计入统计）。
 func ProbeModel(db *store.Store, rt *config.RuntimeManager, modelID int64) ProbeResult {
@@ -94,7 +145,7 @@ func ProbeModel(db *store.Store, rt *config.RuntimeManager, modelID int64) Probe
 		return ProbeResult{ModelID: m.ID, Model: m.Name, Provider: provider.Name, Protocol: m.Protocol,
 			ErrCode: "no_key_available", Message: "全部密钥不可用（禁用/冷却中）"}
 	}
-	return probeModelKey(m, provider, att.Key)
+	return probeModelKey(context.Background(), m, provider, att.Key, false)
 }
 
 // ProbeModelKeys 并发探测模型绑定的每一个密钥（含禁用/冷却中的——手动诊断动作，非代理流量）。
@@ -149,7 +200,7 @@ func ProbeModelKeys(db *store.Store, rt *config.RuntimeManager, modelID int64) (
 				}
 			}
 			r := KeyProbeResult{
-				ProbeResult: probeModelKey(m, provider, k),
+				ProbeResult: probeModelKey(context.Background(), m, provider, k, false),
 				KeyName:     k.Name,
 				KeyMasked:   maskKeyValue(k.KeyValue),
 				KeyStatus:   keyStatus,
@@ -185,7 +236,10 @@ func ProbeModelKeysByName(db *store.Store, rt *config.RuntimeManager, name strin
 // probeModelKey 用指定密钥发起一次极小真实请求（探测核心，不写 request_log）。
 // 按模型类型构造最小载荷：chat → 一条 ping 消息；embedding → 单串输入；rerank → 单文档重排；image → 一句生图提示；
 // tts → 一句合成；stt → 极小静音 WAV；video → 最短时长提交（会在上游排队一次真实渲染，仅验证连通与鉴权）。
-func probeModelKey(m store.Model, provider store.Provider, key store.ApiKey) ProbeResult {
+func probeModelKey(ctx context.Context, m store.Model, provider store.Provider, key store.ApiKey, strict bool) ProbeResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	res := ProbeResult{ModelID: m.ID, Model: m.Name, Provider: provider.Name, Protocol: m.Protocol, KeyID: key.ID}
 
 	modelType := m.Type
@@ -193,7 +247,7 @@ func probeModelKey(m store.Model, provider store.Provider, key store.ApiKey) Pro
 		modelType = "chat"
 	}
 	if modelType == "tts" || modelType == "stt" {
-		return probeAudioModelKey(m, provider, key, modelType)
+		return probeAudioModelKey(ctx, m, provider, key, modelType)
 	}
 	adapter := AdapterFor(m.Protocol)
 	var req map[string]any
@@ -244,7 +298,7 @@ func probeModelKey(m store.Model, provider store.Provider, key store.ApiKey) Pro
 		timeoutMs = 120000
 	}
 	client := HTTPClientFor(provider, time.Duration(timeoutMs)*time.Millisecond)
-	httpReq, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		res.ErrCode, res.Message = errBadUpstreamURL, err.Error()
 		return res
@@ -272,6 +326,13 @@ func probeModelKey(m store.Model, provider store.Provider, key store.ApiKey) Pro
 		res.ErrCode = strconv.Itoa(resp.StatusCode)
 		res.Message = truncateMsg(string(respBody), probeMessageTrunc)
 		return res
+	}
+	if strict {
+		if ok, reason := strictProbeOK(modelType, respBody); !ok {
+			res.ErrCode = "invalid_response"
+			res.Message = reason
+			return res
+		}
 	}
 	out, u, convErr := adapter.convertBuffered(respBody)
 	_ = out
@@ -336,7 +397,10 @@ var probeSilentWAV = []byte{
 	'd', 'a', 't', 'a', 0x00, 0x06, 0x00, 0x00,
 }
 
-func probeAudioModelKey(m store.Model, provider store.Provider, key store.ApiKey, modelType string) ProbeResult {
+func probeAudioModelKey(ctx context.Context, m store.Model, provider store.Provider, key store.ApiKey, modelType string) ProbeResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	res := ProbeResult{ModelID: m.ID, Model: m.Name, Provider: provider.Name, Protocol: m.Protocol, KeyID: key.ID}
 	timeoutMs := provider.TimeoutMs
 	if timeoutMs <= 0 {
@@ -387,7 +451,7 @@ func probeAudioModelKey(m store.Model, provider store.Provider, key store.ApiKey
 		}
 	}
 
-	httpReq, err := http.NewRequest(http.MethodPost, endpoint, body)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, body)
 	if err != nil {
 		res.ErrCode, res.Message = errBadUpstreamURL, err.Error()
 		return res
@@ -415,8 +479,69 @@ func probeAudioModelKey(m store.Model, provider store.Provider, key store.ApiKey
 		res.ErrCode, res.Message = "empty_response", "upstream returned empty body"
 		return res
 	}
+	// 音频响应是二进制，严格模式与普通模式都只要求非空。
 	res.Ok = true
 	return res
+}
+
+// strictProbeOK 校验 2xx 响应是否真的像该模型类型的正常输出。
+//
+// 只看状态码会被 200 的维护页、网关错误页或「200 + 错误 JSON」骗过，自动解禁后
+// 真实流量立刻再失败。这里按类型检查最小特征字段，宁可漏放也不误放。
+func strictProbeOK(modelType string, body []byte) (bool, string) {
+	if !json.Valid(body) {
+		return false, "response is not valid JSON"
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return false, "response is not a JSON object"
+	}
+	switch modelType {
+	case "embedding":
+		if !nonEmptyArray(doc["data"]) {
+			return false, "response has no embedding data"
+		}
+	case "rerank":
+		if !nonEmptyArray(doc["results"]) {
+			return false, "response has no rerank results"
+		}
+	case "image":
+		if !nonEmptyArray(doc["data"]) && !nonEmptyArray(doc["images"]) {
+			return false, "response has no image data"
+		}
+	default:
+		// completions → choices；responses → output；messages → content；gemini → candidates。
+		// usage 作为兜底，兼容只回 usage 的精简实现。
+		if !nonEmptyArray(doc["choices"]) && !nonEmptyArray(doc["output"]) &&
+			!nonEmptyArray(doc["content"]) && !nonEmptyString(doc["content"]) &&
+			!nonEmptyArray(doc["candidates"]) && !positiveUsage(doc["usage"]) {
+			return false, "response has no recognizable payload"
+		}
+	}
+	return true, ""
+}
+
+func nonEmptyArray(v any) bool {
+	arr, ok := v.([]any)
+	return ok && len(arr) > 0
+}
+
+func nonEmptyString(v any) bool {
+	s, ok := v.(string)
+	return ok && strings.TrimSpace(s) != ""
+}
+
+func positiveUsage(v any) bool {
+	usage, ok := v.(map[string]any)
+	if !ok {
+		return false
+	}
+	for _, key := range []string{"prompt_tokens", "completion_tokens", "input_tokens", "output_tokens", "total_tokens"} {
+		if n, ok := usage[key].(float64); ok && n > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func marshalJSON(v any) ([]byte, error) { return json.Marshal(v) }

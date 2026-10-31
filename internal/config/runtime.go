@@ -44,6 +44,18 @@ type Runtime struct {
 	// 站内通知中心
 	NotifyModelHealthEnabled bool // 模型健康（全部密钥被禁用/恢复）是否记入通知中心
 
+	// 定时探测与自动解禁
+	ProbeRecoverEnabled     bool     // 总开关；默认关，升级不产生任何探测流量
+	ProbeMode               string   // banned_any | disabled_only
+	ProbeIntervalS          int      // 模型全禁用时的基础间隔
+	ProbeDegradedMultiplier int      // 模型仍有可用组合时的间隔倍数
+	ProbeTimeoutS           int      // 单次探测超时
+	ProbeMaxConcurrency     int      // 全局并发上限
+	ProbeMaxPerCycle        int      // 每轮最多探测数
+	ProbeMaxIntervalS       int      // 指数退避上限
+	ProbeRecoverAuth        bool     // 是否探测 401/403 禁用
+	ProbeTypes              []string // 参与自动探测的模型类型
+
 	// 版本更新自检
 	UpdateAutoCheck bool // 管理台进入页面时是否自动查询最新版本（关闭后只有「检查更新」按钮会查）
 }
@@ -84,6 +96,51 @@ func intRange(lo, hi int) func(any) error {
 func boolVal(v any) error {
 	if _, ok := v.(bool); !ok {
 		return errors.New("must be true or false")
+	}
+	return nil
+}
+
+// strEnum 校验字符串枚举。
+func strEnum(allowed ...string) func(any) error {
+	set := make(map[string]bool, len(allowed))
+	for _, s := range allowed {
+		set[s] = true
+	}
+	return func(v any) error {
+		s, ok := v.(string)
+		if !ok || !set[s] {
+			return fmt.Errorf("must be one of: %s", strings.Join(allowed, ", "))
+		}
+		return nil
+	}
+}
+
+// probeTypes 校验参与自动探测的模型类型。video 固定排除：探测会真实提交一次渲染。
+func probeTypes(v any) error {
+	arr, ok := v.([]any)
+	if !ok || len(arr) == 0 {
+		return errors.New("must be a non-empty array of model types")
+	}
+	allowed := map[string]bool{
+		"chat": true, "embedding": true, "rerank": true,
+		"image": true, "tts": true, "stt": true,
+	}
+	seen := map[string]bool{}
+	for _, e := range arr {
+		s, ok := e.(string)
+		if !ok || s == "" {
+			return errors.New("elements must be non-empty model type strings")
+		}
+		if s == "video" {
+			return errors.New("video probe submits a real render and is not supported for auto-recovery")
+		}
+		if !allowed[s] {
+			return fmt.Errorf("unsupported model type %q", s)
+		}
+		if seen[s] {
+			return fmt.Errorf("duplicate model type %q", s)
+		}
+		seen[s] = true
 	}
 	return nil
 }
@@ -207,6 +264,17 @@ var settingSpecs = []settingSpec{
 	{key: "quota.repeat_interval_h", def: `0`, validate: intRange(0, 720)},
 	// 站内通知中心：模型健康事件的开关。站内通知只写本地库，不外发，故默认开。
 	{key: "notify.model_health_enabled", def: `true`, validate: boolVal},
+	// 定时探测与自动解禁。默认关闭：升级后不会凭空产生探测流量。
+	{key: "probe.recover_enabled", def: `false`, validate: boolVal},
+	{key: "probe.mode", def: `"banned_any"`, validate: strEnum(store.ProbeModeBannedAny, store.ProbeModeDisabledOnly)},
+	{key: "probe.interval_s", def: `300`, validate: intRange(60, 86400)},
+	{key: "probe.degraded_multiplier", def: `4`, validate: intRange(1, 24)},
+	{key: "probe.timeout_s", def: `15`, validate: intRange(1, 300)},
+	{key: "probe.max_concurrency", def: `2`, validate: intRange(1, 16)},
+	{key: "probe.max_per_cycle", def: `20`, validate: intRange(1, 200)},
+	{key: "probe.max_interval_s", def: `3600`, validate: intRange(60, 86400)},
+	{key: "probe.recover_auth", def: `false`, validate: boolVal},
+	{key: "probe.types", def: `["chat","embedding","rerank"]`, validate: probeTypes},
 	// 版本更新自检：管理台进入页面时查询 GitHub 最新版本。这是本工具唯一默认开启的
 	// 出站"打卡"请求，故给一个总开关；关掉后仅「检查更新」按钮（用户显式点击）会查询。
 	{key: "update.auto_check", def: `true`, validate: boolVal},
@@ -299,6 +367,11 @@ func (m *RuntimeManager) rebuild() error {
 		_ = json.Unmarshal([]byte(raw[key]), &b)
 		return b
 	}
+	getString := func(key string) string {
+		var s string
+		_ = json.Unmarshal([]byte(raw[key]), &s)
+		return s
+	}
 
 	rt.BreakerDisableThreshold = getInt("breaker.disable_threshold")
 	rt.BreakerMaxHops = getInt("breaker.max_hops")
@@ -333,6 +406,46 @@ func (m *RuntimeManager) rebuild() error {
 	}
 	rt.QuotaRepeatIntervalH = getInt("quota.repeat_interval_h")
 	rt.NotifyModelHealthEnabled = getBool("notify.model_health_enabled")
+
+	rt.ProbeRecoverEnabled = getBool("probe.recover_enabled")
+	rt.ProbeMode = getString("probe.mode")
+	if rt.ProbeMode != store.ProbeModeDisabledOnly {
+		rt.ProbeMode = store.ProbeModeBannedAny
+	}
+	rt.ProbeIntervalS = getInt("probe.interval_s")
+	if rt.ProbeIntervalS <= 0 {
+		rt.ProbeIntervalS = 300
+	}
+	rt.ProbeDegradedMultiplier = getInt("probe.degraded_multiplier")
+	if rt.ProbeDegradedMultiplier < 1 {
+		rt.ProbeDegradedMultiplier = 1
+	}
+	rt.ProbeTimeoutS = getInt("probe.timeout_s")
+	if rt.ProbeTimeoutS <= 0 {
+		rt.ProbeTimeoutS = 15
+	}
+	rt.ProbeMaxConcurrency = getInt("probe.max_concurrency")
+	if rt.ProbeMaxConcurrency < 1 {
+		rt.ProbeMaxConcurrency = 1
+	}
+	rt.ProbeMaxPerCycle = getInt("probe.max_per_cycle")
+	if rt.ProbeMaxPerCycle < 1 {
+		rt.ProbeMaxPerCycle = 20
+	}
+	rt.ProbeMaxIntervalS = getInt("probe.max_interval_s")
+	if rt.ProbeMaxIntervalS <= 0 {
+		rt.ProbeMaxIntervalS = 3600
+	}
+	// 跨字段约束在这里兜底：手工改库写入 max < interval 时退避上限不能小于基础间隔。
+	if rt.ProbeMaxIntervalS < rt.ProbeIntervalS {
+		rt.ProbeMaxIntervalS = rt.ProbeIntervalS
+	}
+	rt.ProbeRecoverAuth = getBool("probe.recover_auth")
+	_ = json.Unmarshal([]byte(raw["probe.types"]), &rt.ProbeTypes)
+	if len(rt.ProbeTypes) == 0 {
+		rt.ProbeTypes = []string{"chat", "embedding", "rerank"}
+	}
+
 	rt.UpdateAutoCheck = getBool("update.auto_check")
 
 	m.snap.Store(rt)

@@ -30,6 +30,12 @@ const numericRanges: Record<string, [number, number]> = {
   'quota.warn_pct': [1, 99],
   'quota.check_interval_s': [30, 86400],
   'quota.repeat_interval_h': [0, 720],
+  'probe.interval_s': [60, 86400],
+  'probe.degraded_multiplier': [1, 24],
+  'probe.timeout_s': [1, 300],
+  'probe.max_concurrency': [1, 16],
+  'probe.max_per_cycle': [1, 200],
+  'probe.max_interval_s': [60, 86400],
 }
 
 type Section =
@@ -40,6 +46,7 @@ type Section =
   | 'affinity'
   | 'audio'
   | 'quota'
+  | 'probe'
   | 'notification'
   | 'autostart'
   | 'update'
@@ -53,6 +60,7 @@ const sectionLabels: Record<Section, string> = {
   affinity: '会话亲和',
   audio: '上传限制',
   quota: '配额告警',
+  probe: '探测恢复',
   notification: '通知中心',
   autostart: '开机自启',
   update: '版本更新',
@@ -200,7 +208,7 @@ export default function Settings() {
           }}>
             <div className="eyebrow">配置分组</div>
           </div>
-          {(['breaker', 'retry', 'stream', 'capture', 'affinity', 'audio', 'quota', 'notification', 'autostart', 'update'] as Section[]).map(sec => (
+          {(['breaker', 'retry', 'stream', 'capture', 'affinity', 'audio', 'quota', 'probe', 'notification', 'autostart', 'update'] as Section[]).map(sec => (
             <div
               key={sec}
               onClick={() => setActiveSection(sec)}
@@ -278,7 +286,7 @@ export default function Settings() {
                   <Select mode="tags" placeholder="时长" tokenSeparators={[',']} options={LADDER_PRESETS.map((v) => ({ value: v, label: v }))} />
                 </Form.Item>
                 <Form.Item
-                  label={<span>禁用阈值（连续失败次数）<HelpIcon tip="默认 3：失败1→30s，失败2→1m，失败3→禁用（需手动解禁或改阈值让第3档生效）" /></span>}
+                  label={<span>禁用阈值（连续失败次数）<HelpIcon tip="默认 3：失败1→30s，失败2→1m，失败3→永久禁用。可在「探测恢复」里开启自动探测解禁，否则需要手动解禁" /></span>}
                   name="breaker.disable_threshold"
                 >
                   <InputNumber min={numericRanges['breaker.disable_threshold'][0]} max={numericRanges['breaker.disable_threshold'][1]} style={{ width: '100%' }} />
@@ -415,6 +423,92 @@ export default function Settings() {
                   name="quota.repeat_interval_h"
                 >
                   <InputNumber min={0} max={720} style={{ width: '100%' }} addonAfter="小时" />
+                </Form.Item>
+              </>
+            )}
+
+            {/* 定时探测与自动解禁：默认关闭，探测是真实调用，会产生上游费用 */}
+            {activeSection === 'probe' && (
+              <>
+                <Alert
+                  type="info"
+                  showIcon
+                  style={{ marginBottom: 16 }}
+                  message="自动恢复会向真实上游发请求"
+                  description="探测会消耗少量 token（图片/语音会产生真实费用），只恢复自动禁用的组合；手动禁用、默认的 401/403、以及图片/语音/视频类型不会自动探测。"
+                />
+                <Form.Item
+                  label={<span>启用自动探测解禁<HelpIcon tip="默认关闭。开启后，被自动禁用的「模型 × 密钥」组合会按间隔发起最小真实请求，成功后解除该组合的禁用。手动禁用永远不会被自动恢复" /></span>}
+                  name="probe.recover_enabled"
+                  valuePropName="checked"
+                >
+                  <Switch />
+                </Form.Item>
+                <Form.Item
+                  label={<span>探测范围<HelpIcon tip="「任意被禁组合」会恢复部分失效的密钥（模型仍有其他密钥可用时降低频率）；「仅模型全部被禁」成本最低，但模型恢复后剩余被禁密钥不会再被探测，需要手动清理" /></span>}
+                  name="probe.mode"
+                >
+                  <Select options={[
+                    { value: 'banned_any', label: '任意被禁组合（推荐）' },
+                    { value: 'disabled_only', label: '仅模型全部被禁时' },
+                  ]} />
+                </Form.Item>
+                <Form.Item
+                  label={<span>基础间隔（秒）<HelpIcon tip="模型全部密钥被禁用时的探测间隔，默认 300（5 分钟）。模型仍有可用密钥时按下方倍数降低频率" /></span>}
+                  name="probe.interval_s"
+                >
+                  <InputNumber min={numericRanges['probe.interval_s'][0]} max={numericRanges['probe.interval_s'][1]} style={{ width: '100%' }} addonAfter="秒" />
+                </Form.Item>
+                <Form.Item
+                  label={<span>模型仍可用时的间隔倍数<HelpIcon tip="默认 4：模型还有可用密钥时，被禁组合按 4 倍基础间隔探测（5 分钟 × 4 = 20 分钟）。设为 1 表示不降频" /></span>}
+                  name="probe.degraded_multiplier"
+                >
+                  <InputNumber min={1} max={24} style={{ width: '100%' }} addonAfter="倍" />
+                </Form.Item>
+                <Form.Item
+                  label={<span>单次探测超时（秒）<HelpIcon tip="默认 15 秒，且不会超过提供商自身的超时配置。后台探测用短超时，避免挂起的上游占住探测并发" /></span>}
+                  name="probe.timeout_s"
+                >
+                  <InputNumber min={1} max={300} style={{ width: '100%' }} addonAfter="秒" />
+                </Form.Item>
+                <Form.Item
+                  label={<span>并发上限<HelpIcon tip="同时进行的探测请求数，默认 2。同一模型内部串行，不同模型可并行" /></span>}
+                  name="probe.max_concurrency"
+                >
+                  <InputNumber min={1} max={16} style={{ width: '100%' }} />
+                </Form.Item>
+                <Form.Item
+                  label={<span>单轮最多探测数<HelpIcon tip="默认 20。启动或配置开启后候选可能很多，用这个上限避免一次性打满上游；未探到的候选下一轮继续" /></span>}
+                  name="probe.max_per_cycle"
+                >
+                  <InputNumber min={1} max={200} style={{ width: '100%' }} />
+                </Form.Item>
+                <Form.Item
+                  label={<span>退避上限（秒）<HelpIcon tip="默认 3600（1 小时）。探测连续失败时按基础间隔指数退避，到上限后固定按该间隔重试" /></span>}
+                  name="probe.max_interval_s"
+                >
+                  <InputNumber min={numericRanges['probe.max_interval_s'][0]} max={numericRanges['probe.max_interval_s'][1]} style={{ width: '100%' }} addonAfter="秒" />
+                </Form.Item>
+                <Form.Item
+                  label={<span>允许探测 401/403<HelpIcon tip="默认关闭。认证类错误通常不会自愈，高频探测死 key 还可能触发上游风控；确认是临时鉴权故障或额度恢复后才建议开启" /></span>}
+                  name="probe.recover_auth"
+                  valuePropName="checked"
+                >
+                  <Switch />
+                </Form.Item>
+                <Form.Item
+                  label={<span>参与探测的模型类型<HelpIcon tip="默认只探测 chat / embedding / rerank。图片、语音会产生真实费用，请确认成本后再勾选；视频探测会提交一次真实渲染，固定不参与" /></span>}
+                  name="probe.types"
+                >
+                  <Select mode="multiple" options={[
+                    { value: 'chat', label: 'chat' },
+                    { value: 'embedding', label: 'embedding' },
+                    { value: 'rerank', label: 'rerank' },
+                    { value: 'image', label: 'image（会产生图片费用）' },
+                    { value: 'tts', label: 'tts（会产生语音费用）' },
+                    { value: 'stt', label: 'stt（会产生转写费用）' },
+                    { value: 'video', label: 'video（固定不参与）', disabled: true },
+                  ]} />
                 </Form.Item>
               </>
             )}

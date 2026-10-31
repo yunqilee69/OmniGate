@@ -26,6 +26,7 @@ import (
 	"github.com/cloudomni/omnigate/internal/config"
 	"github.com/cloudomni/omnigate/internal/notify"
 	"github.com/cloudomni/omnigate/internal/proxy"
+	"github.com/cloudomni/omnigate/internal/recovery"
 	"github.com/cloudomni/omnigate/internal/store"
 	"github.com/cloudomni/omnigate/internal/update"
 )
@@ -1027,6 +1028,10 @@ func startCommand() {
 	// 软配额告警扫描 + 站内通知中心：模型健康每 30s 扫一次，配额按 quota.check_interval_s
 	// 到点扫描（配置改动即时生效）；命中时记站内通知，配额类事件再尽力外发到启用渠道。
 	go notify.New(st, rt).Run(ctx)
+
+	// 定时探测被自动禁用的组合，成功则自动解禁。默认关闭（probe.recover_enabled），
+	// 关闭时循环每个 tick 直接返回，不产生任何出站请求。
+	go recovery.New(st, rt).Run(ctx)
 
 	go func() {
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
