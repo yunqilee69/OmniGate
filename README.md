@@ -150,7 +150,7 @@ rm -rf ~/.omnigate        # 数据一并清理(可选)
   └─ ...                         └─ ...
 ```
 
-完整设计见 [`docs/design.md`](./docs/design.md)(实体模型、熔断状态机、重试策略、Schema、里程碑)。
+完整设计见 [`docs/design/`](./docs/design/)(总体架构、实体模型、熔断状态机、重试策略、Schema)。面向使用者的完整文档在 [`docs/`](./docs/)：从 [快速开始](./docs/getting-started/index.md) 开始。
 
 ### 混合协议方案
 
@@ -180,7 +180,7 @@ curl http://localhost:17777/v1/messages \
   -d '{"model": "claude", "messages": [{"role": "user", "content": "Hi"}], "thinking": {"type": "enabled"}}'
 ```
 
-> **协议转换详情**: 完整的字段映射、已知限制和最佳实践见 [`docs/protocol-conversion.md`](./docs/protocol-conversion.md)。
+> **协议转换详情**: 完整的字段映射、已知限制和最佳实践见 [`docs/design/协议转换.md`](./docs/design/协议转换.md)。
 
 ### provider/model 直达
 
@@ -284,13 +284,19 @@ go test ./...
 │   ├── store/                # GORM 模型、迁移
 │   └── webui/                # 内嵌 React 产物(go:embed)
 ├── web/                      # React + Ant Design 源码
-├── docs/
-│   ├── design.md             # 设计文档(实体、熔断、Schema)
-│   ├── protocol-conversion.md # 协议转换字段映射
-│   ├── RELEASE.md            # 发布与分发流程
-│   └── images/               # README 配图
+├── docs/                     # 文档站源（同步到 cludix-doc/docs/projects/omnigate）
+│   ├── index.md              # 项目总览
+│   ├── getting-started/      # 安装、五分钟上手、接入客户端
+│   ├── guide/                # 配置中心、路由、虚拟密钥、调用、门户
+│   ├── operations/           # 部署、数据库、自启、更新、通知、排障
+│   ├── design/               # 架构、数据模型、熔断、协议转换
+│   ├── development/          # 本地开发、测试、发布、调试
+│   ├── reference/            # CLI、环境变量、配置、HTTP API
+│   └── images/
+├── publish/cludix-doc/       # 文档站侧边栏源（CI 一起同步）
+├── scripts/sync-docs.sh      # 本地同步/预览文档站
 ├── .goreleaser.yaml
-└── .github/workflows/        # CI + 发布
+└── .github/workflows/        # CI + 发布 + 文档同步
 ```
 
 ---
@@ -307,7 +313,7 @@ go test ./...
 | **MCP 网关** | ✅ 多后端会话聚合 + 工具注入 | ❌ | ❌ | 实验性 |
 | **密钥门户** | ✅ 虚拟密钥持有者只读自助页 | ❌ | ❌ | ❌ |
 
-`one-api` / `new-api` 仅作**行为参考,零行拷贝**——详见 `docs/design.md` §11 的协议合规说明。
+`one-api` / `new-api` 仅作**行为参考,零行拷贝**——详见 [`docs/design/总体架构.md`](./docs/design/总体架构.md) 的协议合规说明。
 
 ---
 
