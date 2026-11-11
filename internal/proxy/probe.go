@@ -212,10 +212,13 @@ func probeModelKey(m store.Model, provider store.Provider, key store.ApiKey) Pro
 		req = map[string]any{"model": m.Name, "prompt": "ping", "seconds": "4"}
 		endpoint = strings.TrimRight(provider.BaseURL, "/") + "/videos"
 	default:
+		// messages 必须是 []any：适配器统一按 req["messages"].([]any) 取值，
+		// 传 []map[string]any 会断言失败导致消息被静默丢弃（responses 缺 input、
+		// anthropic/gemini 拿到空 messages/contents，上游一律 400）。
 		req = map[string]any{
 			"model":      m.Name,
 			"max_tokens": float64(probeMaxTokens),
-			"messages":   []map[string]any{{"role": "user", "content": "ping"}},
+			"messages":   []any{map[string]any{"role": "user", "content": "ping"}},
 		}
 		endpoint = adapter.endpoint(provider.BaseURL, &m)
 	}
