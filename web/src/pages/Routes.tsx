@@ -3,9 +3,11 @@ import {
   Button, Checkbox, Form, Input, InputNumber, Modal, Popconfirm, Progress, Select, Space, Table, Tag,
   Tabs, Tooltip, Typography, message,
 } from 'antd'
-import { PlusOutlined, DeleteOutlined, CodeOutlined } from '@ant-design/icons'
+import { PlusOutlined, DeleteOutlined, CodeOutlined, ThunderboltOutlined } from '@ant-design/icons'
 import { api } from '../api'
 import StatusTag from '../components/StatusTag'
+import RouteTestModal from '../components/RouteTestModal'
+import { CHAT_TEST_ENDPOINTS } from '../helpers/routeTest'
 import {
   ENDPOINT_META, ENDPOINT_ORDER, FAMILY_KEYS,
   endpointFamily, familyDefaultEndpoint, familyLabel,
@@ -154,6 +156,7 @@ export default function RoutesPage() {
   const [open, setOpen] = useState(false)
   const [editing, setEditing] = useState<Route | null>(null)
   const [exampleRoute, setExampleRoute] = useState<Route | null>(null)
+  const [testRoute, setTestRoute] = useState<Route | null>(null)
   const [tab, setTab] = useState('chat')
   const [form] = Form.useForm()
 
@@ -389,11 +392,16 @@ export default function RoutesPage() {
         )
       }} />
       <Table.Column title="备注" dataIndex="remark" ellipsis />
-      <Table.Column title="操作" width={230} render={(_, r: Route) => (
+      <Table.Column title="操作" width={300} render={(_, r: Route) => (
         <Space>
           <Tooltip title="获取请求命令，改模型名即可直接调用">
             <Button size="small" icon={<CodeOutlined />} onClick={() => setExampleRoute(r)}>请求示例</Button>
           </Tooltip>
+          {CHAT_TEST_ENDPOINTS.has(r.endpoint || 'completions') && (
+            <Tooltip title="从浏览器发送真实请求，验证路由是否返回模型内容">
+              <Button size="small" icon={<ThunderboltOutlined />} onClick={() => setTestRoute(r)}>测试</Button>
+            </Tooltip>
+          )}
           <Button size="small" onClick={() => openForm(r)}>编辑</Button>
           <Popconfirm title="确认删除该路由？" onConfirm={async () => {
             try { await api('DELETE', `/api/routes/${r.id}`); load() } catch (e) { message.error(errorMessage(e)) }
@@ -423,6 +431,7 @@ export default function RoutesPage() {
       />
 
       <RequestExample route={exampleRoute} onClose={() => setExampleRoute(null)} />
+      <RouteTestModal route={testRoute} onClose={() => setTestRoute(null)} />
 
       <Modal title={editing ? '编辑路由' : '新增路由'} open={open} onOk={submit} onCancel={() => setOpen(false)} destroyOnHidden width={720}>
         <Form form={form} layout="vertical">

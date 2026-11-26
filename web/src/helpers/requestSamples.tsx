@@ -29,10 +29,12 @@ export function sampleBody(model: string, endpoint: string, stream = false, maxT
     body.messages = [{ role: 'user', content: '你好' }]
   } else if (endpoint === 'responses') {
     body.input = '你好'
+    if (maxTokens) body.max_output_tokens = maxTokens
   } else if (endpoint === 'gemini') {
     // Gemini 原生 generateContent：流式由路径动作决定，body 不带 stream。
     delete body.stream
     body.contents = [{ role: 'user', parts: [{ text: '你好' }] }]
+    if (maxTokens) body.generationConfig = { maxOutputTokens: maxTokens }
   } else if (endpoint === 'tts') {
     body.input = '你好'
     body.voice = 'alloy'
