@@ -43,12 +43,19 @@ archives:
     # 压缩包名: omnigate-0.1.0-linux-amd64.tar.gz
     name_template: >-
       {{ .ProjectName }}-{{ .Version }}-{{ .Os }}-{{ .Arch }}{{ if .Arm }}v{{ .Arm }}{{ end }}
+    # 文档站重组后 docs/ 没有顶层 design.md / RELEASE.md 了:按目录收 Markdown,
+    # 逐个目录列 glob 而不是写具体文件名,新增文档不需要再改这里(空目录会 glob 失败,故不列 images/)。
     files:
       - LICENSE
       - README.md
-      - docs/design.md
-      - docs/RELEASE.md
       - config.yaml.example
+      - docs/index.md
+      - docs/design/*.md
+      - docs/development/*.md
+      - docs/getting-started/*.md
+      - docs/guide/*.md
+      - docs/operations/*.md
+      - docs/reference/*.md
 
 checksum:
   name_template: '{{ .ProjectName }}_{{ .Version }}_checksums.txt'
