@@ -1,0 +1,92 @@
+name: Sync docs to cludix-doc
+
+# 主仓 docs/ 是文档站 cludix-doc 中 docs/projects/omnigate/ 的唯一来源。
+# 同步内容：
+#   docs/**                                              -> cludix-doc/docs/projects/omnigate/**
+#   publish/cludix-doc/sidebars/projects/omnigate.ts     -> cludix-doc/sidebars/projects/omnigate.ts
+# 推送后由 cludix-doc 自己的 deploy.yml 构建并发布。
+#
+# 前置配置（一次性）：
+#   1. 生成 Fine-grained PAT：仅授权 cludix-doc 仓库，权限 Contents: Read and write
+#   2. 在 OmniGate 仓库 Settings → Secrets and variables → Actions 添加 secret：
+#      CLUDIX_DOCS_TOKEN = <该 PAT>
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'docs/**'
+      - 'publish/cludix-doc/**'
+      - '.github/workflows/sync-docs.yml'
+  workflow_dispatch:
+
+jobs:
+  sync:
+    # 只在主仓运行，防止 fork 仓库误推
+    if: github.repository == 'yunqilee69/OmniGate'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Check CLUDIX_DOCS_TOKEN can write to cludix-doc
+        run: |
+          set -euo pipefail
+          # 与 nebula 的 sync-docs.yml 相同：token 只读或过期时，问题会在最后
+          # git push 才以 403 暴露，届时同步工作已完成，日志只剩一句 denied。
+          # `git push --dry-run` 会真正连到远端并触发 GitHub 的推送权限校验，但不发送更新。
+          # 必须在 /tmp 独立克隆里探测：checkout 动作写入的 extraheader 会盖过 URL 中的 token。
+          DOCS_URL="https://x-access-token:${{ secrets.CLUDIX_DOCS_TOKEN }}@github.com/yunqilee69/cludix-doc.git"
+          rm -rf /tmp/cludix-doc-token-check
+          git clone -q --depth 1 "$DOCS_URL" /tmp/cludix-doc-token-check
+          cd /tmp/cludix-doc-token-check
+          if ! git push --dry-run origin HEAD:refs/heads/docs-token-check; then
+            echo "::error::CLUDIX_DOCS_TOKEN 无 cludix-doc 写权限；请在 GitHub 重建细粒度 PAT：仅授权该仓库、权限 Contents: Read and write，并更新本仓库 secret"
+            exit 1
+          fi
+          echo "已确认 CLUDIX_DOCS_TOKEN 具备 cludix-doc 写权限"
+
+      - name: Sync docs to cludix-doc
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          DOCS_URL="https://x-access-token:${{ secrets.CLUDIX_DOCS_TOKEN }}@github.com/yunqilee69/cludix-doc.git"
+          rm -rf /tmp/cludix-doc
+          git clone "$DOCS_URL" /tmp/cludix-doc
+          cd /tmp/cludix-doc
+
+          # 覆盖式同步：目标目录只应由本仓驱动，保留站点自身的配置与其它项目文档。
+          mkdir -p docs/projects/omnigate
+          rsync -a --delete --exclude='.DS_Store' \
+            "$GITHUB_WORKSPACE/docs/" \
+            docs/projects/omnigate/
+
+          # 侧边栏也以主仓为源，保证新增页面不会在站点导航里缺失。
+          mkdir -p sidebars/projects
+          cp "$GITHUB_WORKSPACE/publish/cludix-doc/sidebars/projects/omnigate.ts" \
+            sidebars/projects/omnigate.ts
+
+          find docs/projects/omnigate -name '.DS_Store' -delete
+
+          if git diff --quiet && git diff --cached --quiet; then
+            echo "文档无变化，跳过推送"
+            exit 0
+          fi
+
+          git add docs/projects/omnigate sidebars/projects/omnigate.ts
+          git commit -m "docs(omnigate): sync from OmniGate@${GITHUB_SHA::8}"
+          # 目标仓可能刚有其它提交：rebase 后重试，避免非快进推送失败。
+          # cludix-doc 的默认分支是 master（不是 main）。
+          for i in 1 2 3; do
+            if git push origin HEAD:master; then
+              echo "已同步到 cludix-doc"
+              exit 0
+            fi
+            echo "推送失败，rebase 后重试（${i}/3）..."
+            git pull --rebase origin master
+          done
+          echo "::error::同步 cludix-doc 失败，请检查网络与 token 权限"
+          exit 1

@@ -168,7 +168,22 @@ func (s *Server) updateKey(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad_request", "no fields to update")
 		return
 	}
-	if err := s.store.DB.Model(&k).Updates(updates).Error; err != nil {
+	// 换密钥值时，旧值触发的自动禁用已经失效；不清掉的话，用户会以为“换了 key 还没好”。
+	// 手动禁用刻意保留，仍由人显式解除。
+	_, keyValueChanged := updates["key_value"]
+	err := s.store.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&k).Updates(updates).Error; err != nil {
+			return err
+		}
+		if keyValueChanged {
+			if err := tx.Where("key_id = ? AND origin = ?", k.ID, store.BanOriginAuto).
+				Delete(&store.ModelKeyBan{}).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "db_error", err.Error())
 		return
 	}

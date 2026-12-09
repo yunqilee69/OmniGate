@@ -82,12 +82,40 @@ web/                   # React 18 + Ant Design 5 + ECharts 前端
   │   ├── components/  # StatusTag、Chart、ModelTestModal、NotifyChannelsPanel、NotificationBell、UpdateChecker
   │   └── utils/       # format.ts（数字、费用、计数）、storage.ts（localStorage 容错封装）
   └── vite.config.ts   # 构建到 internal/webui/dist/，代理 /api、/v1 到 :27777
-docs/
-  ├── design.md        # 实体模型、熔断器 FSM、重试策略、schema DDL
-  ├── protocol-conversion.md  # OpenAI ↔ Anthropic ↔ Responses 字段映射
-  └── RELEASE.md       # goreleaser 工作流、npm 打包策略
+docs/                  # 文档站源（同步到 cludix-doc/docs/projects/omnigate）
+  ├── index.md         # 项目总览
+  ├── getting-started/ # 安装、五分钟上手、接入客户端
+  ├── guide/           # 配置中心、路由、虚拟密钥、调用、门户
+  ├── operations/      # 部署、数据库、自启、更新、通知、排障
+  ├── design/          # 架构、数据模型、熔断、协议转换
+  ├── development/     # 本地开发、测试、发布、调试
+  ├── reference/       # CLI、环境变量、配置、HTTP API、术语
+  └── images/
+publish/cludix-doc/    # 文档站侧边栏源（CI 一起同步）
+scripts/sync-docs.sh   # 本地同步/预览文档站
 npm/                   # npm 封装包，平台专用 postinstall
 ```
+
+---
+
+## 文档站同步
+
+`docs/` 是文档站 cludix-doc 的唯一来源。同步方向是 **OmniGate → cludix-doc**：
+
+```text
+docs/**                                          -> cludix-doc/docs/projects/omnigate/**
+publish/cludix-doc/sidebars/projects/omnigate.ts -> cludix-doc/sidebars/projects/omnigate.ts
+```
+
+- CI：`.github/workflows/sync-docs.yml`，`main` 上 `docs/**` 或 `publish/cludix-doc/**` 变化时触发，用 `CLUDIX_DOCS_TOKEN` 推送到 cludix-doc 的 `master`
+- 本地：`./scripts/sync-docs.sh`；`--dry-run` 预览，`--build` 同步后跑 `check-doc-tags` + `build`
+- 目标目录是覆盖式同步，**不要在 cludix-doc 里直接改 `docs/projects/omnigate/` 或那份侧边栏**
+- 新增、改名、移动、删除文档后，同步修改 `publish/cludix-doc/sidebars/projects/omnigate.ts`
+- 每篇文档必须有 frontmatter（`title`、`date`、`tags`），tag 从 cludix-doc 的 `allowed-tags.json` 白名单里选
+- 内链用相对路径、不带 `.md`；图片用相对路径（例如 `./images/banner.png`）
+- 文档会公开部署：不要写入密钥、内部地址或未定稿的敏感决策
+
+前端导航入口（`docusaurus.config.ts`、`DocsSection`）与 cludix-doc 仓库同属站点侧，文档路径不变时不需要改。
 
 ---
 
@@ -454,6 +482,20 @@ go test -race ./...
 - 401/403 → 立即永久禁用，429 → 短冷却（`retry.cooldown_s`，有 Retry-After 时优先）
 
 手动覆盖：管理 UI "解禁"按钮强制模型/密钥回到活跃状态。
+
+### 定时探测与自动解禁
+
+可选功能（**默认关闭**，`probe.recover_enabled`）：定时用最小真实请求探测被自动禁用的组合，成功则解除该组合的禁用。实现位于 `internal/recovery`，与 `notify.Checker` 并行启动。
+
+几条容易踩的设计约束：
+
+- **只有 `origin='auto'` 允许自动恢复**。手动禁用（模型级/组合级）写 `origin=manual`，探测与 CAS 删除都排除它；旧库在启动时按固定 reason 回填。`RecordModelKeySuccess` 也只清自动行，避免请求在途时把刚下达的手动禁用抹掉。
+- **探测失败绝不能改熔断字段**。只写 `last_probe_*` / `probe_fail_count` / `next_probe_at`；`status`、`banned_until`、`fail_count`、`last_error` 保持真实流量的结论。退避是 `min(interval × 2^failCount, max_interval)`。
+- **解禁是 CAS，不是无条件删除**。`UnbanModelKeyIfAuto` 带 `status='perm_banned' AND origin='auto'`，探测期间管理员改成手动禁用时删除落空、保持现状。
+- **401/403 与昂贵类型默认不探**。认证错误不会自愈，高频 401 可能触发上游风控；`image`/`tts`/`stt` 会产生真实费用，`video` 会真实提交渲染，固定排除。`disabled_only` 模式只探“模型全部组合被禁”，代价是部分禁用组合可能永远卡住（默认 `banned_any` + 降级倍数避免）。
+- **多实例按组合租约去重**。`probe_lease_until` 抢到才探，租约随超时过期；SQLite 单进程下也保留该列。
+- **探测走真实请求且有严格响应校验**。`probeModelKey` 支持 context 与超时覆盖；自动恢复用 `Strict` 要求响应包含协议特征字段（choices/output/content/candidates/usage 等），避免 200 维护页被当成恢复。
+- **换 key 值会清掉该 key 的自动禁用**（手动行保留）。旧值触发的 401/永久禁用已经失效，不清掉会让用户误以为换了 key 没生效。
 
 ### 会话亲和
 

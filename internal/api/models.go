@@ -532,7 +532,7 @@ func (s *Server) disableModel(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "db_error", err.Error())
 		return
 	}
-	if err := breaker.New(s.store).BanAllModelKeys(m.ID, "manually disabled via admin API"); err != nil {
+	if err := breaker.New(s.store).BanAllModelKeys(m.ID, store.ManualBanReason); err != nil {
 		writeErr(w, http.StatusInternalServerError, "db_error", err.Error())
 		return
 	}
@@ -597,13 +597,17 @@ func (s *Server) banModelKey(w http.ResponseWriter, r *http.Request) {
 		ModelID:   m.ID,
 		KeyID:     k.ID,
 		Status:    "perm_banned",
-		BanReason: "manually disabled via admin API",
+		BanReason: store.ManualBanReason,
+		Origin:    store.BanOriginManual,
 	}
 	err := s.store.DB.Clauses(clause.OnConflict{
 		Columns: []clause.Column{{Name: "model_id"}, {Name: "key_id"}},
 		DoUpdates: clause.Assignments(map[string]any{
 			"status": "perm_banned", "banned_until": 0,
-			"ban_reason": "manually disabled via admin API", "last_error": "",
+			"ban_reason": store.ManualBanReason, "last_error": "",
+			"origin": store.BanOriginManual, "probe_lease_until": 0,
+			"last_probe_at": 0, "last_probe_ok": false, "last_probe_error": "",
+			"probe_fail_count": 0, "next_probe_at": 0,
 		}),
 	}).Create(&ban).Error
 	if err != nil {
@@ -623,6 +627,16 @@ type modelKeyBanItem struct {
 	FailCount   int    `json:"fail_count"`
 	BanReason   string `json:"ban_reason,omitempty"`
 	LastError   string `json:"last_error,omitempty"`
+
+	// 自动恢复相关（active 行这些字段为零值）。
+	Origin          string `json:"origin,omitempty"` // auto | manual
+	LastProbeAt     int64  `json:"last_probe_at"`
+	LastProbeOK     bool   `json:"last_probe_ok"`
+	LastProbeError  string `json:"last_probe_error,omitempty"`
+	ProbeFailCount  int    `json:"probe_fail_count"`
+	NextProbeAt     int64  `json:"next_probe_at"`
+	ProbeEligible   bool   `json:"probe_eligible"`
+	ProbeSkipReason string `json:"probe_skip_reason,omitempty"` // manual | auth | type | mode | temp | disabled
 }
 
 // getModelKeyBans 返回模型下全部绑定密钥的组合禁用明细。
@@ -671,6 +685,44 @@ func (s *Server) getModelKeyBans(w http.ResponseWriter, r *http.Request) {
 		banByKey[b.KeyID] = b
 	}
 	now := time.Now().Unix()
+	cfg := s.rt.Snapshot()
+	// 与路由选择同口径：跨提供商的密钥绑定不参与模型健康判定。
+	boundKeys := make([]store.ApiKey, 0, len(mks))
+	for _, mk := range mks {
+		if k, ok := keyByID[mk.KeyID]; ok && k.ProviderID == m.ProviderID {
+			boundKeys = append(boundKeys, k)
+		}
+	}
+	modelStatus, _, _, _, _, _ := store.ModelHealth(now, boundKeys, banByKey)
+
+	probeTypeAllowed := func(t string) bool {
+		if t == "" {
+			t = "chat"
+		}
+		for _, allowed := range cfg.ProbeTypes {
+			if allowed == t {
+				return true
+			}
+		}
+		return false
+	}
+	// probeSkipReason 解释“为什么这条禁用不会自动恢复”，供管理台直接展示。
+	probeSkipReason := func(b store.ModelKeyBan) string {
+		switch {
+		case b.Origin == store.BanOriginManual || b.BanReason == store.ManualBanReason:
+			return "manual"
+		case !cfg.ProbeRecoverEnabled:
+			return "disabled"
+		case !probeTypeAllowed(m.Type):
+			return "type"
+		case !cfg.ProbeRecoverAuth && (b.LastError == "401" || b.LastError == "403"):
+			return "auth"
+		case cfg.ProbeMode == store.ProbeModeDisabledOnly && modelStatus != "disabled":
+			return "mode"
+		}
+		return ""
+	}
+
 	items := make([]modelKeyBanItem, 0, len(mks))
 	for _, mk := range mks {
 		item := modelKeyBanItem{KeyID: mk.KeyID}
@@ -685,10 +737,25 @@ func (s *Server) getModelKeyBans(w http.ResponseWriter, r *http.Request) {
 			case b.Status == "perm_banned":
 				item.Status = "perm_banned"
 				item.BanReason = b.BanReason
+				item.Origin = b.Origin
+				if item.Origin == "" {
+					item.Origin = store.BanOriginAuto
+				}
+				item.LastProbeAt = b.LastProbeAt
+				item.LastProbeOK = b.LastProbeOK
+				item.LastProbeError = b.LastProbeError
+				item.ProbeFailCount = b.ProbeFailCount
+				item.NextProbeAt = b.NextProbeAt
+				if reason := probeSkipReason(b); reason != "" {
+					item.ProbeSkipReason = reason
+				} else {
+					item.ProbeEligible = true
+				}
 			case b.Status == "temp_banned" && b.BannedUntil > now:
 				item.Status = "temp_banned"
 				item.BannedUntil = b.BannedUntil
 				item.BanReason = b.BanReason
+				item.ProbeSkipReason = "temp"
 			default:
 				item.Status = "active" // 过期 temp_banned 半开可用
 			}

@@ -26,7 +26,7 @@ OmniGate 把多个模型提供方聚合成一个 OpenAI 兼容端点,提供加�
 | **通知中心** | 顶栏铃铛 + 未读角标:模型全部密钥被禁用/恢复、配额预警/超限、告警外发失败各记一条站内通知,支持已读/未读/删除;告警去重状态存在被监控实体上,删掉通知不会复活 |
 | **两级路由** | 逻辑模型 → 加权选模型 → 模型内密钥按权重分配（等权轮询）。请求 `glm`,落地到背后任意真实模型;也可直接用 `provider/model` 锁定某个物理模型 |
 | **路由兜底** | 每条路由可配兜底模型:目标模型全部不可用时单次尝试兜底,命中统计记 `is_fallback` |
-| **组合熔断** | 禁用粒度精确到 模型×key 组合:可重试失败走 30s → 1m → 3m 阶梯冷却,连续 3 次永久禁用;401/403 立即禁用,429 短冷却 |
+| **组合熔断** | 禁用粒度精确到 模型×key 组合:可重试失败走 30s → 1m → 3m 阶梯冷却,连续 3 次永久禁用;401/403 立即禁用,429 短冷却;可开启定时探测,自动恢复被自动禁用的组合 |
 | **多维统计** | 次数 / token / 首字延迟 / 总耗时 / 费用,按 路由·模型·提供方·key·虚拟密钥·状态·时间 聚合;含逐次尝试明细(request_attempt) |
 | **对话测试页** | 管理台内置 Playground:对话(流式 Markdown 渲染、思考过程折叠面板)、Embedding、Rerank、生图 四面板,挂载 MCP 路由即自动工具调用 |
 | **隐私默认** | 元数据始终记录。成功请求内容捕获默认关闭；关闭时仍记转发失败（全部实例无效除外） |
@@ -150,7 +150,7 @@ rm -rf ~/.omnigate        # 数据一并清理(可选)
   └─ ...                         └─ ...
 ```
 
-完整设计见 [`docs/design.md`](./docs/design.md)(实体模型、熔断状态机、重试策略、Schema、里程碑)。
+完整设计见 [`docs/design/`](./docs/design/)(总体架构、实体模型、熔断状态机、重试策略、Schema)。面向使用者的完整文档在 [`docs/`](./docs/)：从 [快速开始](./docs/getting-started/index.md) 开始。
 
 ### 混合协议方案
 
@@ -180,7 +180,7 @@ curl http://localhost:17777/v1/messages \
   -d '{"model": "claude", "messages": [{"role": "user", "content": "Hi"}], "thinking": {"type": "enabled"}}'
 ```
 
-> **协议转换详情**: 完整的字段映射、已知限制和最佳实践见 [`docs/protocol-conversion.md`](./docs/protocol-conversion.md)。
+> **协议转换详情**: 完整的字段映射、已知限制和最佳实践见 [`docs/design/协议转换.md`](./docs/design/协议转换.md)。
 
 ### provider/model 直达
 
@@ -284,13 +284,19 @@ go test ./...
 │   ├── store/                # GORM 模型、迁移
 │   └── webui/                # 内嵌 React 产物(go:embed)
 ├── web/                      # React + Ant Design 源码
-├── docs/
-│   ├── design.md             # 设计文档(实体、熔断、Schema)
-│   ├── protocol-conversion.md # 协议转换字段映射
-│   ├── RELEASE.md            # 发布与分发流程
-│   └── images/               # README 配图
+├── docs/                     # 文档站源（同步到 cludix-doc/docs/projects/omnigate）
+│   ├── index.md              # 项目总览
+│   ├── getting-started/      # 安装、五分钟上手、接入客户端
+│   ├── guide/                # 配置中心、路由、虚拟密钥、调用、门户
+│   ├── operations/           # 部署、数据库、自启、更新、通知、排障
+│   ├── design/               # 架构、数据模型、熔断、协议转换
+│   ├── development/          # 本地开发、测试、发布、调试
+│   ├── reference/            # CLI、环境变量、配置、HTTP API
+│   └── images/
+├── publish/cludix-doc/       # 文档站侧边栏源（CI 一起同步）
+├── scripts/sync-docs.sh      # 本地同步/预览文档站
 ├── .goreleaser.yaml
-└── .github/workflows/        # CI + 发布
+└── .github/workflows/        # CI + 发布 + 文档同步
 ```
 
 ---
@@ -307,7 +313,7 @@ go test ./...
 | **MCP 网关** | ✅ 多后端会话聚合 + 工具注入 | ❌ | ❌ | 实验性 |
 | **密钥门户** | ✅ 虚拟密钥持有者只读自助页 | ❌ | ❌ | ❌ |
 
-`one-api` / `new-api` 仅作**行为参考,零行拷贝**——详见 `docs/design.md` §11 的协议合规说明。
+`one-api` / `new-api` 仅作**行为参考,零行拷贝**——详见 [`docs/design/总体架构.md`](./docs/design/总体架构.md) 的协议合规说明。
 
 ---
 

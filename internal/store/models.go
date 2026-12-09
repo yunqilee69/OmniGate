@@ -131,6 +131,15 @@ type ModelKey struct {
 	Weight  int   `json:"weight" gorm:"not null;default:1"`
 }
 
+// 禁用来源。只有 auto 允许被定时探测自动解禁；manual 必须由人显式解除。
+const (
+	BanOriginAuto   = "auto"
+	BanOriginManual = "manual"
+	// ManualBanReason 是管理台手动禁用写入的原因文案。迁移回填与运行时判断共用同一常量，
+	// 避免靠字符串字面量在两处漂移。
+	ManualBanReason = "manually disabled via admin API"
+)
+
 // ModelKeyBan 模型-密钥组合禁用记录（细粒度熔断）。
 // 当某个模型+密钥组合出现错误时，短暂或永久禁用该组合，而不影响其他组合。
 type ModelKeyBan struct {
@@ -142,8 +151,19 @@ type ModelKeyBan struct {
 	BanReason   string `json:"ban_reason" gorm:"size:512;not null;default:''"`
 	LastError   string `json:"last_error" gorm:"size:512;not null;default:''"`
 	FailCount   int    `json:"fail_count" gorm:"not null;default:0"` // 连续失败次数
-	CreatedAt   int64  `json:"created_at" gorm:"autoCreateTime"`
-	UpdatedAt   int64  `json:"updated_at" gorm:"autoUpdateTime"`
+
+	// Origin 区分自动归因与管理员手动禁用，决定能否被定时探测自动解禁。
+	Origin string `json:"origin" gorm:"size:16;not null;default:'auto'"`
+	// 自动恢复的探测状态。ProbeFailCount 与 FailCount 分开：探测失败不推进真实熔断计数。
+	LastProbeAt     int64  `json:"last_probe_at" gorm:"not null;default:0"`
+	LastProbeOK     bool   `json:"last_probe_ok" gorm:"not null;default:false"`
+	LastProbeError  string `json:"last_probe_error" gorm:"size:512;not null;default:''"`
+	ProbeFailCount  int    `json:"probe_fail_count" gorm:"not null;default:0"`
+	NextProbeAt     int64  `json:"next_probe_at" gorm:"not null;default:0"`
+	ProbeLeaseUntil int64  `json:"-" gorm:"not null;default:0"`
+
+	CreatedAt int64 `json:"created_at" gorm:"autoCreateTime"`
+	UpdatedAt int64 `json:"updated_at" gorm:"autoUpdateTime"`
 }
 
 // Route 逻辑路由（客户端请求的 modelId）。

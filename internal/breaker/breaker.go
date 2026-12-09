@@ -46,6 +46,7 @@ func (rec *Recorder) RecordModelKeyFailure(modelID, keyID int64, errCode string,
 			Status:    "temp_banned",
 			LastError: clamp(errCode),
 			FailCount: 1,
+			Origin:    store.BanOriginAuto,
 		}
 		if retryable {
 			if ban.FailCount >= rt.BreakerDisableThreshold {
@@ -109,6 +110,7 @@ func (rec *Recorder) RecordModelKeyRateLimited(modelID, keyID int64, retryAfterS
 		BannedUntil: bannedUntil,
 		BanReason:   "上游限流 429",
 		LastError:   "429",
+		Origin:      store.BanOriginAuto,
 	}
 	// 已有记录时仅刷新冷却窗口，不推进 fail_count（限流不是故障）。
 	rec.db.DB.Clauses(clause.OnConflict{
@@ -120,14 +122,27 @@ func (rec *Recorder) RecordModelKeyRateLimited(modelID, keyID int64, retryAfterS
 	}).Create(&ban)
 }
 
-// RecordModelKeySuccess 记录模型-密钥组合成功，清除禁用状态。
+// RecordModelKeySuccess 记录模型-密钥组合成功，清除自动禁用状态。
+// 手动禁用刻意保留：请求在途时管理员可能刚下达手动禁用，一次成功不该把它抹掉。
 func (rec *Recorder) RecordModelKeySuccess(modelID, keyID int64) {
-	rec.db.DB.Where("model_id = ? AND key_id = ?", modelID, keyID).Delete(&store.ModelKeyBan{})
+	rec.db.DB.Where("model_id = ? AND key_id = ? AND origin = ?", modelID, keyID, store.BanOriginAuto).
+		Delete(&store.ModelKeyBan{})
 }
 
-// UnbanModelKey 手动解禁模型-密钥组合。
+// UnbanModelKey 手动解禁模型-密钥组合（含手动禁用行）。
 func (rec *Recorder) UnbanModelKey(modelID, keyID int64) error {
 	return rec.db.DB.Where("model_id = ? AND key_id = ?", modelID, keyID).Delete(&store.ModelKeyBan{}).Error
+}
+
+// UnbanModelKeyIfAuto 探测成功后的自动解禁。
+// 条件里的 origin=auto 是关键：探测期间管理员可能刚把该组合改成手动禁用，
+// 无条件删除会抹掉这次人工操作。返回 false 表示期间行已被删除或改成手动。
+func (rec *Recorder) UnbanModelKeyIfAuto(modelID, keyID int64) (bool, error) {
+	res := rec.db.DB.
+		Where("model_id = ? AND key_id = ? AND status = ? AND origin = ?",
+			modelID, keyID, "perm_banned", store.BanOriginAuto).
+		Delete(&store.ModelKeyBan{})
+	return res.RowsAffected > 0, res.Error
 }
 
 // BanAllModelKeys 手动禁用模型的所有组合（perm_banned，永不过期）。
@@ -144,12 +159,16 @@ func (rec *Recorder) BanAllModelKeys(modelID int64, reason string) error {
 			ban := store.ModelKeyBan{
 				ModelID: mk.ModelID, KeyID: mk.KeyID,
 				Status: "perm_banned", BanReason: reason,
+				Origin: store.BanOriginManual,
 			}
 			if err := tx.Clauses(clause.OnConflict{
 				Columns: []clause.Column{{Name: "model_id"}, {Name: "key_id"}},
 				DoUpdates: clause.Assignments(map[string]any{
 					"status": "perm_banned", "banned_until": 0,
 					"ban_reason": reason, "last_error": "",
+					"origin": store.BanOriginManual, "probe_lease_until": 0,
+					"last_probe_at": 0, "last_probe_ok": false, "last_probe_error": "",
+					"probe_fail_count": 0, "next_probe_at": 0,
 				}),
 			}).Create(&ban).Error; err != nil {
 				return err

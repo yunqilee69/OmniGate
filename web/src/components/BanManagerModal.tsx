@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Button, Modal, Space, Table, Tooltip, message } from 'antd'
+import { Alert, Button, Modal, Space, Table, Tag, Tooltip, message } from 'antd'
 import { api } from '../api'
 import StatusTag from './StatusTag'
 
@@ -12,7 +12,30 @@ interface ComboBanItem {
   fail_count: number
   ban_reason?: string
   last_error?: string
+  origin?: 'auto' | 'manual'
+  last_probe_at?: number
+  last_probe_ok?: boolean
+  last_probe_error?: string
+  probe_fail_count?: number
+  next_probe_at?: number
+  probe_eligible?: boolean
+  probe_skip_reason?: string
 }
+
+const probeSkipText: Record<string, string> = {
+  manual: '手动禁用，不自动恢复',
+  auth: '认证错误，不自动探测',
+  type: '该类型不参与自动探测',
+  mode: '当前探测范围下不探测',
+  temp: '临时冷却，到期自愈',
+  disabled: '自动探测未开启',
+}
+
+function formatUnix(ts?: number) {
+  if (!ts) return '-'
+  return new Date(ts * 1000).toLocaleString()
+}
+
 
 interface ModelRef {
   id: number
@@ -100,8 +123,16 @@ export default function BanManagerModal({ open, model, onClose, onChanged }: {
       open={open}
       onCancel={onClose}
       footer={null}
-      width={760}
+      width={1080}
     >
+      {rows.some((r) => r.probe_eligible) && (
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message="自动探测会向真实上游发起最小请求并产生少量费用；手动禁用不会被自动恢复。"
+        />
+      )}
       <Space style={{ marginBottom: 12 }}>
         <Button danger disabled={selectedBanned.length === 0} loading={submitting} onClick={unbanSelected}>
           解禁选中（{selectedBanned.length}）
@@ -126,6 +157,33 @@ export default function BanManagerModal({ open, model, onClose, onChanged }: {
           </Space>
         )} />
         <Table.Column title="状态" width={100} render={(_, r: ComboBanItem) => statusTag(r.status, r)} />
+        <Table.Column title="来源" width={80} render={(_, r: ComboBanItem) => (
+          r.status === 'active'
+            ? <span style={{ color: '#8f8f8f' }}>-</span>
+            : r.origin === 'manual'
+              ? <Tag>手动</Tag>
+              : <Tag color="blue">自动</Tag>
+        )} />
+        <Table.Column title="最近探测" width={190} render={(_, r: ComboBanItem) => {
+          if (!r.last_probe_at) return <span style={{ color: '#8f8f8f' }}>-</span>
+          return (
+            <Space size={4}>
+              {r.last_probe_ok ? <Tag color="success">成功</Tag> : <Tag color="error">失败</Tag>}
+              <span style={{ fontSize: 12, color: '#8f8f8f' }}>{formatUnix(r.last_probe_at)}</span>
+              {!r.last_probe_ok && r.last_probe_error && (
+                <Tooltip title={r.last_probe_error}><span style={{ color: '#cf1322', cursor: 'help' }}>详情</span></Tooltip>
+              )}
+            </Space>
+          )
+        }} />
+        <Table.Column title="下次探测" width={220} render={(_, r: ComboBanItem) => {
+          if (r.status === 'active') return <span style={{ color: '#8f8f8f' }}>-</span>
+          if (r.status === 'temp_banned' || !r.probe_eligible) {
+            return <span style={{ color: '#8f8f8f' }}>{probeSkipText[r.probe_skip_reason || ''] || '不参与自动探测'}</span>
+          }
+          if (!r.next_probe_at) return <Tag color="processing">即将探测</Tag>
+          return <span>{formatUnix(r.next_probe_at)}</span>
+        }} />
         <Table.Column title="原因 / 到期" ellipsis render={(_, r: ComboBanItem) => {
           if (r.status === 'active') return <span style={{ color: '#8f8f8f' }}>-</span>
           if (r.status === 'temp_banned') {

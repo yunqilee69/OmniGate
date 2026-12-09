@@ -134,6 +134,14 @@ func OpenWith(cfg Config) (*Store, error) {
 		}
 		return nil, fmt.Errorf("migrate notification reads: %w", err)
 	}
+	// 禁用行在加入 origin 列之前就存在。旧版手动禁用的 reason 是固定文案，据此回填，
+	// 否则升级后这些行会被当成 auto，定时探测可能把管理员的手动禁用解掉。
+	if err := st.migrateBanOrigin(); err != nil {
+		if sqlDB, cerr := db.DB(); cerr == nil {
+			sqlDB.Close()
+		}
+		return nil, fmt.Errorf("migrate ban origin: %w", err)
+	}
 	st.reclaimPending()
 	return st, nil
 }
