@@ -55,6 +55,46 @@ func TestProbeModelOK(t *testing.T) {
 	}
 }
 
+// TestProbeModelBuildsBodyPerProtocol 回归：探测载荷必须真的被协议适配器收下。
+// 三类非直通协议都要在上游看到 ping 内容——昔日 messages 用 []map[string]any 构造，
+// 适配器的 req["messages"].([]any) 断言失败后静默丢空（responses 缺 input、anthropic 空 messages）。
+func TestProbeModelBuildsBodyPerProtocol(t *testing.T) {
+	cases := []struct {
+		proto    string
+		upstream string
+		want     string
+	}{
+		{"completions", `{"choices":[{"message":{"content":"pong"}}],"usage":{"prompt_tokens":3,"completion_tokens":2}}`, `"messages":[{"content":"ping","role":"user"}]`},
+		{"responses", `{"id":"r1","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"pong"}]}],"usage":{"input_tokens":3,"output_tokens":2}}`, `"input":[{"content":"ping","role":"user"}]`},
+		{"messages", `{"id":"m1","content":[{"type":"text","text":"pong"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2}}`, `"messages":[{"content":"ping","role":"user"}]`},
+		{"gemini", `{"candidates":[{"content":{"parts":[{"text":"pong"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":2}}`, `"contents":[{"parts":[{"text":"ping"}],"role":"user"}]`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.proto, func(t *testing.T) {
+			st, _ := newProbeStack(t)
+			var got []byte
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				got, _ = io.ReadAll(r.Body)
+				fmt.Fprint(w, tc.upstream)
+			}))
+			defer up.Close()
+
+			id := seedProbeTarget(t, st, up.URL, tc.proto)
+			rtm, _ := config.NewRuntimeManager(st)
+			res := proxy.ProbeModel(st, rtm, id)
+			if !res.Ok {
+				t.Fatalf("%s probe failed: %+v", tc.proto, res)
+			}
+			if !strings.Contains(string(got), tc.want) {
+				t.Fatalf("%s upstream body lost probe message:\ngot  %s\nwant %s", tc.proto, got, tc.want)
+			}
+			if strings.Contains(string(got), `"messages":[]`) || strings.Contains(string(got), `"contents":[]`) {
+				t.Fatalf("%s upstream body has empty conversation: %s", tc.proto, got)
+			}
+		})
+	}
+}
+
 func TestProbeModelUpstreamError(t *testing.T) {
 	st, _ := newProbeStack(t)
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

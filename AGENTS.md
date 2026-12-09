@@ -467,6 +467,8 @@ go test -race ./...
 
 详见 `docs/protocol-conversion.md` 获取字段映射细节和已知限制。
 
+**适配器入参的类型契约**：`ProtocolAdapter.buildBody` 收的 `map[string]any` 只认 JSON 反序列化出来的形状——`messages`/`tools`/`tool_calls` 一律按 `[]any` 断言，元素再断言 `map[string]any`。自己构造请求体的地方（`probe.go` 的探测载荷、未来的批量/预检逻辑）必须写成 `[]any{map[string]any{...}}`；写成 `[]map[string]any` 时 `req["messages"].([]any)` 断言失败，消息被静默丢弃，上游只会看到空 `messages`/缺 `input`（responses 报 `Missing required parameter: 'input'`，anthropic 报 messages 不能为空）。`TestProbeModelBuildsBodyPerProtocol` 锁定四种协议的上游请求体。
+
 ### 隐私默认
 
 - **请求元数据始终记录**：路由、模型、token、延迟、错误码
