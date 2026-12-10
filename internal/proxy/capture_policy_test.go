@@ -20,6 +20,8 @@ func TestShouldWriteCapture(t *testing.T) {
 		{"off success", off, "success", "", true, false},
 		{"off forwarded error", off, "error", "500", true, true},
 		{"off client_error", off, "client_error", "400", true, true},
+		{"off canceled", off, "canceled", errClientDisconnected, true, false},
+		{"on canceled", on, "canceled", errClientDisconnected, true, true},
 		{"off all backends", off, "error", errAllBackendsUnavailable, false, false},
 		{"on success", on, "success", "", true, true},
 		{"on forwarded error", on, "error", "500", true, true},

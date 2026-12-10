@@ -48,6 +48,11 @@ const (
 	errAudioTooLarge          = "audio_too_large"
 )
 
+// statusCanceled 是「客户端主动断开」（用户手动终止模型调用）的终态。
+// 它既不是成功也不是上游故障：计入 total 但不计 errors、不计熔断、不计费；
+// error_code 仍记 client_disconnected，便于日志里看清结束原因。
+const statusCanceled = store.RequestStatusCanceled
+
 type Handler struct {
 	db          *store.Store
 	rt          *config.RuntimeManager
@@ -168,6 +173,20 @@ type attemptResult struct {
 	reqBody     []byte      // 出站请求体（协议转换/model 替换后实际发送的字节）；范围内请求随 content_log 落库
 }
 
+// clientGoneCtx 报告入站请求是否已因客户端断开而取消。
+// 只看客户端上下文：attempt 自己派生的 ctx 还会被 provider 超时 / 流空闲超时取消，
+// 那些是网关侧判定，必须用 timedOut 单独区分，不能当成客户端取消。
+func clientGoneCtx(ctx context.Context) bool {
+	return ctx != nil && ctx.Err() != nil
+}
+
+// markClientGone 把尝试结果标记为客户端主动取消：不重试、不计熔断、不计费。
+// 典型场景是用户在客户端点了「停止」，模型与密钥都没有问题。
+func markClientGone(res *attemptResult) {
+	res.status, res.errCode = statusCanceled, errClientDisconnected
+	res.retryable, res.streamBroke = false, false
+}
+
 func openAIError(w http.ResponseWriter, status int, code, msg string, detail any) {
 	errObj := map[string]any{
 		"message": msg,
@@ -248,6 +267,7 @@ func captureInScope(rt *config.Runtime, routeName string, snap *router.Snapshot)
 
 // shouldWriteCapture 是否把本次缓冲写入 content_log。
 // CaptureEnabled 只控制成功请求；关闭时默认记录真正转发失败。
+// 客户端主动取消既不算成功也不算失败：按成功请求的口径处理（仅显式开启捕获时记录）。
 // all_backends_unavailable 从未出站，无论开关都不记。
 func shouldWriteCapture(rt *config.Runtime, status, errCode string, forwarded bool) bool {
 	if errCode == errAllBackendsUnavailable {
@@ -256,7 +276,7 @@ func shouldWriteCapture(rt *config.Runtime, status, errCode string, forwarded bo
 	if rt != nil && rt.CaptureEnabled {
 		return true
 	}
-	return status != "success" && forwarded
+	return status != "success" && status != statusCanceled && forwarded
 }
 
 // emptyAttemptFor 在没有实际转发时构造 Attempt：直达路径填快照里的物理提供商/模型，便于 all_backends 日志可筛。
@@ -680,10 +700,15 @@ func (h *Handler) attempt(w http.ResponseWriter, r *http.Request, req map[string
 				"timed_out", timedOut.Load(),
 				"model", att.Model.Name)
 		}
-		res.retryable, res.status = true, "error"
 		if timedOut.Load() || errors.Is(err, context.DeadlineExceeded) || ctx.Err() == context.DeadlineExceeded {
+			res.retryable, res.status = true, "error"
 			res.errCode = errTimeout
+		} else if clientGoneCtx(r.Context()) {
+			// 客户端断开导致上游请求被撤销：模型没有问题，不能归因成 connection_failed
+			// 去换密钥重试，更不能记熔断。
+			markClientGone(&res)
 		} else {
+			res.retryable, res.status = true, "error"
 			res.errCode = errConnectionFailed
 		}
 		return res
@@ -713,7 +738,7 @@ func (h *Handler) attempt(w http.ResponseWriter, r *http.Request, req map[string
 		if isStream {
 			return h.streamResponse(w, resp, att, attemptStart, cancel, rt, adapter, res, stopDeadline, &timedOut, r.Context())
 		}
-		return h.bufferedResponse(w, resp, attemptStart, adapter, res, &timedOut)
+		return h.bufferedResponse(w, resp, attemptStart, adapter, res, &timedOut, r.Context())
 	}
 
 	res.httpStatus = resp.StatusCode
@@ -760,13 +785,17 @@ func (h *Handler) attempt(w http.ResponseWriter, r *http.Request, req map[string
 }
 
 func (h *Handler) bufferedResponse(w http.ResponseWriter, resp *http.Response,
-	attemptStart time.Time, adapter ProtocolAdapter, res attemptResult, timedOut *atomic.Bool) attemptResult {
+	attemptStart time.Time, adapter ProtocolAdapter, res attemptResult, timedOut *atomic.Bool, clientCtx context.Context) attemptResult {
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
 	if err != nil {
-		if timedOut.Load() {
+		switch {
+		case timedOut.Load():
 			res.errCode, res.status, res.retryable = errTimeout, "error", true
-		} else {
+		case clientGoneCtx(clientCtx):
+			// 读响应体途中客户端断开（上游请求随之被撤销），不是上游读失败。
+			markClientGone(&res)
+		default:
 			res.errCode, res.status, res.retryable = errReadFailed, "error", true
 		}
 		return res
@@ -847,7 +876,7 @@ func (h *Handler) streamResponse(w http.ResponseWriter, resp *http.Response, att
 	writeToClient := func(lines []string) bool {
 		for _, ln := range lines {
 			if _, wErr := w.Write([]byte(ln + "\n\n")); wErr != nil {
-				res.status, res.errCode = "error", errClientDisconnected
+				markClientGone(&res)
 				return false
 			}
 		}
@@ -885,7 +914,7 @@ func (h *Handler) streamResponse(w http.ResponseWriter, resp *http.Response, att
 			if passthrough {
 				scan.Write(buf[:n])
 				if _, wErr := w.Write(buf[:n]); wErr != nil {
-					res.status, res.errCode = "error", errClientDisconnected
+					markClientGone(&res)
 					return res
 				}
 				if flusher != nil {
@@ -910,11 +939,15 @@ func (h *Handler) streamResponse(w http.ResponseWriter, resp *http.Response, att
 				scan.Finish()
 			}
 			if !committed {
-				if errors.Is(readErr, io.EOF) {
-					res.status, res.errCode, res.retryable = "error", errEmptyStream, true
-				} else if timedOut.Load() {
+				switch {
+				case timedOut.Load():
 					res.status, res.errCode, res.retryable = "error", errTimeout, true
-				} else {
+				case clientGoneCtx(clientCtx):
+					// 首字节之前客户端就断开了：不是上游建流失败，也不该换密钥重试。
+					markClientGone(&res)
+				case errors.Is(readErr, io.EOF):
+					res.status, res.errCode, res.retryable = "error", errEmptyStream, true
+				default:
 					res.status, res.errCode, res.retryable = "error", errStreamSetupFailed, true
 				}
 				return res
@@ -938,6 +971,12 @@ func (h *Handler) streamResponse(w http.ResponseWriter, resp *http.Response, att
 			// 流完整信号：协议结束事件，或 OpenAI 直通的 [DONE]/最终 usage。
 			// 仅有 token 不够——Anthropic message_start 首包就带 input_tokens。
 			complete := adapter.streamComplete() || (passthrough && (scan.Done() || scan.Usage() != nil))
+			// 客户端断开且流没走完：用户终止，不是上游断流。放在 EOF 判定之前，
+			// 因为取消上游连接后读到的也可能是一个干净的 EOF。
+			if clientGoneCtx(clientCtx) && !complete {
+				markClientGone(&res)
+				return res
+			}
 			if errors.Is(readErr, io.EOF) {
 				if !passthrough && complete {
 					if !writeToClient(adapter.streamFinal()) {
@@ -951,12 +990,8 @@ func (h *Handler) streamResponse(w http.ResponseWriter, resp *http.Response, att
 				}
 				return res
 			}
-			if clientCtx != nil && clientCtx.Err() != nil {
-				if complete {
-					res.status = "success"
-				} else {
-					res.status, res.errCode = "error", errClientDisconnected
-				}
+			if clientGoneCtx(clientCtx) {
+				res.status = "success"
 				return res
 			}
 			if complete {
@@ -1109,9 +1144,13 @@ func captureErrBody(b []byte) string {
 // 成功→清零组合禁用；401/403→永久禁用该组合（不影响其他模型/密钥）；
 // 429→组合级短冷却（Retry-After 优先，不计入熔断）；
 // 超时/5xx/连接/断流→组合级阶梯熔断，连续失败达阈值永久禁用；
-// 客户端错误（400 等）与 client_disconnected 不属于上游故障，不记录。
+// 客户端错误（400 等）与客户端主动取消（用户终止，status=canceled）不属于上游故障，不记录。
 func (h *Handler) record(res attemptResult, rt *config.Runtime) {
 	if res.att.Model.ID == 0 || res.att.Key.ID == 0 {
+		return
+	}
+	if res.status == statusCanceled {
+		// 用户手动终止模型调用：模型与密钥都没问题，不能计入熔断。
 		return
 	}
 	switch {
@@ -1514,7 +1553,8 @@ func (h *Handler) nativeEndpoint(w http.ResponseWriter, r *http.Request, endpoin
 		}
 	}
 
-	if !last.committed {
+	// 客户端已断开时不必再回 502（回写本身也会失败），日志已按 canceled 落库。
+	if !last.committed && last.status != statusCanceled {
 		openAIError(w, http.StatusBadGateway, errAllRetriesFailed,
 			fmt.Sprintf("all attempts failed after %d retries (error sequence: %s)", priorFails, strings.Join(errCodes, " → ")), nil)
 		h.maybeCapture(requestID, routeName, cw, rt, last.status, last.errCode)
@@ -1567,10 +1607,13 @@ func (h *Handler) nativeAttempt(w http.ResponseWriter, r *http.Request, reqBody 
 
 	resp, err := h.clientForProvider(att.Provider.ID).Do(upReq)
 	if err != nil {
-		res.retryable, res.status = true, "error"
 		if timedOut.Load() || errors.Is(err, context.DeadlineExceeded) || ctx.Err() == context.DeadlineExceeded {
+			res.retryable, res.status = true, "error"
 			res.errCode = errTimeout
+		} else if clientGoneCtx(r.Context()) {
+			markClientGone(&res)
 		} else {
+			res.retryable, res.status = true, "error"
 			res.errCode = errConnectionFailed
 		}
 		return res
@@ -1586,7 +1629,7 @@ func (h *Handler) nativeAttempt(w http.ResponseWriter, r *http.Request, reqBody 
 		if isStream {
 			return h.nativeStreamResponse(w, resp, att, attemptStart, cancel, rt, adapter, res, stopDeadline, &timedOut, r.Context())
 		}
-		return h.nativeBufferedResponse(w, resp, attemptStart, adapter, res, &timedOut)
+		return h.nativeBufferedResponse(w, resp, attemptStart, adapter, res, &timedOut, r.Context())
 	}
 
 	res.httpStatus = resp.StatusCode
@@ -1624,13 +1667,16 @@ func (h *Handler) nativeAttempt(w http.ResponseWriter, r *http.Request, reqBody 
 
 // nativeBufferedResponse 处理原生协议的非流式响应。
 func (h *Handler) nativeBufferedResponse(w http.ResponseWriter, resp *http.Response,
-	attemptStart time.Time, adapter ProtocolAdapter, res attemptResult, timedOut *atomic.Bool) attemptResult {
+	attemptStart time.Time, adapter ProtocolAdapter, res attemptResult, timedOut *atomic.Bool, clientCtx context.Context) attemptResult {
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
 	if err != nil {
-		if timedOut.Load() {
+		switch {
+		case timedOut.Load():
 			res.errCode, res.status, res.retryable = errTimeout, "error", true
-		} else {
+		case clientGoneCtx(clientCtx):
+			markClientGone(&res)
+		default:
 			res.errCode, res.status, res.retryable = errReadFailed, "error", true
 		}
 		return res
@@ -1712,7 +1758,7 @@ func (h *Handler) nativeStreamResponse(w http.ResponseWriter, resp *http.Respons
 			}
 			if _, wErr := w.Write(buf[:n]); wErr != nil {
 				applyNativeUsage()
-				res.status, res.errCode = "error", errClientDisconnected
+				markClientGone(&res)
 				return res
 			}
 			if flusher != nil {
@@ -1725,11 +1771,14 @@ func (h *Handler) nativeStreamResponse(w http.ResponseWriter, resp *http.Respons
 			}
 			applyNativeUsage()
 			if !committed {
-				if errors.Is(readErr, io.EOF) {
-					res.status, res.errCode, res.retryable = "error", errEmptyStream, true
-				} else if timedOut.Load() {
+				switch {
+				case timedOut.Load():
 					res.errCode, res.status, res.retryable = errTimeout, "error", true
-				} else {
+				case clientGoneCtx(clientCtx):
+					markClientGone(&res)
+				case errors.Is(readErr, io.EOF):
+					res.status, res.errCode, res.retryable = "error", errEmptyStream, true
+				default:
 					res.errCode, res.status, res.retryable = errStreamSetupFailed, "error", true
 				}
 				return res
@@ -1737,6 +1786,11 @@ func (h *Handler) nativeStreamResponse(w http.ResponseWriter, resp *http.Respons
 			complete := adapter.streamComplete() || scan.Done()
 			if res.usage.prompt == 0 && res.usage.completion == 0 && complete {
 				res.usage = estimateUsage(res.promptChars, "")
+			}
+			// 客户端断开且流没走完：用户终止，不是上游断流（取消上游连接后读到的也可能是 EOF）。
+			if clientGoneCtx(clientCtx) && !complete {
+				markClientGone(&res)
+				return res
 			}
 			if errors.Is(readErr, io.EOF) {
 				if complete {
@@ -1746,12 +1800,8 @@ func (h *Handler) nativeStreamResponse(w http.ResponseWriter, resp *http.Respons
 				}
 				return res
 			}
-			if clientCtx != nil && clientCtx.Err() != nil {
-				if complete {
-					res.status = "success"
-				} else {
-					res.status, res.errCode = "error", errClientDisconnected
-				}
+			if clientGoneCtx(clientCtx) {
+				res.status = "success"
 				return res
 			}
 			if complete {

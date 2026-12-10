@@ -260,6 +260,7 @@ export default function PortalDashboard() {
                   <span>{formatNumber(+v)}</span>
                   <span style={{ fontSize: 12, color: '#4d4d4d', fontWeight: 400 }}>
                     成功: {formatNumber(ov?.success ?? 0)} 次
+                    {(ov?.canceled ?? 0) > 0 ? ` · 已取消: ${formatNumber(ov?.canceled ?? 0)} 次` : ''}
                   </span>
                 </span>
               )}

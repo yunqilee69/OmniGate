@@ -162,13 +162,15 @@ func TestUpsertDailySkipsPendingAndClientError(t *testing.T) {
 		Status: "client_error", CreatedAt: now, ErrorCode: "400"})
 	UpsertDaily(st.DB, &RequestLog{RequestID: "e", Route: "r", Model: "m", Provider: "p",
 		Status: "error", CreatedAt: now, ErrorCode: "500"})
+	UpsertDaily(st.DB, &RequestLog{RequestID: "x", Route: "r", Model: "m", Provider: "p",
+		Status: "canceled", CreatedAt: now, ErrorCode: "client_disconnected"})
 
 	var rows []RequestLogDaily
 	if err := st.DB.Find(&rows).Error; err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 2 {
-		t.Fatalf("pending must be skipped, client_error and error kept: %+v", rows)
+	if len(rows) != 3 {
+		t.Fatalf("pending must be skipped, client_error/error/canceled kept: %+v", rows)
 	}
 	byStatus := map[string]RequestLogDaily{}
 	for _, r := range rows {
@@ -179,5 +181,9 @@ func TestUpsertDailySkipsPendingAndClientError(t *testing.T) {
 	}
 	if byStatus["error"].Total != 1 || byStatus["error"].Errors != 1 {
 		t.Fatalf("error must increment errors: %+v", byStatus["error"])
+	}
+	// 客户端主动取消既不算成功也不算错误：只计 total。
+	if byStatus["canceled"].Total != 1 || byStatus["canceled"].Errors != 0 || byStatus["canceled"].Success != 0 {
+		t.Fatalf("canceled must count total only: %+v", byStatus["canceled"])
 	}
 }

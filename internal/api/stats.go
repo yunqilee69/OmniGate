@@ -195,8 +195,8 @@ func (s *Server) writeStatsOverview(w http.ResponseWriter, from, to int64, f sta
 // overviewFromRollup 走预聚合：单次 SUM 扫描返回所有标量 + 直方桶均值/p95。
 func (s *Server) overviewFromRollup(w http.ResponseWriter, dayFrom, dayTo int64, f statsFilter) {
 	var agg struct {
-		Total, Success, Errors, PTok, CTok, CachedTok int64
-		Cost                                          float64
+		Total, Success, Errors, Canceled, PTok, CTok, CachedTok int64
+		Cost                                                    float64
 	}
 	ttftCounts := [10]int64{}
 	totalCounts := [10]int64{}
@@ -207,10 +207,11 @@ func (s *Server) overviewFromRollup(w http.ResponseWriter, dayFrom, dayTo int64,
 	scalarArgs = append([]any{dayFrom, dayTo}, scalarArgs...)
 	row := s.store.DB.Raw(`SELECT
 		COALESCE(SUM(total),0), COALESCE(SUM(success),0), COALESCE(SUM(errors),0),
+		COALESCE(SUM(CASE WHEN status='canceled' THEN total ELSE 0 END),0),
 		COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0), COALESCE(SUM(cached_tokens),0),
 		COALESCE(SUM(cost),0)
 		FROM request_log_daily WHERE `+scalarWhere, scalarArgs...).Row()
-	if err := row.Scan(&agg.Total, &agg.Success, &agg.Errors, &agg.PTok, &agg.CTok, &agg.CachedTok, &agg.Cost); err != nil {
+	if err := row.Scan(&agg.Total, &agg.Success, &agg.Errors, &agg.Canceled, &agg.PTok, &agg.CTok, &agg.CachedTok, &agg.Cost); err != nil {
 		writeErr(w, http.StatusInternalServerError, "db_error", err.Error())
 		return
 	}
@@ -251,9 +252,12 @@ func (s *Server) overviewFromRollup(w http.ResponseWriter, dayFrom, dayTo int64,
 		fallbackCount = 0
 	}
 
+	// 客户端主动取消（canceled）既非成功也非失败：从成功率分母里剔除，
+	// 否则用户点几次「停止」就会把成功率拉低，看起来像网关出了问题。
+	rateBase := agg.Total - agg.Canceled
 	successRate := 0.0
-	if agg.Total > 0 {
-		successRate = float64(agg.Success) / float64(agg.Total)
+	if rateBase > 0 {
+		successRate = float64(agg.Success) / float64(rateBase)
 	}
 	fallbackRate := 0.0
 	if agg.Total > 0 {
@@ -267,7 +271,7 @@ func (s *Server) overviewFromRollup(w http.ResponseWriter, dayFrom, dayTo int64,
 	p95TPS := store.P95FromBuckets(tpsCounts, store.TPSBucketBounds)
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"total": agg.Total, "success": agg.Success, "errors": agg.Errors, "success_rate": successRate,
+		"total": agg.Total, "success": agg.Success, "errors": agg.Errors, "canceled": agg.Canceled, "success_rate": successRate,
 		"prompt_tokens": agg.PTok, "completion_tokens": agg.CTok, "cached_tokens": agg.CachedTok,
 		"total_tokens":   totalTokens(agg.PTok, agg.CTok, agg.CachedTok),
 		"cache_hit_rate": cacheHitRate(agg.PTok, agg.CachedTok),
@@ -289,6 +293,7 @@ func (s *Server) overviewFromRaw(w http.ResponseWriter, from, to int64, f statsF
 		Total        int64
 		Success      int64
 		Errors       int64
+		Canceled     int64
 		PTokens      int64
 		CTokens      int64
 		CachedTokens int64
@@ -300,6 +305,7 @@ func (s *Server) overviewFromRaw(w http.ResponseWriter, from, to int64, f statsF
 	row := s.store.DB.Raw(`SELECT COUNT(*),
 		COALESCE(SUM(CASE WHEN status='success' THEN 1 ELSE 0 END),0),
 		COALESCE(SUM(CASE WHEN status='error' THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN status='canceled' THEN 1 ELSE 0 END),0),
 		COALESCE(SUM(prompt_tokens),0),
 		COALESCE(SUM(completion_tokens),0),
 		COALESCE(SUM(cached_tokens),0),
@@ -308,7 +314,7 @@ func (s *Server) overviewFromRaw(w http.ResponseWriter, from, to int64, f statsF
 		AVG(CASE WHEN status='success' THEN total_ms END),
 		AVG(CASE WHEN tps > 0 THEN tps END)
 		FROM request_log WHERE `+where, args...).Row()
-	if err := row.Scan(&agg.Total, &agg.Success, &agg.Errors, &agg.PTokens, &agg.CTokens, &agg.CachedTokens, &agg.Cost,
+	if err := row.Scan(&agg.Total, &agg.Success, &agg.Errors, &agg.Canceled, &agg.PTokens, &agg.CTokens, &agg.CachedTokens, &agg.Cost,
 		&agg.AvgTTFT, &agg.AvgTotal, &agg.AvgTPS); err != nil {
 		writeErr(w, http.StatusInternalServerError, "db_error", err.Error())
 		return
@@ -338,16 +344,17 @@ func (s *Server) overviewFromRaw(w http.ResponseWriter, from, to int64, f statsF
 		fallbackCount = 0
 	}
 
+	rateBase := agg.Total - agg.Canceled
 	successRate := 0.0
-	if agg.Total > 0 {
-		successRate = float64(agg.Success) / float64(agg.Total)
+	if rateBase > 0 {
+		successRate = float64(agg.Success) / float64(rateBase)
 	}
 	fallbackRate := 0.0
 	if agg.Total > 0 {
 		fallbackRate = float64(fallbackCount) / float64(agg.Total)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"total": agg.Total, "success": agg.Success, "errors": agg.Errors, "success_rate": successRate,
+		"total": agg.Total, "success": agg.Success, "errors": agg.Errors, "canceled": agg.Canceled, "success_rate": successRate,
 		"prompt_tokens": agg.PTokens, "completion_tokens": agg.CTokens, "cached_tokens": agg.CachedTokens,
 		"total_tokens":   totalTokens(agg.PTokens, agg.CTokens, agg.CachedTokens),
 		"cache_hit_rate": cacheHitRate(agg.PTokens, agg.CachedTokens),
@@ -487,6 +494,11 @@ func (s *Server) breakdownFromRollup(w http.ResponseWriter, col string, dayFrom,
 // breakdownFromRaw rollup 不可用时的回退路径。
 func (s *Server) breakdownFromRaw(w http.ResponseWriter, col string, from, to int64, f statsFilter) {
 	where, filterArgs := f.where("created_at BETWEEN ? AND ?")
+	if col == breakdownDims["error_code"] {
+		// 客户端主动取消不是错误：错误码分布里不出现 client_disconnected 这一行。
+		where += " AND status <> ?"
+		filterArgs = append(filterArgs, store.RequestStatusCanceled)
+	}
 	args := append([]any{from, to}, filterArgs...)
 
 	aggCols := ` COUNT(*) AS total,

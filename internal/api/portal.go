@@ -239,11 +239,13 @@ func (s *Server) portalModels(w http.ResponseWriter, r *http.Request) {
 		AvgMs    float64
 		AvgTps   float64
 	}
+	// 「失败」与平均延迟都不含客户端主动取消（canceled）：用户点「停止」不代表模型出错，
+	// 被截断的耗时也不该参与平均。
 	if err := s.store.DB.Table("request_log r").
 		Select(`r.provider, r.model,
 			COUNT(*) AS total,
-			SUM(CASE WHEN r.status <> 'success' THEN 1 ELSE 0 END) AS errors,
-			AVG(r.total_ms) AS avg_ms,
+			SUM(CASE WHEN r.status <> 'success' AND r.status <> 'canceled' THEN 1 ELSE 0 END) AS errors,
+			AVG(CASE WHEN r.status <> 'canceled' THEN r.total_ms ELSE NULL END) AS avg_ms,
 			AVG(CASE WHEN r.tps > 0 THEN r.tps ELSE NULL END) AS avg_tps`).
 		Where("r.vk_id = ? AND r.status <> 'pending' AND r.created_at >= ?", vk.ID, time.Now().AddDate(0, 0, -30).Unix()).
 		Group("r.provider, r.model").

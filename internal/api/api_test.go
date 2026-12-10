@@ -952,6 +952,7 @@ func TestStatsErrorCodeBreakdown(t *testing.T) {
 		{RequestID: "s2", Route: "r", Model: "m", Provider: "p", Status: "success", CreatedAt: now},
 		{RequestID: "e1", Route: "r", Model: "m", Provider: "p", Status: "error", ErrorCode: "timeout", CreatedAt: now},
 		{RequestID: "e2", Route: "r", Model: "m", Provider: "p", Status: "error", ErrorCode: "connection_failed", CreatedAt: now},
+		{RequestID: "c1", Route: "r", Model: "m", Provider: "p", Status: "canceled", ErrorCode: "client_disconnected", CreatedAt: now},
 	}
 	for i := range rows {
 		if err := st.DB.Create(&rows[i]).Error; err != nil {
@@ -976,6 +977,9 @@ func TestStatsErrorCodeBreakdown(t *testing.T) {
 	}
 	if got[""] != 2 || got["timeout"] != 1 || got["connection_failed"] != 1 {
 		t.Fatalf("error_code rows wrong: %v", got)
+	}
+	if _, ok := got["client_disconnected"]; ok {
+		t.Fatalf("canceled must not show up in error_code breakdown: %v", got)
 	}
 }
 
@@ -1678,6 +1682,62 @@ func TestStatsPendingAndClientErrorExcluded(t *testing.T) {
 	if ov["errors"] != float64(1) {
 		t.Fatalf("only status=error counts as errors, got %v", ov["errors"])
 	}
+}
+
+// 客户端主动取消（status=canceled）不是上游错误：errors 不计、成功率分母也不计，
+// 但请求仍计入 total（日志与用量里能看到）。
+func TestStatsOverviewCanceledIsNotError(t *testing.T) {
+	t.Run("raw", func(t *testing.T) {
+		h, st, _ := newTestServerWithStore(t)
+		now := time.Now().Unix()
+		rows := []store.RequestLog{
+			{RequestID: "ok1", Route: "r", Model: "m", Provider: "p", Status: "success", CreatedAt: now - 60},
+			{RequestID: "ok2", Route: "r", Model: "m", Provider: "p", Status: "success", CreatedAt: now - 50},
+			{RequestID: "ok3", Route: "r", Model: "m", Provider: "p", Status: "success", CreatedAt: now - 40},
+			{RequestID: "err", Route: "r", Model: "m", Provider: "p", Status: "error", ErrorCode: "500", CreatedAt: now - 30},
+			{RequestID: "cancel", Route: "r", Model: "m", Provider: "p", Status: "canceled", ErrorCode: "client_disconnected", CreatedAt: now - 20},
+		}
+		for i := range rows {
+			if err := st.DB.Create(&rows[i]).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+		ov := decodeObj(t, do(t, h, "GET", fmt.Sprintf("/api/stats/overview?from=%d&to=%d", now-3600, now), nil, "test-token"))
+		if ov["total"] != float64(5) || ov["success"] != float64(3) || ov["errors"] != float64(1) {
+			t.Fatalf("canceled must not count as error: %v", ov)
+		}
+		if ov["canceled"] != float64(1) {
+			t.Fatalf("canceled count want 1, got %v", ov["canceled"])
+		}
+		if got, _ := ov["success_rate"].(float64); got != 0.75 {
+			t.Fatalf("success_rate must exclude canceled from the denominator: got %v want 0.75", got)
+		}
+	})
+
+	t.Run("rollup", func(t *testing.T) {
+		h, st, _ := newTestServerWithStore(t)
+		day := store.DayKey(time.Now().Unix())
+		daily := []store.RequestLogDaily{
+			{Day: day, Route: "r", Model: "m", Provider: "p", Status: "success", Total: 3, Success: 3},
+			{Day: day, Route: "r", Model: "m", Provider: "p", Status: "error", Total: 1, Errors: 1},
+			{Day: day, Route: "r", Model: "m", Provider: "p", Status: "canceled", Total: 1},
+		}
+		for i := range daily {
+			if err := st.DB.Create(&daily[i]).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+		ov := decodeObj(t, do(t, h, "GET", "/api/stats/overview?"+todayQuery(), nil, "test-token"))
+		if ov["total"] != float64(5) || ov["success"] != float64(3) || ov["errors"] != float64(1) {
+			t.Fatalf("canceled must not count as error in rollup: %v", ov)
+		}
+		if ov["canceled"] != float64(1) {
+			t.Fatalf("canceled count want 1, got %v", ov["canceled"])
+		}
+		if got, _ := ov["success_rate"].(float64); got != 0.75 {
+			t.Fatalf("success_rate must exclude canceled from the denominator: got %v want 0.75", got)
+		}
+	})
 }
 
 func TestStatsOverviewHonorsRouteFilter(t *testing.T) {

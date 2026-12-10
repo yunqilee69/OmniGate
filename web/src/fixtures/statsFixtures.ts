@@ -27,6 +27,8 @@ export interface Overview {
   total: number
   success: number
   errors: number
+  /** 客户端主动取消（用户终止调用）：计入 total，但不计错误、不进成功率分母。 */
+  canceled: number
   success_rate: number
   prompt_tokens: number
   completion_tokens: number
@@ -83,7 +85,7 @@ const dimensionRows: Record<StatsDimension, readonly string[]> = {
   provider: ['OpenAI', 'Anthropic', 'DeepSeek', '通义千问'],
   key: ['key-01', 'key-02', 'key-03', 'key-04'],
   virtual_key: ['vk-prod-api', 'vk-dev-test', 'vk-mobile-app', 'vk-web-client'],
-  status: ['success', 'error', 'client_error', 'cooldown'],
+  status: ['success', 'error', 'client_error', 'canceled', 'cooldown'],
   error_code: ['429', '500', '502', 'timeout', 'connection_failed'],
 }
 
@@ -176,6 +178,7 @@ export function makeStatsFixture(request: FixtureRequest): FixturePayload {
       total,
       success,
       errors,
+      canceled: 0,
       success_rate: total ? success / total : 0,
       prompt_tokens: promptTokens,
       completion_tokens: completionTokens,

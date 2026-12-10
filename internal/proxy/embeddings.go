@@ -304,7 +304,8 @@ func (h *Handler) serveTyped(w http.ResponseWriter, r *http.Request, kind typedK
 		}
 	}
 
-	if !last.committed {
+	// 客户端已断开时不必再回 502（回写本身也会失败），日志已按 canceled 落库。
+	if !last.committed && last.status != statusCanceled {
 		openAIError(w, http.StatusBadGateway, errAllRetriesFailed,
 			"all attempts failed after "+strconv.Itoa(priorFails)+" retries (error sequence: "+strings.Join(errCodes, " → ")+")", nil)
 		h.maybeCapture(requestID, routeName, cw, rt, last.status, last.errCode)
@@ -365,11 +366,13 @@ func (h *Handler) typedAttempt(w http.ResponseWriter, r *http.Request, req map[s
 
 	resp, err := h.clientForProvider(att.Provider.ID).Do(upReq)
 	if err != nil {
-		res.retryable, res.status = true, "error"
-		if ctx.Err() == context.DeadlineExceeded {
-			res.errCode = errTimeout
-		} else {
-			res.errCode = errConnectionFailed
+		switch {
+		case ctx.Err() == context.DeadlineExceeded:
+			res.retryable, res.status, res.errCode = true, "error", errTimeout
+		case clientGoneCtx(r.Context()):
+			markClientGone(&res)
+		default:
+			res.retryable, res.status, res.errCode = true, "error", errConnectionFailed
 		}
 		return res
 	}
@@ -419,7 +422,11 @@ func (h *Handler) typedAttempt(w http.ResponseWriter, r *http.Request, req map[s
 	}
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, limit))
 	if err != nil {
-		res.errCode, res.status, res.retryable = errReadFailed, "error", true
+		if clientGoneCtx(r.Context()) {
+			markClientGone(&res)
+		} else {
+			res.errCode, res.status, res.retryable = errReadFailed, "error", true
+		}
 		return res
 	}
 	if kind.onSuccess != nil {

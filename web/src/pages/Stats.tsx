@@ -133,7 +133,7 @@ export default function Stats() {
   const points = useMemo(() => chartData(series.points, bucket), [bucket, series.points])
   const statusDistribution = statusItems
     .filter((item) => item.total > 0)
-    .map((item) => ({ name: item.dim === 'success' ? '成功' : item.dim === 'error' ? '错误' : item.dim, value: item.total }))
+    .map((item) => ({ name: item.dim === 'success' ? '成功' : item.dim === 'error' ? '错误' : item.dim === 'canceled' ? '已取消' : item.dim, value: item.total }))
   const errorDistribution = errorItems.filter((item) => item.total > 0).slice(0, 8).map((item) => ({ name: item.dim, value: item.total }))
   const filterOptions = (key: 'route' | 'model' | 'provider') =>
     filterItems[key]
@@ -186,7 +186,7 @@ export default function Stats() {
           <Table.Column title="请求" dataIndex="total" sorter={(a: Item, b: Item) => a.total - b.total} render={(value) => formatNumber(Number(value))} />
           <Table.Column title="成功" dataIndex="success" render={(value) => formatNumber(Number(value))} />
           <Table.Column title="错误" dataIndex="errors" render={(value) => formatNumber(Number(value))} />
-          <Table.Column title="错误率" render={(_, item: Item) => item.total ? `${((1 - item.success / item.total) * 100).toFixed(1)}%` : '-'} />
+          <Table.Column title="错误率" render={(_, item: Item) => item.total ? `${((item.errors / item.total) * 100).toFixed(1)}%` : '-'} />
           <Table.Column title="输入 Tokens" dataIndex="prompt_tokens" render={(value) => formatNumber(Number(value))} />
           <Table.Column title="输出 Tokens" dataIndex="completion_tokens" render={(value) => formatNumber(Number(value))} />
           <Table.Column title="费用" dataIndex="cost" render={(value) => formatCost(Number(value))} />

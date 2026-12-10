@@ -12,6 +12,8 @@ interface Overview {
   total: number
   success: number
   errors: number
+  /** 客户端主动取消（用户终止调用）：计入 total，但不计错误、不进成功率分母。 */
+  canceled: number
   success_rate: number
   prompt_tokens: number
   completion_tokens: number
@@ -264,6 +266,7 @@ export default function Dashboard() {
                   <span>{formatNumber(+v)}</span>
                   <span style={{ fontSize: 12, color: '#4d4d4d', fontWeight: 400 }}>
                     成功: {formatNumber(ov?.success ?? 0)} 次
+                    {(ov?.canceled ?? 0) > 0 ? ` · 已取消: ${formatNumber(ov?.canceled ?? 0)} 次` : ''}
                   </span>
                 </span>
               )}

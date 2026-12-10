@@ -209,7 +209,8 @@ func (h *Handler) serveAudio(w http.ResponseWriter, r *http.Request, kind audioK
 		}
 	}
 
-	if !last.committed {
+	// 客户端已断开时不必再回 502（回写本身也会失败），日志已按 canceled 落库。
+	if !last.committed && last.status != statusCanceled {
 		openAIError(w, http.StatusBadGateway, errAllRetriesFailed,
 			"all attempts failed after "+strconv.Itoa(priorFails)+" retries (error sequence: "+strings.Join(errCodes, " → ")+")", nil)
 		h.maybeCapture(requestID, routeName, cw, rt, last.status, last.errCode)
@@ -379,11 +380,13 @@ func (h *Handler) ttsAttempt(w http.ResponseWriter, r *http.Request, areq audioR
 
 	resp, err := h.clientForProvider(att.Provider.ID).Do(upReq)
 	if err != nil {
-		res.retryable, res.status = true, "error"
-		if ctx.Err() == context.DeadlineExceeded {
-			res.errCode = errTimeout
-		} else {
-			res.errCode = errConnectionFailed
+		switch {
+		case ctx.Err() == context.DeadlineExceeded:
+			res.retryable, res.status, res.errCode = true, "error", errTimeout
+		case clientGoneCtx(r.Context()):
+			markClientGone(&res)
+		default:
+			res.retryable, res.status, res.errCode = true, "error", errConnectionFailed
 		}
 		return res
 	}
@@ -401,14 +404,18 @@ func (h *Handler) ttsAttempt(w http.ResponseWriter, r *http.Request, areq audioR
 	media, _, _ := mime.ParseMediaType(ct)
 	switch {
 	case media == "text/event-stream" || strings.HasPrefix(ct, "text/event-stream"):
-		return streamTTS(w, resp, att, attemptStart, res)
+		return streamTTS(w, resp, att, attemptStart, res, r.Context())
 	case strings.HasPrefix(media, "audio/") || media == "application/octet-stream" || media == "":
-		return copyAudioBinary(w, resp, att, attemptStart, res, ct)
+		return copyAudioBinary(w, resp, att, attemptStart, res, ct, r.Context())
 	default:
 		// 兼容端点用 200 + JSON 返业务错误
 		body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
 		if err != nil {
-			res.errCode, res.status, res.retryable = errReadFailed, "error", true
+			if clientGoneCtx(r.Context()) {
+				markClientGone(&res)
+			} else {
+				res.errCode, res.status, res.retryable = errReadFailed, "error", true
+			}
 			return res
 		}
 		if bytes.Contains(body, []byte(`"error"`)) {
@@ -465,7 +472,7 @@ func classifyHTTPError(w http.ResponseWriter, resp *http.Response, res *attemptR
 	return *res
 }
 
-func copyAudioBinary(w http.ResponseWriter, resp *http.Response, att router.Attempt, start time.Time, res attemptResult, ct string) attemptResult {
+func copyAudioBinary(w http.ResponseWriter, resp *http.Response, att router.Attempt, start time.Time, res attemptResult, ct string, clientCtx context.Context) attemptResult {
 	if ct == "" {
 		ct = "application/octet-stream"
 	}
@@ -482,7 +489,8 @@ func copyAudioBinary(w http.ResponseWriter, resp *http.Response, att router.Atte
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
 			if _, wErr := w.Write(buf[:n]); wErr != nil {
-				res.status, res.errCode, res.streamBroke = "error", errClientDisconnected, true
+				// 写客户端失败 = 用户终止，不是上游断流，不能记熔断。
+				markClientGone(&res)
 				return res
 			}
 			if flusher != nil {
@@ -491,14 +499,18 @@ func copyAudioBinary(w http.ResponseWriter, resp *http.Response, att router.Atte
 		}
 		if readErr != nil {
 			if readErr != io.EOF {
-				res.status, res.errCode, res.streamBroke = "error", errStreamBroken, true
+				if clientGoneCtx(clientCtx) {
+					markClientGone(&res)
+				} else {
+					res.status, res.errCode, res.streamBroke = "error", errStreamBroken, true
+				}
 			}
 			return res
 		}
 	}
 }
 
-func streamTTS(w http.ResponseWriter, resp *http.Response, att router.Attempt, start time.Time, res attemptResult) attemptResult {
+func streamTTS(w http.ResponseWriter, resp *http.Response, att router.Attempt, start time.Time, res attemptResult, clientCtx context.Context) attemptResult {
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Modelrouter-Model", att.Model.Name)
@@ -524,7 +536,7 @@ func streamTTS(w http.ResponseWriter, resp *http.Response, att router.Attempt, s
 		line := sc.Bytes()
 		out := append(append([]byte(nil), line...), '\n')
 		if _, wErr := w.Write(out); wErr != nil {
-			res.status, res.errCode, res.streamBroke = "error", errClientDisconnected, true
+			markClientGone(&res)
 			return res
 		}
 		if flusher != nil {
@@ -539,7 +551,11 @@ func streamTTS(w http.ResponseWriter, resp *http.Response, att router.Attempt, s
 	}
 	flushEvent()
 	if err := sc.Err(); err != nil {
-		res.status, res.errCode, res.streamBroke = "error", errStreamBroken, true
+		if clientGoneCtx(clientCtx) {
+			markClientGone(&res)
+		} else {
+			res.status, res.errCode, res.streamBroke = "error", errStreamBroken, true
+		}
 	}
 	return res
 }
@@ -625,11 +641,13 @@ func (h *Handler) sttAttempt(w http.ResponseWriter, r *http.Request, areq audioR
 
 	resp, err := h.clientForProvider(att.Provider.ID).Do(upReq)
 	if err != nil {
-		res.retryable, res.status = true, "error"
-		if ctx.Err() == context.DeadlineExceeded {
-			res.errCode = errTimeout
-		} else {
-			res.errCode = errConnectionFailed
+		switch {
+		case ctx.Err() == context.DeadlineExceeded:
+			res.retryable, res.status, res.errCode = true, "error", errTimeout
+		case clientGoneCtx(r.Context()):
+			markClientGone(&res)
+		default:
+			res.retryable, res.status, res.errCode = true, "error", errConnectionFailed
 		}
 		return res
 	}
@@ -645,7 +663,11 @@ func (h *Handler) sttAttempt(w http.ResponseWriter, r *http.Request, areq audioR
 
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
 	if err != nil {
-		res.errCode, res.status, res.retryable = errReadFailed, "error", true
+		if clientGoneCtx(r.Context()) {
+			markClientGone(&res)
+		} else {
+			res.errCode, res.status, res.retryable = errReadFailed, "error", true
+		}
 		return res
 	}
 	res.usage = parseSTTUsage(respBody, areq)

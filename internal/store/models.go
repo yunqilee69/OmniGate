@@ -391,6 +391,10 @@ const (
 	NotifyTypeQuotaDeliveryFailed = "quota.delivery_failed" // 配额告警外发渠道投递失败
 )
 
+// RequestStatusCanceled 请求终态之一：客户端主动断开（用户手动终止模型调用）。
+// 它既非成功也非上游故障：计入 total 但不计 errors、不计熔断、不计费。
+const RequestStatusCanceled = "canceled"
+
 // RequestLog 请求日志（统计事实表，只增不改；表结构上不存在任何请求内容字段）。
 // Endpoint 记录请求进入的端点类型（completions/messages/responses/embedding/rerank/image/tts/stt/video），
 // 在入口创建 pending 行时写入；路由删除后日志仍自包含。

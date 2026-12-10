@@ -216,6 +216,8 @@ func TestPortalModelsUsageScopedToVK(t *testing.T) {
 
 	seedPortalLogPM(t, st, vkA.ID, "prov1", "m1", "a1", "success", 100, 10)
 	seedPortalLogPM(t, st, vkA.ID, "prov1", "m1", "a2", "error", 300, 0)
+	// 客户端主动取消不算失败：卡片上的「失败」次数不能把它算进去。
+	seedPortalLogPM(t, st, vkA.ID, "prov1", "m1", "a4", "canceled", 700, 0)
 	seedPortalLogPM(t, st, vkA.ID, "prov2", "m2", "a3", "success", 500, 30)
 	seedPortalLogPM(t, st, vkB.ID, "prov1", "m1", "b1", "success", 9000, 99)
 
@@ -238,14 +240,14 @@ func TestPortalModelsUsageScopedToVK(t *testing.T) {
 	if u == nil {
 		t.Fatalf("prov1/m1 缺 usage：%v", byKey["prov1/m1"])
 	}
-	if got, _ := u["total"].(float64); got != 2 {
-		t.Errorf("prov1/m1 total = %v, want 2（只算本密钥、不含别人那条）", u["total"])
+	if got, _ := u["total"].(float64); got != 3 {
+		t.Errorf("prov1/m1 total = %v, want 3（含本密钥的取消请求，不含别人那条）", u["total"])
 	}
 	if got, _ := u["errors"].(float64); got != 1 {
-		t.Errorf("prov1/m1 errors = %v, want 1", u["errors"])
+		t.Errorf("prov1/m1 errors = %v, want 1（取消不算失败）", u["errors"])
 	}
 	if got, _ := u["avg_latency_ms"].(float64); got != 200 {
-		t.Errorf("prov1/m1 avg_latency_ms = %v, want 200", u["avg_latency_ms"])
+		t.Errorf("prov1/m1 avg_latency_ms = %v, want 200（取消的行不参与平均）", u["avg_latency_ms"])
 	}
 	if got, _ := u["avg_tps"].(float64); got != 10 {
 		t.Errorf("prov1/m1 avg_tps = %v, want 10（tps<=0 的行不参与平均）", u["avg_tps"])

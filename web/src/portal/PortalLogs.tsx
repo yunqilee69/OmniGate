@@ -10,6 +10,7 @@ import type { PortalLog } from './types'
 const statusTag = (s: string) => {
   if (s === 'success') return <StatusTag tone="ok">成功</StatusTag>
   if (s === 'client_error') return <StatusTag tone="mute">客户端错误</StatusTag>
+  if (s === 'canceled') return <StatusTag tone="mute">已取消</StatusTag>
   if (s === 'cooldown') return <StatusTag tone="warn">冷却</StatusTag>
   return <StatusTag tone="error">错误</StatusTag>
 }
@@ -95,6 +96,7 @@ export default function PortalLogs() {
             { value: 'success', label: '成功' },
             { value: 'error', label: '错误' },
             { value: 'client_error', label: '客户端错误' },
+            { value: 'canceled', label: '已取消' },
           ]}
         />
         <DatePicker.RangePicker
